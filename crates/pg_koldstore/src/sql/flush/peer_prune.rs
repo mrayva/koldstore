@@ -237,6 +237,13 @@ fn reinserted_join(parts: &MirrorParts) -> String {
 /// here and published as a marker until the leader flushes the new row; without it a follower that
 /// does not replicate the leader's hot rows (no Spock) would return the old, deleted version.
 pub(crate) fn record_reinsert(table_oid: pgrx::pg_sys::Oid, row: &Value) -> Result<(), String> {
+    // User-scoped tables have no tombstone sync, so no follower would ever read the record.
+    let scoped = crate::catalog::cache::managed_table_snapshot(table_oid)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|snapshot| snapshot.scope_column.is_some());
+    if scoped {
+        return Ok(());
+    }
     let parts = mirror_parts(table_oid)?;
     let object = parts
         .pk
