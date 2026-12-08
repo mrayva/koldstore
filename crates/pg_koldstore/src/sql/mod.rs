@@ -7,6 +7,8 @@
 #[cfg(feature = "pg")]
 pub mod backup;
 #[cfg(feature = "pg")]
+pub mod cold_ddl;
+#[cfg(feature = "pg")]
 pub mod cold_dml;
 #[cfg(feature = "pg")]
 pub mod drift;

@@ -274,7 +274,7 @@ async fn drop_and_add_same_column_name_uses_new_column_id() -> Result<()> {
                 r#"
                 DROP INDEX IF EXISTS {schema}.{table_name}_qty_idx;
                 ALTER TABLE {relation} DROP COLUMN qty;
-                ALTER TABLE {relation} ADD COLUMN qty integer NOT NULL DEFAULT 42;
+                ALTER TABLE {relation} ADD COLUMN qty integer;
                 INSERT INTO {relation} (id, account_id, title, qty, category)
                 VALUES (200, 1, 'post-drop-add', 42, 'new');
                 "#,

@@ -105,6 +105,8 @@ mod process_utility {
             // Tables whose unique indexes may be dropped by this statement.
             let mut dropped_index_tables: Vec<pg_sys::Oid> = Vec::new();
             let mut renamed_schema = None;
+            // Table whose new columns or constraints must also hold for cold rows.
+            let mut cold_check_oid = None;
             let mut copy_from_oid = None;
             // Publication this statement creates or adds to.
             let mut publication = None;
@@ -128,6 +130,7 @@ mod process_utility {
                         has_standard_actions = !(*stmt).cmds.is_null();
                         refresh_oid = relation_oid_from_range_var((*stmt).relation);
                         unique_guard_oid = refresh_oid;
+                        cold_check_oid = refresh_oid;
                         fk_child_relation = Some((*stmt).relation);
                         if crate::catalog::cache::managed_catalog_ready() {
                             if let Some(child_oid) = refresh_oid {
@@ -139,6 +142,17 @@ mod process_utility {
                         let stmt = (*copied).utilityStmt.cast::<pg_sys::IndexStmt>();
                         if (*stmt).unique {
                             unique_guard_oid = relation_oid_from_range_var((*stmt).relation);
+                            // CONCURRENTLY commits as it goes: nothing could be rolled back.
+                            if (*stmt).concurrent {
+                                if unique_guard_oid.is_some_and(managed_with_cold_data) {
+                                    pgrx::error!(
+                                        "koldstore: CREATE UNIQUE INDEX CONCURRENTLY cannot be checked against \
+                                         cold data; create the index without CONCURRENTLY"
+                                    );
+                                }
+                            } else {
+                                cold_check_oid = unique_guard_oid;
+                            }
                         }
                     }
                     pg_sys::NodeTag::T_RenameStmt => {
@@ -205,6 +219,12 @@ mod process_utility {
                     "TRUNCATE is not supported for KoldStore-managed tables; use DELETE so WAL capture preserves hot/cold consistency"
                 );
             }
+            let cold_check = cold_check_oid
+                .filter(|_| crate::catalog::cache::managed_catalog_ready())
+                .map(|oid| {
+                    crate::sql::cold_ddl::snapshot(oid)
+                        .unwrap_or_else(|error| pgrx::error!("koldstore: {error}"))
+                });
             let mut mirrors = Vec::new();
             if !drop_oids.is_empty() {
                 mirrors = cleanup_managed_tables_before_drop(&drop_oids)
@@ -273,6 +293,12 @@ mod process_utility {
                         );
                     }
                 }
+            }
+            // After the schema refresh, so cold rows are read under the new definition.
+            if let Some(before) = cold_check {
+                pg_sys::CommandCounterIncrement();
+                crate::sql::cold_ddl::verify(&before)
+                    .unwrap_or_else(|error| pgrx::error!("koldstore: {error}"));
             }
             if let Some(table_oid) = unique_guard_oid {
                 if crate::catalog::cache::managed_catalog_ready()

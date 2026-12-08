@@ -1,0 +1,64 @@
+SET
+CREATE TABLE
+INSERT 0 2
+CREATE TABLE
+INSERT 0 20
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new check (checked: SELECT 1 FROM sqlreg.cc WHERE ((v > 3)) IS FALSE LIMIT 1)
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new unique index (checked: SELECT 1 FROM sqlreg.cc WHERE (true) AND pg_catalog.num_nulls((dup)) = 0 GROUP BY (dup) HAVING pg_catalog.count(*) > 1 LIMIT 1)
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new unique index (checked: SELECT 1 FROM sqlreg.cc WHERE (true) AND pg_catalog.num_nulls((dup)) = 0 GROUP BY (dup) HAVING pg_catalog.count(*) > 1 LIMIT 1)
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new unique index (checked: SELECT 1 FROM sqlreg.cc WHERE ((v < 10)) AND pg_catalog.num_nulls(((v % 4))) = 0 GROUP BY ((v % 4)) HAVING pg_catalog.count(*) > 1 LIMIT 1)
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new not null (checked: SELECT 1 FROM sqlreg.cc WHERE pg_catalog.num_nulls(n) > 0 LIMIT 1)
+psql:<PATH>: ERROR:  insert or update on table "cc" violates foreign key constraint "cc_fk"
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+ leftover_columns
+------------------
+                0
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: CREATE UNIQUE INDEX CONCURRENTLY cannot be checked against cold data; create the index without CONCURRENTLY
+ALTER TABLE
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new check (checked: SELECT 1 FROM sqlreg.cc WHERE ((v > 3)) IS FALSE LIMIT 1)
+ALTER TABLE
+ALTER TABLE
+CREATE INDEX
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ rows | with_e
+------+--------
+   20 |      0
+(1 row)
+
+CREATE TABLE
+INSERT 0 20
+ALTER TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 20
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.ccp1, including cold storage, violate the new check (checked: SELECT 1 FROM sqlreg.ccp1 WHERE ((v > 3)) IS FALSE LIMIT 1)
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.ccp1 would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+ALTER TABLE

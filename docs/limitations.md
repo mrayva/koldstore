@@ -195,8 +195,16 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   stored options, all in one transaction (a failing DDL, e.g. a new key the data
   violates, rolls everything back; rows return to cold storage on the next
   flush; it holds the table locked and rewrites it, so it suits tables that fit
-  back in the heap). Defaults and constraints are not
-  retroactively enforced on older Parquet rows.
+  back in the heap).
+  Because PostgreSQL fills new columns and validates constraints for heap rows only,
+  these are checked against cold rows too, and the statement is rolled back if it cannot
+  hold: a new column with a default, `NOT NULL`, identity or generated value is refused
+  (cold rows would read NULL; add it bare and `SET DEFAULT` afterwards for new rows, or
+  use `rebuild_table`), as is changing a generated expression or adding an exclusion
+  constraint. New or validated `CHECK`, `NOT NULL`, `UNIQUE` and foreign key constraints
+  are checked through the merged hot and cold view, which reads cold data and holds the
+  DDL lock meanwhile. `CREATE UNIQUE INDEX CONCURRENTLY` is refused. Constraints added
+  with `ALTER DOMAIN` are not checked against cold rows.
 - `COPY <table> TO ...` (the plain table form, including what `pg_dump` issues for table data)
   never goes through the planner, so on its own it would export the hot heap only
   ([#126](https://github.com/kalamdb/koldstore/issues/126)). When the table has cold data it is
