@@ -91,7 +91,7 @@ pub(crate) fn lock_keys_within(
         pending = failed;
         // SAFETY: plain sleep, then honour cancel/terminate requests while waiting.
         unsafe { pgrx::pg_sys::pg_usleep(5_000) };
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     }
 }
 

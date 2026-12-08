@@ -133,7 +133,7 @@ unsafe fn probe_pk_attnums(table_oid: pg_sys::Oid) -> Option<Vec<i16>> {
 unsafe fn hierarchy_parent_primary_key_attnums(table_oid: pg_sys::Oid) -> Option<Vec<i16>> {
     unsafe {
         let relation = pgrx::PgRelation::with_lock(table_oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-        let class = relation.rd_rel;
+        let class = (*relation.as_ptr()).rd_rel;
         if class.is_null() {
             return None;
         }

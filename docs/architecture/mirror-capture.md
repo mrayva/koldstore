@@ -114,8 +114,11 @@ checkpoint only on a later pass, making replay after a crash safe.
 
 Each apply tick holds the database slot lock only for that transaction. That
 lock is not a heap lock: application DML on the source table does not take it.
-The applier try-locks and yields when flush finalize holds the slot lock, so
-finalize can prune without the applier immediately re-taking the lock.
+The applier try-locks and yields when flush finalize holds the slot lock.
+While finalize is still polling, it sets a shared flag and the applier skips
+new acquires so that poll can win a gap. A flush that already holds the lock
+does not look at the flag, so the other flush hits the deadline and records
+a job error.
 
 Sequence allocation is always above the durable high watermark and any flush
 prune floor. This prevents a post-restart or concurrent flush apply from

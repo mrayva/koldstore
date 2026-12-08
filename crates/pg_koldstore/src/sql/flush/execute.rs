@@ -795,11 +795,18 @@ pub(super) fn finalize_flush(
     })
 }
 
-/// Tries the slot lock with bounded backoff; never blocks indefinitely.
+/// Polls the slot lock for up to `wait`.
 ///
 /// Callers run finalize fence work while the lock is held. Nested apply uses
 /// [`apply_bounded_locked`] so we do not depend on re-entrant blocking lock.
-/// The WAL applier also try-locks and yields when this waiter holds the lock.
+/// The poll asks the WAL applier to skip new acquires, so a busy applier leaves
+/// a gap. A holder that keeps the lock returns the deadline error and leaves the
+/// transaction usable, so the flush job can be marked failed.
+///
+/// # Errors
+///
+/// Returns an error when the deadline passes or PostgreSQL cannot evaluate
+/// the lock. The deadline error is the job's `error_trace`.
 fn with_slot_lock_retry<T>(
     wait: std::time::Duration,
     body: impl FnOnce() -> Result<T, String>,
@@ -809,20 +816,32 @@ fn with_slot_lock_retry<T>(
     let database_oid = unsafe { pgrx::pg_sys::MyDatabaseId }.to_u32();
     let deadline = std::time::Instant::now() + wait;
     const SLEEP_MS: u64 = 50;
+    struct ClearSlotWanted(u32);
+    impl Drop for ClearSlotWanted {
+        fn drop(&mut self) {
+            crate::worker::wake::set_slot_lock_wanted(self.0, false);
+        }
+    }
     crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::BeforeSlotLock)?;
-    loop {
+    crate::worker::wake::set_slot_lock_wanted(database_oid, true);
+    let _clear = ClearSlotWanted(database_oid);
+    let acquired = loop {
         if try_lock_slot(database_oid)? {
-            crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::AfterSlotLock)?;
-            return body();
+            break true;
         }
         if std::time::Instant::now() >= deadline {
-            break;
+            break false;
         }
         pgrx::log!("koldstore flush: slot lock busy; retrying");
         std::thread::sleep(std::time::Duration::from_millis(SLEEP_MS));
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
+    };
+    drop(_clear);
+    if !acquired {
+        return Err("flush finalize could not acquire slot lock before deadline".to_string());
     }
-    Err("flush finalize could not acquire slot lock before deadline".to_string())
+    crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::AfterSlotLock)?;
+    body()
 }
 
 /// Drops flush-scoped caches and requests allocator page release.
@@ -1258,7 +1277,7 @@ fn flush_already_in_progress_message(table_oid: pgrx::pg_sys::Oid) -> String {
 /// Runs flush while already holding the session table-job lock (executor / inline).
 ///
 /// Does **not** hold the slot/apply lock during Parquet encode or object upload.
-/// Slot lock is acquired only inside finalize fence paths via try-lock + retry.
+/// Slot lock is acquired only inside finalize fence paths, waiting on the queue.
 ///
 /// Uses [`FlushCommitStyle::Nested`]: claim + work stay in the caller's
 /// transaction (required for `#[pg_test]` / inline mode).

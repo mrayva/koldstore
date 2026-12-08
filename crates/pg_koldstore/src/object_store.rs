@@ -121,7 +121,7 @@ fn check_object_store_interrupts() {
     if crate::thread_guard::is_foreign() {
         return;
     }
-    pgrx::check_for_interrupts!();
+    pgrx::check_for_interrupts();
 }
 
 /// Returns how many ObjectStore clients are cached in this backend (tests).

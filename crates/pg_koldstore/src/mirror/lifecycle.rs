@@ -278,8 +278,10 @@ fn validate_slot(slot: &str) -> Result<(), String> {
 ///
 /// Transaction-scoped advisory lock. Flush must not hold this during Parquet
 /// encode/upload — only during claim-time watermark reads (optional) and the
-/// finalize fence. Flush finalize and the WAL applier both [`try_lock_slot`] so
-/// a waiting finalize is not starved by the next apply tick.
+/// finalize fence. Finalize polls [`try_lock_slot`] and asks the WAL applier
+/// to skip new acquires while it waits. A holder that keeps the lock (a parked
+/// flush) makes that poll fail with the deadline error instead of aborting
+/// the statement.
 pub(crate) fn lock_slot(database_oid: u32) -> Result<(), String> {
     lock_database(APPLY_LOCK_NAMESPACE, database_oid)
 }
@@ -347,7 +349,7 @@ pub(super) fn wait_until_slot_inactive(slot: &str) -> Result<(), String> {
                 }
                 std::thread::sleep(SLOT_INACTIVE_POLL);
                 // Allow CANCEL / postmaster death between polls.
-                pgrx::check_for_interrupts!();
+                pgrx::check_for_interrupts();
             }
         }
     }
@@ -460,7 +462,7 @@ pub(crate) fn stop_async_mirror_applier(database_oid: u32, slot: &str) -> Result
             }
         }
         std::thread::sleep(SLOT_INACTIVE_POLL);
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     }
 }
 

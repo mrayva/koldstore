@@ -1077,7 +1077,7 @@ fn take_slot_lock_polling() -> Result<(), String> {
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     }
 }
 
@@ -1127,7 +1127,7 @@ pub fn fence_for_read() -> Result<(), String> {
             super::fence_progress::note_fence(fence.get());
             return Ok(());
         }
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
     }
 }
 

@@ -381,7 +381,7 @@ fn acquire_sealed(table_oid: pgrx::pg_sys::Oid, ttl_s: i32, wait: bool, verified
                         lease.ttl_s * 1000 - remaining
                     ));
                 }
-                pgrx::check_for_interrupts!();
+                pgrx::check_for_interrupts();
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 now = now_ms();
                 existing = current(&target)?;

@@ -30,13 +30,13 @@ KoldStore includes a working experimental PostgreSQL extension, reproducible ben
     />
   </a>
   <img
-    src="https://img.shields.io/badge/PostgreSQL-15%E2%80%9318-336791"
-    alt="PostgreSQL 15–18"
+    src="https://img.shields.io/badge/PostgreSQL-15%E2%80%9319-336791"
+    alt="PostgreSQL 15–19"
   />
   <a href="https://www.rust-lang.org/">
     <img
-      src="https://img.shields.io/badge/Rust-1.96%2B-orange.svg"
-      alt="Rust 1.96+"
+      src="https://img.shields.io/badge/Rust-1.99.1%2B-orange.svg"
+      alt="Rust 1.99.1+"
     />
   </a>
   <a href="https://www.apache.org/licenses/LICENSE-2.0">
@@ -53,6 +53,19 @@ KoldStore includes a working experimental PostgreSQL extension, reproducible ben
 > The current implementation can manage existing tables, capture committed changes, flush historical rows to Parquet, and query supported hot and cold data through the original table.
 >
 > Direct cold-row DML, compaction, coordinated backup and recovery, broader schema evolution, and several execution optimizations remain under active research.
+
+## A long-run storage win
+
+KoldStore is not a way to beat PostgreSQL on raw throughput. On a fresh table it can be somewhat slower, because mirroring committed WAL and flushing historical rows to Parquet has a cost.
+
+The win is long-run. As a table ages and rows accumulate, the hot heap stays small, indexes stay tight, and `VACUUM` (including `VACUUM FULL`) has far less to process. Index maintenance and ordinary operations stay cheap instead of growing with the retained history.
+
+Manage only the tables that grow forever. In a TPC-C-style workload, the append-heavy `HISTORY` table is offloaded to Parquet while customer, orders, and stock keep working as usual inside PostgreSQL.
+
+Measured on `166efdc`:
+
+- CI storage bench (10,000 rows, 8,000 flushed): hot heap plus `__cl` mirror 1.27 MiB versus 5.59 MiB plain; total hot and cold storage 2.15 MiB versus 6.42 MiB; `VACUUM` 43.7 ms versus 303.8 ms.
+- HammerDB TPROC-C, PostgreSQL 18, release build, 2 warehouses, 2 virtual users, 2 minutes, only `HISTORY` managed: mean NOPM about 21% lower than plain PostgreSQL on the same VM and the same seed. That short run is the offload cost, not the storage win.
 
 ## Why KoldStore?
 
@@ -120,7 +133,7 @@ KoldStore is organized around concrete research questions rather than only a fea
 | Segment and row-group pruning | 🧪 Working baseline |
 | Latest-state `changes_since` cursor | 🧪 Working baseline |
 | Durable migration and flush jobs | ✅ Working baseline |
-| PostgreSQL 15–18 build and experimental runtime matrix | 🧪 Tested |
+| PostgreSQL 15–19 build and experimental runtime matrix | 🧪 Tested |
 | Standard DML against cold-only rows | ❌ Not supported yet |
 | Global hot+cold `UNIQUE` and foreign keys | ❌ Not supported |
 | Compaction (`compact_table`) | 🧪 Working baseline |
@@ -421,7 +434,7 @@ keep PostgreSQL as the application interface
 
 ## Requirements
 
-- PostgreSQL 15, 16, 17, or 18
+- PostgreSQL 15, 16, 17, 18, or 19
 - `shared_preload_libraries = 'koldstore'`
 - `wal_level = logical`
 - A primary key on every managed table

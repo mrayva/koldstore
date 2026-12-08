@@ -1,25 +1,24 @@
 name: Release
 
 on:
+  # Pull requests build every supported package (no GitHub Release, no Docker
+  # push). workflow_dispatch with github_release creates a draft release only.
+  # docker_push still controls image publishing.
+  pull_request:
   workflow_dispatch:
     inputs:
       run_pgrx_tests:
-        description: "Run cargo pgrx test + E2E on PostgreSQL 15–18 before packaging"
+        description: "Run cargo pgrx test + E2E on PostgreSQL 15–19 before packaging"
         type: boolean
         required: false
         default: true
       github_release:
-        description: "Publish GitHub Release"
+        description: "Create a draft GitHub Release (does not publish it)"
         type: boolean
         required: false
         default: false
-      pre_release:
-        description: "Mark GitHub Release as pre-release when creating a new tag (ignored if that tag is already a full/latest release)"
-        type: boolean
-        required: false
-        default: true
       docker_push:
-        description: "Build/push Docker images: PG18 (amd64+arm64, latest) + PG16 (amd64). Optionally enable PG17 below."
+        description: "Build/push Docker images: PG18 (amd64+arm64, latest) + PG16 and PG19 (PG19 amd64+arm64). Optionally enable PG17 below."
         type: boolean
         required: false
         default: false
@@ -45,9 +44,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_VERSION: "1.96.0"
-  PGRX_VERSION: "0.19.1"
-  RUSTUP_TOOLCHAIN: "1.96.0"
+  RUST_VERSION: "1.99.1"
+  PGRX_VERSION: "0.20.1"
+  RUSTUP_TOOLCHAIN: "1.99.1"
   CARGO_ENCODED_RUSTFLAGS: ""
   CARGO_PROFILE: release-pg-dist
   DOCKER_PG_DISTRO: "ubuntu24.04"
@@ -81,6 +80,9 @@ jobs:
     name: Rust Checks
     runs-on: ubuntu-24.04
     needs: read_version
+    # PR CI already runs fmt, clippy, and unit tests. Dispatch still runs them
+    # here so a release cannot publish a tree that fails those checks.
+    if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
 
@@ -112,7 +114,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [15, 16, 17, 18]
+        pg: [15, 16, 17, 18, 19]
     env:
       PG_VER: ${{ matrix.pg }}
       KOLDSTORE_E2E_PGVERSION: ${{ matrix.pg }}
@@ -204,6 +206,7 @@ jobs:
         always() &&
         !cancelled() &&
         !failure() &&
+        (needs.rust_checks.result == 'success' || needs.rust_checks.result == 'skipped') &&
         (needs.pgrx_tests.result == 'success' || needs.pgrx_tests.result == 'skipped')
       }}
     strategy:
@@ -217,6 +220,8 @@ jobs:
           - { pg: 17, arch: amd64, distro: ubuntu24.04, runner: ubuntu-24.04 }
           - { pg: 18, arch: amd64, distro: ubuntu24.04, runner: ubuntu-24.04 }
           - { pg: 18, arch: arm64, distro: ubuntu24.04, runner: ubuntu-24.04-arm }
+          - { pg: 19, arch: amd64, distro: ubuntu24.04, runner: ubuntu-24.04 }
+          - { pg: 19, arch: arm64, distro: ubuntu24.04, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v7
 
@@ -265,6 +270,7 @@ jobs:
         always() &&
         !cancelled() &&
         !failure() &&
+        (needs.rust_checks.result == 'success' || needs.rust_checks.result == 'skipped') &&
         (needs.pgrx_tests.result == 'success' || needs.pgrx_tests.result == 'skipped')
       }}
     strategy:
@@ -319,14 +325,20 @@ jobs:
   build_linux_rocky:
     name: "Package · PG${{ matrix.pg }} · ${{ matrix.distro }} · ${{ matrix.arch }}"
     runs-on: ${{ matrix.runner }}
+    # rockylinux:9 does not bake PATH into the image config. After rustup
+    # prepends Cargo's bin via GITHUB_PATH, the runner rebuilds PATH from that
+    # config and drops Docker's default, so later steps cannot exec bash.
     container:
       image: rockylinux:9
+      env:
+        PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     needs: [read_version, rust_checks, pgrx_tests]
     if: >-
       ${{
         always() &&
         !cancelled() &&
         !failure() &&
+        (needs.rust_checks.result == 'success' || needs.rust_checks.result == 'skipped') &&
         (needs.pgrx_tests.result == 'success' || needs.pgrx_tests.result == 'skipped')
       }}
     strategy:
@@ -335,6 +347,8 @@ jobs:
         include:
           - { pg: 18, arch: amd64, distro: rocky9, runner: ubuntu-24.04 }
           - { pg: 18, arch: arm64, distro: rocky9, runner: ubuntu-24.04-arm }
+          - { pg: 19, arch: amd64, distro: rocky9, runner: ubuntu-24.04 }
+          - { pg: 19, arch: arm64, distro: rocky9, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v7
 
@@ -370,16 +384,22 @@ jobs:
           retention-days: 90
 
   build_macos:
-    name: Package · PG18 · macos · arm64
-    runs-on: macos-14
+    name: "Package · PG${{ matrix.pg }} · macos · arm64"
+    # GitHub retired the macos-14 image on 2026-11-02. macos-15 is still arm64.
+    runs-on: macos-15
     needs: [read_version, rust_checks, pgrx_tests]
     if: >-
       ${{
         always() &&
         !cancelled() &&
         !failure() &&
+        (needs.rust_checks.result == 'success' || needs.rust_checks.result == 'skipped') &&
         (needs.pgrx_tests.result == 'success' || needs.pgrx_tests.result == 'skipped')
       }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [18, 19]
     steps:
       - uses: actions/checkout@v7
 
@@ -389,26 +409,26 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-macos-arm64-pg18
+          shared-key: release-macos-arm64-pg${{ matrix.pg }}
           cache-on-failure: true
 
       - name: Build macOS package
         run: |
           bash scripts/build/macos-arm64.sh \
-            --pg 18 \
+            --pg "${{ matrix.pg }}" \
             --version "${{ needs.read_version.outputs.version }}" \
             --install-deps
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v7
         with:
-          name: pkg-pg18-macos-arm64
+          name: pkg-pg${{ matrix.pg }}-macos-arm64
           path: dist/${{ needs.read_version.outputs.version }}/*.tar.gz
           if-no-files-found: error
           retention-days: 90
 
   build_windows:
-    name: Package · PG18 · windows · amd64
+    name: "Package · PG${{ matrix.pg }} · windows · amd64"
     runs-on: windows-latest
     needs: [read_version, rust_checks, pgrx_tests]
     if: >-
@@ -416,8 +436,13 @@ jobs:
         always() &&
         !cancelled() &&
         !failure() &&
+        (needs.rust_checks.result == 'success' || needs.rust_checks.result == 'skipped') &&
         (needs.pgrx_tests.result == 'success' || needs.pgrx_tests.result == 'skipped')
       }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [18, 19]
     steps:
       - uses: actions/checkout@v7
 
@@ -431,7 +456,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-windows-amd64-pg18
+          shared-key: release-windows-amd64-pg${{ matrix.pg }}
           cache-on-failure: true
 
       - name: Install LLVM
@@ -453,12 +478,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          ./scripts/build/windows.ps1 -Pg 18 -Version "${{ needs.read_version.outputs.version }}"
+          ./scripts/build/windows.ps1 -Pg ${{ matrix.pg }} -Version "${{ needs.read_version.outputs.version }}"
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v7
         with:
-          name: pkg-pg18-windows-amd64
+          name: pkg-pg${{ matrix.pg }}-windows-amd64
           path: dist/${{ needs.read_version.outputs.version }}/*.zip
           if-no-files-found: error
           retention-days: 90
@@ -481,6 +506,8 @@ jobs:
         !failure()
       }}
     steps:
+      - uses: actions/checkout@v7
+
       - name: Download release artifacts
         uses: actions/download-artifact@v8
         with:
@@ -506,43 +533,18 @@ jobs:
           sha256sum "${assets[@]}" > SHA256SUMS
           ls -lh
 
-      - name: Resolve prerelease flag
-        id: prerelease
-        shell: bash
-        env:
-          REQUESTED_PRERELEASE: ${{ inputs.pre_release }}
-          TAG: ${{ needs.read_version.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          requested="${REQUESTED_PRERELEASE}"
-          effective="${requested}"
-          reason="new release; using workflow input pre_release=${requested}"
-
-          if release_json="$(gh release view "${TAG}" --json isPrerelease,isLatest 2>/dev/null)"; then
-            is_prerelease="$(printf '%s' "${release_json}" | jq -r '.isPrerelease')"
-            is_latest="$(printf '%s' "${release_json}" | jq -r '.isLatest')"
-            if [[ "${is_prerelease}" == "false" ]]; then
-              # Never demote a published full/latest release to pre-release.
-              effective="false"
-              reason="tag ${TAG} already published as a full release (isLatest=${is_latest}); preserving non-prerelease"
-            else
-              reason="tag ${TAG} already exists as a pre-release; using workflow input pre_release=${requested}"
-            fi
-          fi
-
-          {
-            echo "effective=${effective}"
-            echo "reason=${reason}"
-          } >> "$GITHUB_OUTPUT"
-          echo "::notice::GitHub Release prerelease=${effective} (${reason})"
-
+      # The action creates the release as a draft, uploads assets, then
+      # publishes unless draft stays true. This step never publishes and
+      # never marks the release as a pre-release.
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.read_version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          prerelease: ${{ steps.prerelease.outputs.effective }}
+          draft: true
+          prerelease: false
+          make_latest: false
+          body_path: docs/release-notes/${{ needs.read_version.outputs.tag }}.md
           generate_release_notes: true
           files: |
             dist/${{ needs.read_version.outputs.version }}/*.deb
@@ -555,6 +557,7 @@ jobs:
   # Publish try-it images (prebuilt koldstore + pg_cron) to Docker Hub and GHCR.
   # Default when docker_push=true:
   #   PG18 → amd64 + arm64 (also :latest)
+  #   PG19 → amd64 + arm64
   #   PG16 → amd64 only
   # Optional docker_push_pg17=true:
   #   PG17 → amd64 only
@@ -597,10 +600,23 @@ jobs:
                   "platform": "linux/arm64",
                   "runner": "ubuntu-24.04-arm",
               },
+              {
+                  "pg_major": 19,
+                  "arch": "amd64",
+                  "platform": "linux/amd64",
+                  "runner": "ubuntu-24.04",
+              },
+              {
+                  "pg_major": 19,
+                  "arch": "arm64",
+                  "platform": "linux/arm64",
+                  "runner": "ubuntu-24.04-arm",
+              },
           ]
           promote = [
               {"pg_major": 16, "promote_latest": False, "arches": "amd64"},
               {"pg_major": 18, "promote_latest": True, "arches": "amd64 arm64"},
+              {"pg_major": 19, "promote_latest": False, "arches": "amd64 arm64"},
           ]
           if include_pg17:
               build.append(

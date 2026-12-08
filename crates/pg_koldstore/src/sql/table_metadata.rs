@@ -842,7 +842,7 @@ fn wait_for_publication_value(table_oid: pgrx::pg_sys::Oid, want: i64, timeout_m
                  and this follower has applied {seen}"
             ));
         }
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -906,7 +906,7 @@ pub fn wait_for_replication_pg(
         if started.elapsed() >= deadline {
             pgrx::error!("timed out after {timeout_ms} ms waiting for replication to reach {lsn}");
         }
-        pgrx::check_for_interrupts!();
+        pgrx::check_for_interrupts();
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

@@ -49,6 +49,6 @@ pub(crate) use wal::register_from_supervisor as register_wal_applier_from_superv
 /// waited forever for an idle worker. Same return value as the pgrx call.
 pub(crate) fn wait_latch_interruptible(timeout: Option<std::time::Duration>) -> bool {
     let keep_running = pgrx::bgworkers::BackgroundWorker::wait_latch(timeout);
-    pgrx::check_for_interrupts!();
+    pgrx::check_for_interrupts();
     keep_running
 }
