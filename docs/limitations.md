@@ -264,6 +264,22 @@ highly selective filter over a broad-scan strategy still estimates as if it
 might match everything cold. Tracked in
 [#124](https://github.com/kalamdb/koldstore/issues/124).
 
+## Logical publications
+
+A table with a flush policy cannot be in a logical publication. Replication carries the heap, not the
+table's contents: a flush reaches subscribers as `DELETE`s; `hydrate_pk`, `update_row`, `delete_row`
+and `unmanage_table` send `INSERT`s of rows a subscriber may still hold, which stalls its apply on a
+duplicate key; and `purge_where` on cold rows sends nothing. `origin = none` suppresses only the flush
+`DELETE`s.
+
+`CREATE`/`ALTER PUBLICATION`, `manage_table` with a hot row limit, and flush itself are refused. A
+flush stopped this way records a failed job and leaves the rows hot.
+
+`koldstore.allow_published_tables = on` (superuser) lifts the refusal, for subscribers that read the
+same cold storage (the follower setup). Set it in the server or database configuration, since flush
+runs in background workers. Hot-only management (no hot row limit) and Spock replication sets are not
+affected.
+
 ## Extensions that run Postgres on helper threads
 
 Some extensions (`pg_duckdb`, `pg_ducklake`) run Postgres work, such as SPI or subtransactions

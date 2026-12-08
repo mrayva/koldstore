@@ -26,6 +26,8 @@ for n in a b; do
   cat >> $W/$n/postgresql.conf <<EOC
 shared_preload_libraries = 'koldstore'
 wal_level = logical
+# The follower reads the shared cold tier, so publishing the tiered table is intended here.
+koldstore.allow_published_tables = on
 max_replication_slots = 10
 max_wal_senders = 10
 max_worker_processes = 40

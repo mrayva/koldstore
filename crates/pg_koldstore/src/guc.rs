@@ -55,6 +55,8 @@ static SPOCK_RECONCILE_DATABASES: GucSetting<Option<CString>> = GucSetting::<Opt
 #[cfg(feature = "pg")]
 static CATALOG_SYNC_INTERVAL: GucSetting<i32> = GucSetting::<i32>::new(0);
 #[cfg(feature = "pg")]
+static ALLOW_PUBLISHED_TABLES: GucSetting<bool> = GucSetting::<bool>::new(false);
+#[cfg(feature = "pg")]
 static FOLLOWER_ACK_MAX_AGE: GucSetting<i32> = GucSetting::<i32>::new(3600);
 #[cfg(feature = "pg")]
 static PUBLISHED_TOMBSTONE_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(10_000);
@@ -204,6 +206,14 @@ pub fn define_gucs() {
         c"By default a managed-table read that must consult cold storage fails once the same transaction has modified that table: logical decoding cannot see uncommitted work, so a cold row for a key changed in this transaction could be returned stale (upstream #121). Turn on to accept that risk.",
         &ALLOW_SAME_TXN_COLD_READS,
         GucContext::Userset,
+        flags,
+    );
+    GucRegistry::define_bool_guc(
+        c"koldstore.allow_published_tables",
+        c"Allows tables that move rows to cold storage to be in logical publications.",
+        c"Off by default: subscribers receive flush as DELETE and rehydration as duplicate INSERT, and miss purges of cold rows. Turn on only when they read the same cold storage. Flush runs in background workers, so set it in the server or database configuration. Superuser-only.",
+        &ALLOW_PUBLISHED_TABLES,
+        GucContext::Suset,
         flags,
     );
     GucRegistry::define_bool_guc(
@@ -672,6 +682,11 @@ pub const fn definitions() -> &'static [GucDefinition] {
             default_value: "off",
         },
         GucDefinition {
+            name: ALLOW_PUBLISHED_TABLES_GUC,
+            internal: false,
+            default_value: "off",
+        },
+        GucDefinition {
             name: CAPTURE_REPLICATED_CHANGES_GUC,
             internal: false,
             default_value: "off",
@@ -916,6 +931,7 @@ pub const ELECTION_PRIORITY_GUC: &str = "koldstore.election_priority";
 pub const ELECTION_CLAIM_DELAY_MS_GUC: &str = "koldstore.election_claim_delay_ms";
 pub const CATALOG_SYNC_DATABASES_GUC: &str = "koldstore.catalog_sync_databases";
 pub const CAPTURE_REPLICATED_CHANGES_GUC: &str = "koldstore.capture_replicated_changes";
+pub const ALLOW_PUBLISHED_TABLES_GUC: &str = "koldstore.allow_published_tables";
 pub const HYDRATING_GUC: &str = "koldstore.hydrating";
 pub const HYDRATE_TAKE_JOB_LOCK_GUC: &str = "koldstore.hydrate_take_job_lock";
 pub const HYDRATE_FENCE_MIRROR_GUC: &str = "koldstore.hydrate_fence_mirror";
@@ -969,6 +985,20 @@ pub fn hydrate_on_write() -> bool {
     #[cfg(feature = "pg")]
     {
         HYDRATE_ON_WRITE.get()
+    }
+
+    #[cfg(not(feature = "pg"))]
+    {
+        false
+    }
+}
+
+/// Whether tables that move rows to cold storage may be logically published.
+#[must_use]
+pub fn allow_published_tables() -> bool {
+    #[cfg(feature = "pg")]
+    {
+        ALLOW_PUBLISHED_TABLES.get()
     }
 
     #[cfg(not(feature = "pg"))]

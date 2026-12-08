@@ -19,6 +19,8 @@ pub mod integrity;
 pub mod job_lock;
 pub mod migrate;
 pub mod ops;
+#[cfg(feature = "pg")]
+pub mod published;
 pub mod session;
 #[cfg(feature = "pg")]
 pub mod summaries;

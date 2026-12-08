@@ -729,6 +729,7 @@ pub(super) fn finalize_flush(
     );
     // The lease can expire during a long flush; check again before anything becomes visible.
     crate::sql::leader_lease::require_lease(table_oid, "publish a flush")?;
+    crate::sql::published::require_unpublished(table_oid, "publish a flush")?;
     write_manifest_with_client(client, &outcome.manifest_path, &outcome.manifest)?;
     // Manifest object published; no lock is held, so concurrent writers still run here.
     crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::AfterManifestPublish)?;
@@ -1101,6 +1102,7 @@ pub(crate) fn flush_table_pg_impl(
 ) -> Result<FlushTableResponse, String> {
     crate::sql::table_metadata::refuse_on_follower(table_oid, "flush")?;
     crate::sql::leader_lease::require_lease(table_oid, "flush")?;
+    crate::sql::published::require_unpublished(table_oid, "flush")?;
     let execution = match crate::guc::flush_execution_mode() {
         crate::settings::FlushExecutionMode::Inline => "inline",
         crate::settings::FlushExecutionMode::Queue => "queue",
@@ -1398,6 +1400,9 @@ fn flush_after_claim(
         progress_total,
         target_seq,
     } = *claimed;
+    // Checked after the claim, not in it: a failed claim rolls back and is redispatched
+    // at once, while a failed attempt is recorded and backs off.
+    commit_style.run_spi(|| crate::sql::published::require_unpublished(table_oid, "run a flush"))?;
     let mut ctx = commit_style
         .run_spi(|| load_flush_prepared_context(table_oid, force, job_id, attempt_token))?;
     if commit_style.run_spi(|| crate::sql::migrate::refresh_active_schema_if_changed(table_oid))? {

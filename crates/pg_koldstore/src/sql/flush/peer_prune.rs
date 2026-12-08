@@ -29,6 +29,7 @@ pub(crate) fn prune_covered(
     if snapshot.scope_column.is_some() {
         return Err("peer prune does not support user-scoped tables".into());
     }
+    crate::sql::published::require_unpublished(table_oid, "prune hot rows")?;
     let Some(manifest) = crate::catalog::cache::cached_manifest_scan_context(table_oid, &[])?
     else {
         return Ok(json!({ "segments": 0, "rows_read": 0, "hot_pruned": 0 }));

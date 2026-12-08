@@ -106,6 +106,8 @@ mod process_utility {
             let mut dropped_index_tables: Vec<pg_sys::Oid> = Vec::new();
             let mut renamed_schema = None;
             let mut copy_from_oid = None;
+            // Publication this statement creates or adds to.
+            let mut publication = None;
             // Partitions created or attached by this statement; a partition template manages them.
             let mut new_partitions: Vec<*mut pg_sys::RangeVar> = Vec::new();
             if !copied.is_null() && !(*copied).utilityStmt.is_null() {
@@ -176,6 +178,17 @@ mod process_utility {
                             rewrite_copy_table_to_with_cold_data(stmt);
                         }
                     }
+                    pg_sys::NodeTag::T_CreatePublicationStmt => {
+                        let stmt = (*copied).utilityStmt.cast::<pg_sys::CreatePublicationStmt>();
+                        publication = Some((*stmt).pubname);
+                    }
+                    pg_sys::NodeTag::T_AlterPublicationStmt => {
+                        let stmt = (*copied).utilityStmt.cast::<pg_sys::AlterPublicationStmt>();
+                        // Dropping members can only help, so it is never refused.
+                        if (*stmt).action != pg_sys::AlterPublicationAction::AP_DropObjects {
+                            publication = Some((*stmt).pubname);
+                        }
+                    }
                     pg_sys::NodeTag::T_TruncateStmt => {
                         let stmt = (*copied).utilityStmt.cast::<pg_sys::TruncateStmt>();
                         truncate_oids = truncate_table_oids(stmt);
@@ -216,6 +229,14 @@ mod process_utility {
                     if let Some(oid) = relation_oid_from_range_var(relation) {
                         crate::sql::migrate::partition::auto_manage_new_partition(oid);
                     }
+                }
+            }
+            if let Some(name) = publication {
+                if !name.is_null() && crate::catalog::cache::managed_catalog_ready() {
+                    pg_sys::CommandCounterIncrement();
+                    let name = core::ffi::CStr::from_ptr(name).to_string_lossy();
+                    crate::sql::published::reject_publishing_tiered(&name)
+                        .unwrap_or_else(|error| pgrx::error!("koldstore: {error}"));
                 }
             }
             if let Some(table_oid) = copy_from_oid {

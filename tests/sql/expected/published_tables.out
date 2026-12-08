@@ -1,0 +1,52 @@
+SET
+CREATE TABLE
+INSERT 0 20
+ managed
+---------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: cannot publish sqlreg.pt, which moves rows to cold storage: its subscribers would receive flush as DELETE and rehydration as duplicate INSERT, and would miss purges of cold rows. Set koldstore.allow_published_tables = on only if the subscribers read the same cold storage (set it where background workers see it too)
+psql:<PATH>: ERROR:  koldstore: cannot publish sqlreg.pt, which moves rows to cold storage: its subscribers would receive flush as DELETE and rehydration as duplicate INSERT, and would miss purges of cold rows. Set koldstore.allow_published_tables = on only if the subscribers read the same cold storage (set it where background workers see it too)
+psql:<PATH>: ERROR:  koldstore: cannot publish sqlreg.pt, which moves rows to cold storage: its subscribers would receive flush as DELETE and rehydration as duplicate INSERT, and would miss purges of cold rows. Set koldstore.allow_published_tables = on only if the subscribers read the same cold storage (set it where background workers see it too)
+CREATE PUBLICATION
+psql:<PATH>: ERROR:  koldstore: cannot publish sqlreg.pt, which moves rows to cold storage: its subscribers would receive flush as DELETE and rehydration as duplicate INSERT, and would miss purges of cold rows. Set koldstore.allow_published_tables = on only if the subscribers read the same cold storage (set it where background workers see it too)
+ publications_of_pt
+--------------------
+                  0
+(1 row)
+
+CREATE TABLE
+ALTER PUBLICATION
+CREATE TABLE
+ hot_only_managed
+------------------
+ t
+(1 row)
+
+ALTER PUBLICATION
+CREATE TABLE
+ALTER PUBLICATION
+psql:<PATH>: ERROR:  migrate table failed: cannot manage this table with a hot row limit: the table is in publication sqlreg_p4; its subscribers would receive flush as DELETE and rehydration as duplicate INSERT, and would miss purges of cold rows. Set koldstore.allow_published_tables = on only if the subscribers read the same cold storage (set it where background workers see it too)
+SET
+ALTER PUBLICATION
+RESET
+psql:<PATH>: WARNING:  koldstore flush_table failed: cannot flush: the table is in publication sqlreg_p4; its subscribers would receive flush as DELETE and rehydration as duplicate INSERT, and would miss purges of cold rows. Set koldstore.allow_published_tables = on only if the subscribers read the same cold storage (set it where background workers see it too)
+psql:<PATH>: ERROR:  flush table failed: cannot flush: the table is in publication sqlreg_p4; its subscribers would receive flush as DELETE and rehydration as duplicate INSERT, and would miss purges of cold rows. Set koldstore.allow_published_tables = on only if the subscribers read the same cold storage (set it where background workers see it too)
+ cold_segments
+---------------
+             0
+(1 row)
+
+ALTER PUBLICATION
+ flushed
+---------
+ t
+(1 row)
+
+ rows
+------
+   20
+(1 row)
+
+DROP PUBLICATION

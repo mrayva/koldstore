@@ -121,6 +121,11 @@ pub(crate) fn manage_table_pg_impl(
     // Validate logical decoding before taking the transaction-scoped job lock.
     crate::mirror::lifecycle::prepare_capture()
         .unwrap_or_else(|error| pgrx::error!("migrate table failed: {error}"));
+    // After capture provisioning, which refuses a transaction that already holds an XID.
+    if hot_row_limit.is_some() {
+        crate::sql::published::require_unpublished(table_oid, "manage this table with a hot row limit")
+            .unwrap_or_else(|error| pgrx::error!("migrate table failed: {error}"));
+    }
     let table_oid_u32 = table_oid.to_u32();
     let table_oid = pgrx::pg_sys::Oid::from(table_oid_u32);
     let _table_lock = crate::sql::job_lock::TableJobLockGuard::lock(table_oid)
