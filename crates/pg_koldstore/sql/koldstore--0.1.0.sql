@@ -454,6 +454,12 @@ BEGIN
 END;
 $$;
 
+-- Row-counter maintenance is the extension's own; callers run it as the extension owner.
+REVOKE ALL ON FUNCTION koldstore.internal_ensure_manifest_row(oid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION koldstore.internal_bump_row_counts(oid, bigint, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION koldstore.internal_apply_flush_row_counts(oid, bigint, bigint, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION koldstore.internal_refresh_row_counts(oid, bigint, bigint) FROM PUBLIC;
+
 REVOKE ALL ON
   koldstore.storage,
   koldstore.schemas,

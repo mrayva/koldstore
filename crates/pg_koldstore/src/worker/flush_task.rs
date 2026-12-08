@@ -181,6 +181,7 @@ fn select_due_auto_flush_tables() -> Result<(Option<u32>, bool, Option<i64>), St
     security_definer
 )]
 pub fn run_flush_scheduler_tick_pg() -> bool {
+    crate::security::require_superuser("run a flush scheduler tick");
     let reclaimed = crate::sql::flush::jobs::reclaim_orphan_running_flush_jobs()
         .unwrap_or_else(|error| pgrx::error!("flush recovery tick failed: {error}"));
     if reclaimed > 0 {

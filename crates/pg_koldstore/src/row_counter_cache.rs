@@ -101,14 +101,21 @@ pub fn flush_pending_deltas_in_transaction() -> Result<(), String> {
             continue;
         }
         let oid = pg_sys::Oid::from(table_oid);
-        let mirror_row_count = match crate::spi::update_one::<i64>(
-            &statement,
-            &[
-                DatumWithOid::from(oid),
-                DatumWithOid::from(hot_delta),
-                DatumWithOid::from(mirror_delta),
-            ],
-        ) {
+        // The counter functions are not executable by PUBLIC, and this can run in
+        // an ordinary role's transaction.
+        let bumped = crate::catalog::owner::with_extension_owner(|| {
+            crate::spi::update_one::<i64>(
+                &statement,
+                &[
+                    DatumWithOid::from(oid),
+                    DatumWithOid::from(hot_delta),
+                    DatumWithOid::from(mirror_delta),
+                ],
+            )
+            .map_err(|error| error.to_string())
+        })
+        .and_then(|result| result);
+        let mirror_row_count = match bumped {
             Ok(Some(count)) => count.max(0),
             Ok(None) => {
                 deltas.push((table_oid, (hot_delta, mirror_delta)));
@@ -161,14 +168,20 @@ pub fn flush_pending_deltas() {
         if hot_delta == 0 && mirror_delta == 0 {
             continue;
         }
-        if let Err(error) = crate::spi::update_in_xact_callback(
-            &statement,
-            &[
-                DatumWithOid::from(pg_sys::Oid::from(table_oid)),
-                DatumWithOid::from(hot_delta),
-                DatumWithOid::from(mirror_delta),
-            ],
-        ) {
+        let bumped = crate::catalog::owner::with_extension_owner(|| {
+            crate::spi::update_in_xact_callback(
+                &statement,
+                &[
+                    DatumWithOid::from(pg_sys::Oid::from(table_oid)),
+                    DatumWithOid::from(hot_delta),
+                    DatumWithOid::from(mirror_delta),
+                ],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        })
+        .and_then(|result| result);
+        if let Err(error) = bumped {
             deltas.push((table_oid, (hot_delta, mirror_delta)));
             restore_pending_deltas(deltas);
             pgrx::warning!("koldstore row counter flush failed for table oid {table_oid}: {error}");

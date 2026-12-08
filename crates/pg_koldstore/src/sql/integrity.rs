@@ -30,6 +30,7 @@ use koldstore_catalog::plan_verify_table_integrity;
     security_definer
 )]
 pub fn verify_table_integrity_pg(table_name: pgrx::PgRelation) -> pgrx::JsonB {
+    crate::security::require_relation_owner_or_superuser(table_name.oid(), "verify this table");
     verify_table_integrity_impl(table_name.oid())
         .map(pgrx::JsonB)
         .unwrap_or_else(|error| pgrx::error!("verify table integrity failed: {error}"))

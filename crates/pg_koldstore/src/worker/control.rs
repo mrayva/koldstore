@@ -42,6 +42,7 @@ pub(crate) fn require_async_mirror_worker() -> Result<(), String> {
     security_definer
 )]
 pub fn request_async_mirror_maintenance_pg() -> bool {
+    crate::security::require_superuser("request async mirror maintenance");
     if !crate::guc::async_mirror_worker_enabled() {
         return false;
     }
@@ -66,6 +67,7 @@ pub fn request_async_mirror_maintenance_pg() -> bool {
     security_definer
 )]
 pub fn set_async_mirror_ensure_paused_pg(paused: bool) -> bool {
+    crate::security::require_superuser("pause or resume async mirror maintenance");
     let database_oid = unsafe { pgrx::pg_sys::MyDatabaseId }.to_u32();
     if paused {
         if !crate::worker::wake::pause_ensure(database_oid) {

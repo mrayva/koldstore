@@ -1,0 +1,69 @@
+SET
+DROP ROLE
+CREATE ROLE
+GRANT
+CREATE TABLE
+INSERT 0 20
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+SET
+psql:<PATH>: ERROR:  must be owner of relation or superuser to read the change feed of this table
+psql:<PATH>: ERROR:  must be owner of relation or superuser to read the status of this table
+psql:<PATH>: ERROR:  must be owner of relation or superuser to verify this table
+psql:<PATH>: ERROR:  must be superuser to pause or resume async mirror maintenance
+psql:<PATH>: ERROR:  must be superuser to request async mirror maintenance
+psql:<PATH>: ERROR:  must be superuser to run a flush scheduler tick
+psql:<PATH>: ERROR:  must be superuser to record row counter deltas
+psql:<PATH>: ERROR:  permission denied for function internal_bump_row_counts
+psql:<PATH>: ERROR:  permission denied for function internal_apply_flush_row_counts
+psql:<PATH>: ERROR:  permission denied for function internal_refresh_row_counts
+psql:<PATH>: ERROR:  permission denied for function internal_ensure_manifest_row
+RESET
+ALTER TABLE
+SET
+ changes
+---------
+      20
+(1 row)
+
+ status
+--------
+ t
+(1 row)
+
+ integrity
+-----------
+ t
+(1 row)
+
+ deleted
+---------
+ t
+(1 row)
+
+RESET
+BEGIN
+ purged
+--------
+ t
+(1 row)
+
+COMMIT
+ mirrored
+----------
+ t
+(1 row)
+
+ remaining
+-----------
+        17
+(1 row)
+

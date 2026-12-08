@@ -69,6 +69,7 @@ fn changes_since_pg(
         name!(source, String),
     ),
 > {
+    crate::security::require_relation_owner_or_superuser(table_name.oid(), "read the change feed of this table");
     match changes_since_pg_impl(table_name.oid(), since_seq, Some(limit_rows), last_rows) {
         Ok(rows) => TableIterator::new(rows),
         Err(error) => pgrx::error!("changes_since failed: {error}"),

@@ -13,6 +13,7 @@ use koldstore_common::QualifiedTableName;
 #[cfg(feature = "pg")]
 #[pgrx::pg_extern(name = "table_status", schema = "koldstore", security_definer)]
 pub fn table_status_pg(table_name: pgrx::PgRelation) -> pgrx::JsonB {
+    crate::security::require_relation_owner_or_superuser(table_name.oid(), "read the status of this table");
     table_status_pg_impl(table_name.oid())
         .map(pgrx::JsonB)
         .unwrap_or_else(|error| pgrx::error!("table status failed: {error}"))

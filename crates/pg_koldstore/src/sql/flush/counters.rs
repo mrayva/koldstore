@@ -38,8 +38,11 @@ pub(crate) fn refresh_table_row_counters(
 
     let statement =
         plan_refresh_table_row_counters(table, mirror).map_err(|error| error.to_string())?;
-    crate::spi::update(&statement, &[DatumWithOid::from(table_oid)])
-        .map_err(|error| error.to_string())?;
+    crate::catalog::owner::with_extension_owner(|| {
+        crate::spi::update(&statement, &[DatumWithOid::from(table_oid)])
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })??;
     Ok(())
 }
 
@@ -54,5 +57,6 @@ fn internal_record_row_count_delta(
     hot_delta: i64,
     mirror_delta: i64,
 ) {
+    crate::security::require_superuser("record row counter deltas");
     crate::row_counter_cache::record_delta(table_oid, hot_delta, mirror_delta);
 }

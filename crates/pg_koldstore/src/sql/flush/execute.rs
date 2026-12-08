@@ -686,16 +686,19 @@ pub(crate) fn apply_flush_row_count_deltas(
     use pgrx::datum::DatumWithOid;
 
     let statement = plan_apply_flush_row_count_deltas().map_err(|error| error.to_string())?;
-    crate::spi::update(
-        &statement,
-        &[
-            DatumWithOid::from(table_oid),
-            DatumWithOid::from(mirror_pruned),
-            DatumWithOid::from(hot_pruned),
-            DatumWithOid::from(cold_rows_added),
-        ],
-    )
-    .map_err(|error| error.to_string())?;
+    crate::catalog::owner::with_extension_owner(|| {
+        crate::spi::update(
+            &statement,
+            &[
+                DatumWithOid::from(table_oid),
+                DatumWithOid::from(mirror_pruned),
+                DatumWithOid::from(hot_pruned),
+                DatumWithOid::from(cold_rows_added),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    })??;
     Ok(())
 }
 

@@ -703,3 +703,9 @@ AS 'MODULE_PATHNAME', 'renew_leader_lease_pg_wrapper';
 -- Manifest generation at which a compaction stopped listing the segment; the reaper deletes it
 -- once every live follower has acknowledged that generation, however far the leader has moved on.
 ALTER TABLE koldstore.cold_segments ADD COLUMN IF NOT EXISTS retired_generation bigint;
+
+-- Row-counter maintenance is the extension's own; callers run it as the extension owner.
+REVOKE ALL ON FUNCTION koldstore.internal_ensure_manifest_row(oid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION koldstore.internal_bump_row_counts(oid, bigint, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION koldstore.internal_apply_flush_row_counts(oid, bigint, bigint, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION koldstore.internal_refresh_row_counts(oid, bigint, bigint) FROM PUBLIC;
