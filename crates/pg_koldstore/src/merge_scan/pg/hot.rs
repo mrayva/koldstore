@@ -91,6 +91,8 @@ pub(super) struct HotMergeBatchReader {
     after_pk: Option<LogicalPk>,
     exhausted: bool,
     relation_owner: pg_sys::Oid,
+    /// Some column renders differently by session `TimeZone`, so rows are read in UTC.
+    zone_sensitive: bool,
 }
 
 impl HotMergeBatchReader {
@@ -104,6 +106,7 @@ impl HotMergeBatchReader {
             after_pk: None,
             exhausted: true,
             relation_owner,
+            zone_sensitive: false,
         }
     }
 
@@ -172,6 +175,7 @@ FROM (
             after_pk: None,
             exhausted: false,
             relation_owner,
+            zone_sensitive: super::mirror::zone_sensitive_relation(pg_sys::Oid::from(snapshot.table_oid.get())),
         })
     }
 
@@ -200,7 +204,7 @@ FROM (
         ));
         let rows =
             crate::catalog::owner::with_relation_owner_for_merge(self.relation_owner, || {
-                super::mirror::in_utc(|| with_hook_disabled(|| unsafe { execute_hot_rows_query(&sql, &self.pk_columns) }))
+                super::mirror::in_utc(self.zone_sensitive, || with_hook_disabled(|| unsafe { execute_hot_rows_query(&sql, &self.pk_columns) }))
             })?;
         let fetched = rows.len();
         if fetched < self.batch_size {

@@ -70,8 +70,9 @@ WHERE {where_clause}
         where_clause = where_clauses.join(" AND "),
     );
 
+    let zone_sensitive = zone_sensitive_named(mirror_relation);
     crate::catalog::owner::with_extension_owner(|| {
-        with_hook_disabled(|| unsafe { execute_mirror_overlay_query(&sql, &pk_columns) })
+        with_hook_disabled(|| unsafe { execute_mirror_overlay_query(&sql, &pk_columns, zone_sensitive) })
     })?
 }
 
@@ -127,9 +128,10 @@ WHERE mirror."op" {ops}
         ops = if include_live_keys { "IN (1, 2, 3)" } else { "= 3" },
     );
     let candidates_text = candidates.to_string();
+    let zone_sensitive = zone_sensitive_named(mirror_relation);
     crate::catalog::owner::with_extension_owner(|| {
         with_hook_disabled(|| unsafe {
-            execute_batched_mirror_probe(&sql, &pk_columns, &candidates_text)
+            execute_batched_mirror_probe(&sql, &pk_columns, &candidates_text, zone_sensitive)
         })
     })?
 }
@@ -138,17 +140,91 @@ unsafe fn execute_batched_mirror_probe(
     query: &str,
     pk_columns: &[PkColumn],
     pk_array_json: &str,
+    zone_sensitive: bool,
 ) -> Result<MirrorOverlay, String> {
     // Bind candidate PK JSON via format into a stable literal for SPI (read-only).
     let escaped = pk_array_json.replace('\'', "''");
     let bound_query = query.replace("$1::jsonb", &format!("'{escaped}'::jsonb"));
-    execute_mirror_overlay_query(&bound_query, pk_columns)
+    execute_mirror_overlay_query(&bound_query, pk_columns, zone_sensitive)
+}
+
+/// Whether a value of `typid` renders into JSON differently depending on the session `TimeZone`.
+/// Types that cannot be ruled out cheaply (composites, ranges, pseudo-types) count as sensitive.
+unsafe fn zone_sensitive_type(typid: pg_sys::Oid) -> bool {
+    unsafe {
+        if typid == pg_sys::TIMESTAMPTZOID {
+            return true;
+        }
+        match pg_sys::get_typtype(typid) as u8 {
+            b'b' => {
+                let element = pg_sys::get_element_type(typid);
+                element != pg_sys::InvalidOid && zone_sensitive_type(element)
+            }
+            b'd' => zone_sensitive_type(pg_sys::getBaseType(typid)),
+            b'e' => false,
+            _ => true,
+        }
+    }
+}
+
+/// Whether any column of relation `oid` renders differently depending on the session `TimeZone`.
+/// A relation that cannot be opened counts as sensitive.
+pub(super) fn zone_sensitive_relation(oid: pg_sys::Oid) -> bool {
+    unsafe {
+        let relation = pg_sys::try_relation_open(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        if relation.is_null() {
+            return true;
+        }
+        let tupdesc = pgrx::PgTupleDesc::from_pg_unchecked((*relation).rd_att);
+        let sensitive = tupdesc
+            .iter()
+            .any(|attribute| !attribute.is_dropped() && zone_sensitive_type(attribute.atttypid));
+        pg_sys::relation_close(relation, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        sensitive
+    }
+}
+
+/// [`zone_sensitive_relation`] for a relation known by name.
+fn zone_sensitive_named(table: &TableName) -> bool {
+    unsafe {
+        let schema = table.schema().and_then(|s| std::ffi::CString::new(s).ok());
+        let Ok(name) = std::ffi::CString::new(table.relation()) else {
+            return true;
+        };
+        let range_var = pg_sys::makeRangeVar(
+            schema.as_ref().map_or(std::ptr::null_mut(), |s| pg_sys::pstrdup(s.as_ptr())),
+            pg_sys::pstrdup(name.as_ptr()),
+            -1,
+        );
+        let oid = pg_sys::RangeVarGetRelidExtended(
+            range_var,
+            pg_sys::NoLock as pg_sys::LOCKMODE,
+            pg_sys::RVROption::RVR_MISSING_OK as u32,
+            None,
+            std::ptr::null_mut(),
+        );
+        oid == pg_sys::InvalidOid || zone_sensitive_relation(oid)
+    }
+}
+
+/// Whether the session `TimeZone` already is UTC, so setting it would change nothing.
+fn session_zone_is_utc() -> bool {
+    unsafe {
+        let zone = pg_sys::GetConfigOption(c"TimeZone".as_ptr(), true, false);
+        !zone.is_null() && std::ffi::CStr::from_ptr(zone).to_bytes() == b"UTC"
+    }
 }
 
 /// Runs `f` with the session `TimeZone` set to UTC, restoring it afterwards (an error aborts the
 /// (sub)transaction, which restores it too). A `timestamptz` key renders into `jsonb` in the session
 /// zone, while the cold side's keys are always rendered in UTC, so the overlay must be read in UTC.
-pub(super) fn in_utc<T>(f: impl FnOnce() -> T) -> T {
+///
+/// Only when `needed`: changing the setting runs extension assign hooks, and pg_duckdb's starts a
+/// DuckDB query, which fails while a `COPY ... (FORMAT parquet)` it is running holds its connection.
+pub(super) fn in_utc<T>(needed: bool, f: impl FnOnce() -> T) -> T {
+    if !needed || session_zone_is_utc() {
+        return f();
+    }
     // SAFETY: plain GUC bookkeeping; the nest level is closed on every non-error path.
     let nest = unsafe { pg_sys::NewGUCNestLevel() };
     unsafe {
@@ -171,8 +247,9 @@ pub(super) fn in_utc<T>(f: impl FnOnce() -> T) -> T {
 unsafe fn execute_mirror_overlay_query(
     query: &str,
     pk_columns: &[PkColumn],
+    zone_sensitive: bool,
 ) -> Result<MirrorOverlay, String> {
-    in_utc(|| unsafe { run_mirror_overlay_query(query, pk_columns) })
+    in_utc(zone_sensitive, || unsafe { run_mirror_overlay_query(query, pk_columns) })
 }
 
 unsafe fn run_mirror_overlay_query(

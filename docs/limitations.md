@@ -272,6 +272,15 @@ highly selective filter over a broad-scan strategy still estimates as if it
 might match everything cold. Tracked in
 [#124](https://github.com/kalamdb/koldstore/issues/124).
 
+## Exporting with `pg_duckdb`
+
+With `pg_duckdb` loaded, `COPY <managed table> TO '...' (FORMAT parquet)` is run by DuckDB, which holds
+its connection while Postgres produces the rows. Reading cold rows used to switch the session
+`TimeZone` to UTC for every table, and `pg_duckdb` reacts to that by running a DuckDB query, so every
+such export of a table with cold data failed ("connection has an open result"). The switch now
+happens only for tables with a `timestamptz` column (or a type that may contain one), and not when the
+session is already in UTC. For those tables, `SET timezone = 'UTC'` before the export.
+
 ## Logical publications
 
 A table with a flush policy cannot be in a logical publication. Replication carries the heap, not the
