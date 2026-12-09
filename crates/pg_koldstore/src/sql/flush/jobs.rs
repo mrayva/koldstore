@@ -514,11 +514,26 @@ FROM updated
     Ok((retry_at_ms > 0).then_some(retry_at_ms))
 }
 
+/// The table a job belongs to, or `None` when there is no such job.
+pub(crate) fn job_table_oid(job_id: uuid::Uuid) -> crate::error::PgResult<Option<pgrx::pg_sys::Oid>> {
+    use pgrx::datum::DatumWithOid;
+
+    match pgrx::Spi::get_one_with_args::<pgrx::pg_sys::Oid>(
+        "SELECT table_oid FROM koldstore.jobs WHERE id = $1",
+        &[DatumWithOid::from(crate::spi::uuid_to_pgrx(job_id))],
+    ) {
+        // `get_one` reports "no rows" as an invalid position.
+        Err(pgrx::spi::Error::InvalidPosition) => Ok(None),
+        other => other.map_err(crate::error::PgAdapterError::from_display),
+    }
+}
+
 /// Lists jobs as a JSON array for `koldstore.list_jobs`.
 pub(crate) fn list_jobs_json(
     statuses: Option<serde_json::Value>,
     job_types: Option<serde_json::Value>,
     table_oid: Option<pgrx::pg_sys::Oid>,
+    reader: pgrx::pg_sys::Oid,
 ) -> crate::error::PgResult<serde_json::Value> {
     use pgrx::datum::DatumWithOid;
 
@@ -529,6 +544,7 @@ pub(crate) fn list_jobs_json(
             DatumWithOid::from(statuses.map(pgrx::JsonB)),
             DatumWithOid::from(job_types.map(pgrx::JsonB)),
             DatumWithOid::from(table_oid),
+            DatumWithOid::from(reader),
         ],
     )?
     .unwrap_or_else(|| "[]".to_string());

@@ -374,6 +374,9 @@ SELECT COALESCE(
                     SELECT jsonb_array_elements_text($2::jsonb)
                 ))
               AND ($3::oid IS NULL OR table_oid = $3::oid)
+              -- Superusers see every job; others only those of tables they can read.
+              AND (pg_catalog.has_table_privilege($4::oid, table_oid, 'SELECT')
+                   OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE oid = $4::oid AND rolsuper))
             ORDER BY updated_at DESC, id
             LIMIT 200
         ) listed
@@ -384,6 +387,7 @@ SELECT COALESCE(
         [
             koldstore_common::SqlParamType::Jsonb,
             koldstore_common::SqlParamType::Jsonb,
+            koldstore_common::SqlParamType::Oid,
             koldstore_common::SqlParamType::Oid,
         ],
     )

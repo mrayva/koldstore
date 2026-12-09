@@ -544,11 +544,16 @@ fn unique_specs_for(source: &koldstore_common::QualifiedTableName) -> Vec<super:
 /// is a warning: the user's DDL already succeeded.
 #[cfg(feature = "pg")]
 pub(crate) fn refresh_insert_guard(table_oid: pgrx::pg_sys::Oid) {
-    let result = super::qualified_relation(table_oid).and_then(|source| {
-        plan_insert_guard(&source)
-            .iter()
-            .try_for_each(|statement| pgrx::Spi::run(statement).map_err(|error| error.to_string()))
-    });
+    // Reads koldstore.schemas and replaces a function in the koldstore schema, neither of which an
+    // ordinary table owner may do, yet the DDL hook calls this after their ALTER TABLE.
+    let result = crate::catalog::owner::with_extension_owner(|| {
+        super::qualified_relation(table_oid).and_then(|source| {
+            plan_insert_guard(&source)
+                .iter()
+                .try_for_each(|statement| pgrx::Spi::run(statement).map_err(|error| error.to_string()))
+        })
+    })
+    .and_then(|result| result);
     if let Err(error) = result {
         pgrx::warning!("koldstore: could not refresh the unique-constraint guard: {error}");
     }
@@ -560,11 +565,16 @@ pub(crate) fn referenced_managed_parents(child_oid: pgrx::pg_sys::Oid) -> Vec<pg
                WHERE c.conrelid = $1 AND c.contype = 'f' \
                  AND EXISTS (SELECT 1 FROM koldstore.schemas ks WHERE ks.table_oid = c.confrelid AND ks.active)";
     let args = [pgrx::datum::DatumWithOid::from(child_oid)];
-    pgrx::Spi::connect(|client| {
-        client
-            .select(sql, None, &args)?
-            .map(|row| Ok(row.get::<pgrx::pg_sys::Oid>(1)?.unwrap_or(pgrx::pg_sys::InvalidOid)))
-            .collect::<Result<Vec<_>, pgrx::spi::Error>>()
+    // Runs inside the DDL hook for any role, and koldstore.schemas is not readable by ordinary
+    // roles: without the owner switch every CREATE/ALTER TABLE by one failed.
+    crate::catalog::owner::with_extension_owner(|| {
+        pgrx::Spi::connect(|client| {
+            client
+                .select(sql, None, &args)?
+                .map(|row| Ok(row.get::<pgrx::pg_sys::Oid>(1)?.unwrap_or(pgrx::pg_sys::InvalidOid)))
+                .collect::<Result<Vec<_>, pgrx::spi::Error>>()
+        })
+        .unwrap_or_default()
     })
     .unwrap_or_default()
 }

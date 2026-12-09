@@ -96,6 +96,14 @@ pub(crate) fn refresh_active_schema_if_changed(
     if !crate::catalog::cache::managed_catalog_ready() {
         return Ok(false);
     }
+    // The DDL hook calls this after any ALTER TABLE, by any role, and the registry tables are not
+    // readable by ordinary roles: without the owner switch they could not alter a table at all.
+    crate::catalog::owner::with_extension_owner(|| refresh_active_schema_if_changed_as_owner(table_oid))?
+}
+
+fn refresh_active_schema_if_changed_as_owner(
+    table_oid: pgrx::pg_sys::Oid,
+) -> Result<bool, String> {
     let table_oid_u32 = table_oid.to_u32();
     let Some(active) = active_schema_refresh_context(table_oid)? else {
         return Ok(false);

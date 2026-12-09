@@ -244,7 +244,7 @@ any row or object is changed.
 | `MERGE` changing target rows through a join the planner hook's probe cannot reproduce (a CTE source, a volatile function in the `ON` clause), or with `koldstore.hydrate_on_write` off (the default) | refused if the `ON` clause also matches cold-only target rows (a precise recount, not a blanket "the table has cold data" rejection) | `cold_dml_scan_guard` |
 | Inheritance parents, foreign, temporary, unlogged tables, views | refused by `manage_table` (a partitioned table is managed through its leaves) | `manage_relation_kinds`, `partitioned_parent` |
 | Adding a managed table to a hierarchy | refused | `manage_relation_kinds` |
-| Renaming/moving-schema a managed table (or its schema) with cold data | refused | `unsupported_constructs` |
+| Renaming/moving-schema a managed table (or its schema) with cold data | supported; the object-store prefix is pinned so cold objects stay where they are | `unsupported_constructs` |
 | `COPY <table> TO ...` (plain table form) on a managed table with cold data | exports hot+cold rows (rewritten to a merged-view query) | `unsupported_constructs` |
 | Any valid identifier (spaces, quotes, dots, slashes, non-ASCII, leading digit, blanks, long names) in schema, table or column | supported | `odd_identifiers` |
 | `DROP TABLE` / `DROP SCHEMA` of managed tables | supported; helper objects removed | `drop_cleanup_objects` |
@@ -527,8 +527,9 @@ The result is intentionally strict:
   segment, as before. Segments written before the column was indexed have no
   sketch and are never skipped.
 
-For v1 behavior, vector search should be treated as hot-only unless a
-Kalam-managed cold-vector mode is explicitly enabled.
+In short: a query served by an HNSW or IVFFlat index is hot-only; an exact
+distance query (sequential scan or sort) also reads cold rows. There is no cold
+vector index yet.
 
 ## ParadeDB and BM25
 
@@ -544,7 +545,7 @@ into object storage.
 
 ### Hot-only search
 
-This is the default and safest v1 behavior for pgvector queries:
+This is what a pgvector index scan does:
 
 ```sql
 SELECT *
@@ -553,17 +554,20 @@ ORDER BY embedding <-> $query_embedding
 LIMIT 20;
 ```
 
-That query searches only rows still hot in PostgreSQL. It is a good fit for
-recent messages, recent memories, active user documents, and fresh
-recommendations. It is not a complete search over archived cold history.
+When the planner serves that query with an HNSW or IVFFlat index scan, it searches
+only rows still hot in PostgreSQL. It is a good fit for recent messages, recent
+memories, active user documents, and fresh recommendations, but not a complete
+search over archived cold history. When the planner uses a sequential scan or sort
+instead, cold rows are included (see below).
 
 ### Cold exact scan
 
-For narrow filters with a small amount of cold data, Kalam can later support
-exact vector scans by reading candidate Parquet segments, computing distances in
-Rust, and merging cold top-k results with hot pgvector results.
+Exact vector queries that are not served by a vector index read the candidate
+Parquet segments and merge them with the hot rows. With a `vector` column in
+`pruning_columns`, a plain nearest-neighbour `LIMIT k` query skips segments that
+provably hold none of the nearest rows (see above).
 
-This can work for user-scoped queries such as:
+This works well for narrow, user-scoped queries such as:
 
 ```sql
 WHERE user_id = 'u_123'

@@ -37,9 +37,11 @@ struct PurgeTarget {
 
 fn load_target(table_oid: pgrx::pg_sys::Oid) -> Result<PurgeTarget, String> {
     let statement = koldstore_catalog::queries::plan_async_managed_relation_by_oid().map_err(|error| error.to_string())?;
-    let json = crate::spi::select_one::<String>(&statement, &[DatumWithOid::from(table_oid)])
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "table is not managed by koldstore".to_string())?;
+    // A fixed catalog read: the owner of an ordinary table has no privileges on koldstore.schemas.
+    let json = crate::catalog::owner::with_extension_owner(|| {
+        crate::spi::select_one::<String>(&statement, &[DatumWithOid::from(table_oid)]).map_err(|error| error.to_string())
+    })??
+    .ok_or_else(|| "table is not managed by koldstore".to_string())?;
     let value: serde_json::Value = serde_json::from_str(&json).map_err(|error| error.to_string())?;
     let meta = koldstore_catalog::async_managed_relation(&value)?;
     Ok(PurgeTarget {
@@ -180,7 +182,8 @@ fn purge_where_impl(table_oid: pgrx::pg_sys::Oid, predicate: &str) -> Result<ser
     // Everything committed so far is mirrored (and the progress recorded in this transaction, so a
     // later applier replay cannot hand an old event a seq above our tombstones); then look through
     // a snapshot that includes it.
-    crate::mirror::apply::wait_for_async_mirror();
+    // The applier's own state tables are not readable by an ordinary table owner.
+    crate::catalog::owner::with_extension_owner(crate::mirror::apply::wait_for_async_mirror)?;
     // SAFETY: plain command-counter bookkeeping; balanced snapshot push/pop (an error aborts the
     // transaction, which unwinds it).
     unsafe {

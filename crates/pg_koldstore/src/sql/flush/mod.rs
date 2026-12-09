@@ -268,9 +268,15 @@ pub fn list_jobs_pg(
     let statuses = statuses.map(|value| value.0);
     let job_types = job_types.map(|value| value.0);
     let table_oid = table_name.as_ref().map(pgrx::PgRelation::oid);
-    jobs::list_jobs_json(statuses, job_types, table_oid)
+    jobs::list_jobs_json(statuses, job_types, table_oid, crate::security::calling_role())
         .map(pgrx::JsonB)
         .unwrap_or_else(|error| pgrx::error!("list jobs failed: {error}"))
+}
+
+/// Whether a relation with this OID still exists.
+#[cfg(feature = "pg")]
+fn relation_exists(oid: pgrx::pg_sys::Oid) -> bool {
+    !unsafe { pgrx::pg_sys::get_rel_name(oid) }.is_null()
 }
 
 /// Requests cooperative cancel for one job.
@@ -281,6 +287,15 @@ pub fn list_jobs_pg(
 #[pgrx::pg_extern(name = "cancel_job", schema = "koldstore", security_definer)]
 pub fn cancel_job_pg(job_id: pgrx::Uuid) -> bool {
     let job_id = crate::spi::uuid_from_pgrx(job_id);
+    // Same rule as cancel_table_jobs: the owner of the job's table, or a superuser. An unknown job
+    // answers false, so ids cannot be probed.
+    match jobs::job_table_oid(job_id).unwrap_or_else(|error| pgrx::error!("cancel job failed: {error}")) {
+        None => return false,
+        Some(table_oid) if relation_exists(table_oid) => {
+            crate::security::require_relation_owner_or_superuser(table_oid, "cancel jobs for this table");
+        }
+        Some(_) => crate::security::require_superuser("cancel a job of a dropped table"),
+    }
     jobs::request_cancel_job(job_id)
         .unwrap_or_else(|error| pgrx::error!("cancel job failed: {error}"))
 }

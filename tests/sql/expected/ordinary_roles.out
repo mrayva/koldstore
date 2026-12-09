@@ -1,0 +1,80 @@
+SET
+DROP ROLE
+DROP ROLE
+CREATE ROLE
+CREATE ROLE
+GRANT
+GRANT
+GRANT
+SET
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+ALTER TABLE
+ALTER TABLE
+INSERT 0 1
+INSERT 0 20
+RESET
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ cold_rows
+-----------
+ t
+(1 row)
+
+ALTER TABLE
+SET
+ALTER TABLE
+ALTER TABLE
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.or_t, including cold storage, violate the new check (checked: SELECT 1 FROM sqlreg.or_t WHERE ((v > 5)) IS FALSE LIMIT 1)
+RESET
+SET
+ purged_cold
+-------------
+ 8
+(1 row)
+
+RESET
+ superuser_sees_jobs
+---------------------
+ t
+(1 row)
+
+SET
+ stranger_sees_jobs
+--------------------
+                  0
+(1 row)
+
+RESET
+SET
+psql:<PATH>: ERROR:  must be owner of relation or superuser to cancel jobs for this table
+ unknown_job
+-------------
+ f
+(1 row)
+
+RESET
+SET
+ stranger_metric_lines
+-----------------------
+                     0
+(1 row)
+
+RESET
+GRANT
+SET
+ reader_metric_lines
+---------------------
+ t
+(1 row)
+
+RESET
