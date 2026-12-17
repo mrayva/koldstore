@@ -677,3 +677,8 @@ $koldstore_drop_trigger$;"#
 pub(super) fn quote_sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
+
+/// [`quote_sql_literal`] for callers outside this module.
+pub(crate) fn quote_sql_literal_pub(value: &str) -> String {
+    quote_sql_literal(value)
+}

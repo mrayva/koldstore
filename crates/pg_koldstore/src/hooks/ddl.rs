@@ -107,6 +107,8 @@ mod process_utility {
             let mut renamed_schema = None;
             // Table whose new columns or constraints must also hold for cold rows.
             let mut cold_check_oid = None;
+            // Domain whose new constraint (or NOT NULL, the bool) must also hold for cold rows.
+            let mut domain_check: Option<(pg_sys::Oid, bool)> = None;
             let mut copy_from_oid = None;
             // Publication this statement creates or adds to.
             let mut publication = None;
@@ -154,6 +156,10 @@ mod process_utility {
                                 cold_check_oid = unique_guard_oid;
                             }
                         }
+                    }
+                    pg_sys::NodeTag::T_AlterDomainStmt => {
+                        let stmt = (*copied).utilityStmt.cast::<pg_sys::AlterDomainStmt>();
+                        domain_check = super::alter_domain_cold_check(stmt);
                     }
                     pg_sys::NodeTag::T_RenameStmt => {
                         // `ALTER TABLE … RENAME COLUMN` is RenameStmt, not AlterTableStmt.
@@ -292,6 +298,13 @@ mod process_utility {
                             "KoldStore schema refresh after ALTER TABLE deferred: {error}"
                         );
                     }
+                }
+            }
+            if let Some((domain, not_null)) = domain_check {
+                if crate::catalog::cache::managed_catalog_ready() {
+                    pg_sys::CommandCounterIncrement();
+                    crate::sql::cold_ddl::verify_domain_change(domain, not_null)
+                        .unwrap_or_else(|error| pgrx::error!("koldstore: {error}"));
                 }
             }
             // After the schema refresh, so cold rows are read under the new definition.
@@ -1100,4 +1113,36 @@ fn apply_management_options(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The domain an ALTER DOMAIN changes, when the change validates existing values: ADD
+/// CONSTRAINT (unless NOT VALID), VALIDATE CONSTRAINT and SET NOT NULL. The bool is true for a
+/// NOT NULL change. `None` for every other form, or when the domain does not exist.
+#[cfg(feature = "pg")]
+unsafe fn alter_domain_cold_check(stmt: *mut pgrx::pg_sys::AlterDomainStmt) -> Option<(pgrx::pg_sys::Oid, bool)> {
+    // SAFETY: `stmt` is the AlterDomainStmt of the statement being run; its fields are read only.
+    unsafe {
+        if stmt.is_null() || (*stmt).typeName.is_null() {
+            return None;
+        }
+        let not_null = match (*stmt).subtype as u8 {
+            b'O' => true,
+            b'V' => false,
+            b'C' => {
+                let def = (*stmt).def;
+                if def.is_null() || (*def).type_ != pgrx::pg_sys::NodeTag::T_Constraint {
+                    return None;
+                }
+                let constraint = def.cast::<pgrx::pg_sys::Constraint>();
+                if (*constraint).skip_validation {
+                    return None;
+                }
+                (*constraint).contype == pgrx::pg_sys::ConstrType::CONSTR_NOTNULL
+            }
+            _ => return None,
+        };
+        let type_name = pgrx::pg_sys::makeTypeNameFromNameList((*stmt).typeName);
+        let oid = pgrx::pg_sys::LookupTypeNameOid(std::ptr::null_mut(), type_name, true);
+        (oid != pgrx::pg_sys::InvalidOid).then_some((oid, not_null))
+    }
 }

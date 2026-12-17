@@ -183,6 +183,73 @@ pub(crate) fn verify(before: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
+/// Managed-table columns whose type is `$1` or a domain over it, as
+/// `(relation oid, column name, column type)`. Composite fields are not listed: PostgreSQL
+/// itself refuses ALTER DOMAIN while a composite column uses the domain.
+const DOMAIN_COLUMNS: &str = r#"
+WITH RECURSIVE doms(oid) AS (
+  SELECT $1::oid
+  UNION SELECT t.oid FROM pg_catalog.pg_type t JOIN doms d ON t.typbasetype = d.oid WHERE t.typtype = 'd'
+)
+SELECT a.attrelid, a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)
+FROM pg_catalog.pg_attribute a
+JOIN doms ON a.atttypid = doms.oid
+JOIN koldstore.schemas s ON s.table_oid::oid = a.attrelid AND s.active
+WHERE a.attnum > 0 AND NOT a.attisdropped
+ORDER BY a.attrelid, a.attnum
+"#;
+
+/// ALTER DOMAIN ... ADD CONSTRAINT / VALIDATE CONSTRAINT / SET NOT NULL validates heap rows
+/// only. After the statement, checks every managed column of the domain (or of a domain over it)
+/// through the merged hot+cold view; an error rolls the ALTER DOMAIN back. `not_null` checks for
+/// NULLs, otherwise the column's values are re-read through the domain's input function, which
+/// applies all of its CHECK constraints. The caller must have made the change visible.
+pub(crate) fn verify_domain_change(domain: pg_sys::Oid, not_null: bool) -> Result<(), String> {
+    let columns: Vec<(pg_sys::Oid, String, String)> = crate::catalog::owner::with_extension_owner(|| {
+        pgrx::Spi::connect(|client| -> Result<Vec<_>, pgrx::spi::Error> {
+            let mut columns = Vec::new();
+            for row in client.select(DOMAIN_COLUMNS, None, &[DatumWithOid::from(domain)])? {
+                if let (Some(relid), Some(name), Some(ty)) =
+                    (row.get::<pg_sys::Oid>(1)?, row.get::<String>(2)?, row.get::<String>(3)?)
+                {
+                    columns.push((relid, name, ty));
+                }
+            }
+            Ok(columns)
+        })
+        .map_err(spi_error)
+    })??;
+    let quote = koldstore_common::sql::ident::quote_ident;
+    for (relid, column, ty) in columns {
+        if !has_cold_data(relid)? {
+            continue;
+        }
+        let relation = crate::spi::select_one_sql::<String>(
+            "SELECT $1::regclass::text",
+            &[DatumWithOid::from(relid)],
+        )
+        .map_err(spi_error)?
+        .unwrap_or_default();
+        let col = quote(&column);
+        let probe = if not_null {
+            format!("SELECT 1 FROM {relation} WHERE pg_catalog.num_nulls({col}) > 0 LIMIT 1")
+        } else {
+            format!(
+                "SELECT 1 FROM {relation} WHERE NOT pg_catalog.pg_input_is_valid({col}::text, {}) LIMIT 1",
+                crate::sql::cold_dml::guard::quote_sql_literal_pub(&ty)
+            )
+        };
+        if crate::txn_writes::with_check_suppressed(|| violates(&probe))? {
+            let what = if not_null { "NOT NULL" } else { "domain constraint" };
+            return Err(format!(
+                "rows of {relation}, including cold storage, violate the new {what} on column {column} \
+                 (checked: {probe})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Runs a probe with cold reads on and row security off, so no row can hide from it.
 fn violates(probe: &str) -> Result<bool, String> {
     let nest = unsafe { pg_sys::NewGUCNestLevel() };

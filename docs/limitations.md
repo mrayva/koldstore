@@ -208,8 +208,12 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   use `rebuild_table`), as is changing a generated expression or adding an exclusion
   constraint. New or validated `CHECK`, `NOT NULL`, `UNIQUE` and foreign key constraints
   are checked through the merged hot and cold view, which reads cold data and holds the
-  DDL lock meanwhile. `CREATE UNIQUE INDEX CONCURRENTLY` is refused. Constraints added
-  with `ALTER DOMAIN` are not checked against cold rows.
+  DDL lock meanwhile. `CREATE UNIQUE INDEX CONCURRENTLY` is refused. `ALTER DOMAIN ... ADD CONSTRAINT`, `VALIDATE CONSTRAINT` and
+  `SET NOT NULL` are checked against cold rows too (since 2026-12-17): every managed column of
+  the domain, or of a domain over it, is read through the merged view, and the `ALTER DOMAIN` is
+  rolled back on a violation (`NOT VALID` skips the check, as in PostgreSQL). A cold row that
+  breaks a `NOT VALID` domain constraint cannot be changed with `update_row` / `delete_row`
+  (hydrating it counts as a new value); remove it with `purge_where`.
 - `COPY <table> TO ...` (the plain table form, including what `pg_dump` issues for table data)
   never goes through the planner, so on its own it would export the hot heap only
   ([#126](https://github.com/kalamdb/koldstore/issues/126)). When the table has cold data it is

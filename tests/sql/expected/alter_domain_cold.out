@@ -1,0 +1,75 @@
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 40
+ managed
+---------
+ t
+(1 row)
+
+ caught_up
+-----------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+ hot | cold
+-----+------
+   0 |   40
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.d, including cold storage, violate the new domain constraint on column n (checked: SELECT 1 FROM sqlreg.d WHERE NOT pg_catalog.pg_input_is_valid("n"::text, 'sqlreg.posint') LIMIT 1)
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.d, including cold storage, violate the new NOT NULL on column c (checked: SELECT 1 FROM sqlreg.d WHERE pg_catalog.num_nulls("c") > 0 LIMIT 1)
+ALTER DOMAIN
+ALTER DOMAIN
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.d, including cold storage, violate the new domain constraint on column n (checked: SELECT 1 FROM sqlreg.d WHERE NOT pg_catalog.pg_input_is_valid("n"::text, 'sqlreg.posint') LIMIT 1)
+   conname   | convalidated
+-------------+--------------
+ code_c      | t
+ posint_pos2 | f
+(2 rows)
+
+psql:<PATH>: ERROR:  koldstore: rows of sqlreg.d, including cold storage, violate the new NOT NULL on column c (checked: SELECT 1 FROM sqlreg.d WHERE pg_catalog.num_nulls("c") > 0 LIMIT 1)
+ purged
+--------
+ t
+(1 row)
+
+ fenced_2
+----------
+ t
+(1 row)
+
+ d_rows_id_3
+-------------
+           0
+(1 row)
+
+ALTER DOMAIN
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 1
+ h_managed
+-----------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  column "v" of table "h" contains values that violate the new constraint
+ALTER DOMAIN
+   conname   | convalidated
+-------------+--------------
+ code_c      | t
+ posint_pos2 | t
+ small_lt    | t
+(3 rows)
+
