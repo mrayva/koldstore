@@ -517,27 +517,15 @@ $$
     statements
 }
 
-/// The enforceable non-PK unique constraints of `source` (empty when it cannot be resolved).
-/// Partial/expression unique indexes cannot be enforced against cold rows and are reported.
+/// The non-PK unique constraints of `source` the guard enforces (empty when it cannot be resolved).
 #[cfg(feature = "pg")]
 fn unique_specs_for(source: &koldstore_common::QualifiedTableName) -> Vec<super::unique_guard::UniqueSpec> {
     let oid = pgrx::Spi::get_one::<pgrx::pg_sys::Oid>(&format!("SELECT {}::regclass::oid", quote_sql_literal(&source.quoted())))
         .ok()
         .flatten();
     let Some(oid) = oid else { return Vec::new() };
-    match super::unique_guard::unique_specs(oid) {
-        Ok((specs, skipped)) => {
-            if !skipped.is_empty() {
-                pgrx::warning!(
-                    "koldstore: {} has partial/expression unique indexes ({}) that are enforced on hot rows only",
-                    source.quoted(),
-                    skipped.join(", ")
-                );
-            }
-            specs
-        }
-        Err(error) => pgrx::error!("koldstore: could not read unique constraints of {}: {error}", source.quoted()),
-    }
+    super::unique_guard::unique_specs(oid)
+        .unwrap_or_else(|error| pgrx::error!("koldstore: could not read unique constraints of {}: {error}", source.quoted()))
 }
 
 /// Re-plans one managed table's guard after DDL changed its unique constraints. A failure

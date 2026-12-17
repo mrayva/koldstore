@@ -343,8 +343,14 @@ min/max statistics and reads only the surviving row groups.
   key guard uses).
 - Constraints added or dropped through `ALTER TABLE … ADD/DROP CONSTRAINT`,
   `CREATE UNIQUE INDEX` or `DROP INDEX` after `manage_table` re-plan the guard automatically.
-- **Partial and expression unique indexes are enforced on hot rows only**
-  (a warning names them when the guard is attached).
+- Partial and expression unique indexes are enforced too (since 2026-12-17; before, they were
+  hot-only). The guard evaluates the index's key expressions and predicate on the new row and on
+  the merged hot+cold view; a new row the predicate excludes is not checked. Expression keys
+  cannot be pushed into the cold read, so each such check reads every cold segment the
+  predicate's plain-column conditions do not rule out: costly on a large cold tier.
+- Only key columns count. A unique index with `INCLUDE` columns used to be compared on the
+  included columns too, so a duplicate whose included value differed was accepted (fixed
+  2026-12-17).
 - The check costs one merged-view lookup per constrained insert, so bulk loads
   into a table with a cold-heavy history and a non-selective unique column pay for
   it; the lookup is cheapest when the unique column correlates with segment
@@ -637,7 +643,7 @@ and a small-host checklist.
 |---------|----------|-----------|
 | Supported `SELECT` shapes | Yes | Yes, through `KoldMergeScan` |
 | Primary key enforcement | Yes | No global enforcement; winner resolution only |
-| `UNIQUE` (non-PK) | Yes | Yes (write guard; partial/expression indexes hot-only) |
+| `UNIQUE` (non-PK) | Yes | Yes (write guard, including partial and expression indexes) |
 | Foreign keys | Yes | Yes (outbound, inbound, managed or not; onto the PK or a non-PK unique key) |
 | PostgreSQL custom indexes | Yes | No |
 | pgvector index search | Yes | No |

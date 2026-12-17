@@ -1,0 +1,52 @@
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+INSERT 0 40
+ managed
+---------
+ t
+(1 row)
+
+ caught_up
+-----------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+ hot | cold
+-----+------
+   0 |   40
+(1 row)
+
+psql:<PATH>: ERROR:  duplicate key value violates unique index u_lower on managed table "sqlreg"."u"; a row with the same key already exists (hot or cold)
+INSERT 0 1
+psql:<PATH>: ERROR:  duplicate key value violates unique index u_active on managed table "sqlreg"."u"; a row with the same key already exists (hot or cold)
+INSERT 0 1
+INSERT 0 1
+psql:<PATH>: ERROR:  duplicate key value violates unique constraint on managed table "sqlreg"."u" (columns: note); a row with these values already exists (hot or cold)
+INSERT 0 2
+psql:<PATH>: ERROR:  duplicate key value violates unique index u_lower on managed table "sqlreg"."u"; a row with the same key already exists (hot or cold)
+UPDATE 1
+INSERT 0 1
+psql:<PATH>: ERROR:  duplicate key value violates unique index u_active on managed table "sqlreg"."u"; a row with the same key already exists (hot or cold)
+psql:<PATH>: ERROR:  duplicate key value violates unique index u_lower on managed table "sqlreg"."u"; a row with the same key already exists (hot or cold)
+ id  |   email   | status | tenant | note
+-----+-----------+--------+--------+------
+ 101 | user500@x | closed |    101 | n101
+ 103 | a103      | active |      3 | n103
+ 104 | a104      | closed |      6 | n104
+ 106 |           | closed |    106 | n106
+ 107 |           | closed |    107 | n107
+ 108 | a108      | closed |      8 | n108
+(6 rows)
+

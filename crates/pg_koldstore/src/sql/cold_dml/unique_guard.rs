@@ -8,9 +8,12 @@
 //! hot+cold view, so the cold side is pruned by the segment min/max statistics the merge scan
 //! already applies to an equality predicate.
 //!
-//! Supported shapes are plain unique indexes/constraints over simple columns. Partial and
-//! expression unique indexes are skipped with a warning when the guard is attached: their
-//! predicate cannot be re-evaluated against cold rows here.
+//! Plain unique indexes/constraints over simple columns compare the columns directly, so the cold
+//! side is pruned by segment statistics. Partial and expression unique indexes carry their key
+//! expressions and predicate (as `pg_get_indexdef` / `pg_get_expr` render them) and are checked
+//! by evaluating both on the merged view and on the new row; expression keys cannot be pushed
+//! into the cold read, so each check scans the cold segments the predicate does not rule out.
+//! Only the key columns count: `INCLUDE` columns are not part of uniqueness.
 
 use pgrx::datum::DatumWithOid;
 
@@ -21,39 +24,78 @@ pub(crate) struct UniqueSpec {
     /// `NULLS NOT DISTINCT`: NULL values conflict with each other.
     #[serde(default)]
     pub nnd: bool,
+    /// Index name; set for a partial or expression index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// Key expressions over the table's columns (a column name for a plain key); set for a
+    /// partial or expression index, which is then compared on these instead of `cols`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// Partial-index predicate over the table's columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pred: Option<String>,
 }
 
-/// The unique constraints of `table_oid` the guard can enforce, plus the names of the ones it
-/// cannot (partial or expression indexes).
-pub(crate) fn unique_specs(table_oid: pgrx::pg_sys::Oid) -> Result<(Vec<UniqueSpec>, Vec<String>), String> {
-    let sql = "SELECT c.relname::text, i.indpred IS NULL AND i.indexprs IS NULL AS supported, \
+impl UniqueSpec {
+    fn is_plain(&self) -> bool {
+        self.keys.is_none() && self.pred.is_none()
+    }
+}
+
+/// The non-PK unique constraints of `table_oid`, as the guard enforces them.
+pub(crate) fn unique_specs(table_oid: pgrx::pg_sys::Oid) -> Result<Vec<UniqueSpec>, String> {
+    // `cols` lists every column the index reads (keys, expressions and predicate, from the
+    // index's column dependencies), so an UPDATE that leaves them all unchanged is not
+    // re-checked; for a plain index those are exactly its key columns.
+    let sql = "SELECT c.relname::text, i.indpred IS NULL AND i.indexprs IS NULL AS plain, \
                       i.indnullsnotdistinct, \
                       coalesce((SELECT jsonb_agg(a.attname::text ORDER BY k.ord) \
                                 FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
                                 JOIN pg_catalog.pg_attribute a \
-                                  ON a.attrelid = i.indrelid AND a.attnum = k.attnum), '[]'::jsonb) \
+                                  ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+                                WHERE k.ord <= i.indnkeyatts), '[]'::jsonb), \
+                      (SELECT jsonb_agg(pg_catalog.pg_get_indexdef(i.indexrelid, n, true) ORDER BY n) \
+                         FROM generate_series(1, i.indnkeyatts) n), \
+                      pg_catalog.pg_get_expr(i.indpred, i.indrelid, true), \
+                      coalesce((SELECT jsonb_agg(DISTINCT a.attname::text) FROM pg_catalog.pg_attribute a \
+                                WHERE a.attrelid = i.indrelid AND a.attnum > 0 AND NOT a.attisdropped \
+                                  AND (a.attnum = ANY (i.indkey::int2[]) \
+                                       OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+                                                  WHERE d.classid = 'pg_catalog.pg_class'::regclass \
+                                                    AND d.objid = i.indexrelid \
+                                                    AND d.refclassid = 'pg_catalog.pg_class'::regclass \
+                                                    AND d.refobjid = i.indrelid AND d.refobjsubid = a.attnum))), \
+                               '[]'::jsonb) \
                FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid \
                WHERE i.indrelid = $1 AND i.indisunique AND NOT i.indisprimary AND i.indisvalid \
                ORDER BY c.relname";
     let args = [DatumWithOid::from(table_oid)];
     let mut specs = Vec::new();
-    let mut skipped = Vec::new();
     pgrx::Spi::connect(|client| -> Result<(), String> {
         for row in client.select(sql, None, &args).map_err(|error| error.to_string())? {
             let name: String = row.get(1).map_err(|e| e.to_string())?.unwrap_or_default();
-            let supported: bool = row.get(2).map_err(|e| e.to_string())?.unwrap_or(false);
+            let plain: bool = row.get(2).map_err(|e| e.to_string())?.unwrap_or(false);
             let nnd: bool = row.get(3).map_err(|e| e.to_string())?.unwrap_or(false);
-            let cols: pgrx::JsonB = row.get(4).map_err(|e| e.to_string())?.ok_or("columns were NULL")?;
-            if !supported {
-                skipped.push(name);
+            let key_cols: pgrx::JsonB = row.get(4).map_err(|e| e.to_string())?.ok_or("columns were NULL")?;
+            if plain {
+                let cols: Vec<String> = serde_json::from_value(key_cols.0).map_err(|e| e.to_string())?;
+                specs.push(UniqueSpec { cols, nnd, index: None, keys: None, pred: None });
                 continue;
             }
-            let cols: Vec<String> = serde_json::from_value(cols.0).map_err(|e| e.to_string())?;
-            specs.push(UniqueSpec { cols, nnd });
+            let keys: pgrx::JsonB = row.get(5).map_err(|e| e.to_string())?.ok_or("index keys were NULL")?;
+            let pred: Option<String> = row.get(6).map_err(|e| e.to_string())?;
+            let refs: pgrx::JsonB = row.get(7).map_err(|e| e.to_string())?.ok_or("index columns were NULL")?;
+            specs.push(UniqueSpec {
+                cols: serde_json::from_value(refs.0).map_err(|e| e.to_string())?,
+                nnd,
+                index: Some(name),
+                keys: Some(serde_json::from_value(keys.0).map_err(|e| e.to_string())?),
+                pred,
+            });
         }
         Ok(())
     })?;
-    Ok((specs, skipped))
+    Ok(specs)
 }
 
 /// Value of `column` in the row object, `None` for SQL NULL / absent.
@@ -64,7 +106,8 @@ fn column_value<'a>(row: &'a serde_json::Value, column: &str) -> Option<&'a serd
 /// True when the new row could conflict on `spec`: it has all-non-NULL values (or the
 /// constraint is NULLS NOT DISTINCT) and, for an UPDATE, at least one of them changed.
 fn needs_check(spec: &UniqueSpec, new: &serde_json::Value, old: Option<&serde_json::Value>) -> bool {
-    if !spec.nnd && spec.cols.iter().any(|col| column_value(new, col).is_none()) {
+    // An expression can be non-NULL over NULL columns, so only a plain key skips on NULLs.
+    if spec.is_plain() && !spec.nnd && spec.cols.iter().any(|col| column_value(new, col).is_none()) {
         return false;
     }
     match old {
@@ -111,6 +154,60 @@ fn conflict_exists(
         .map_err(|error| error.to_string())
 }
 
+/// A partial or expression index: evaluates its key expressions (and predicate) over the merged
+/// hot+cold view and over the new row, and reports whether a different row has the same keys.
+/// Also takes the advisory lock that serialises writers of the same key values. A new row the
+/// predicate excludes, or (without `NULLS NOT DISTINCT`) with a NULL key, cannot conflict.
+fn expression_conflict_exists(
+    table_oid: pgrx::pg_sys::Oid,
+    spec: &UniqueSpec,
+    new: &serde_json::Value,
+    pk_columns: &[String],
+    lock: bool,
+) -> Result<bool, String> {
+    let relation = super::qualified_relation(table_oid)?.quoted();
+    let quote = koldstore_common::sql::ident::quote_ident;
+    let keys = spec.keys.as_deref().unwrap_or_default();
+    let select = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| format!("({key}) AS k{i}"))
+        .chain(pk_columns.iter().enumerate().map(|(i, col)| format!("{} AS p{i}", quote(col))))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pred = spec.pred.as_deref().map_or_else(|| "true".to_string(), |pred| format!("({pred})"));
+    let same = (0..keys.len())
+        .map(|i| if spec.nnd { format!("t.k{i} IS NOT DISTINCT FROM n.k{i}") } else { format!("t.k{i} = n.k{i}") })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let other_row = (0..pk_columns.len())
+        .map(|i| format!("t.p{i} IS NOT DISTINCT FROM n.p{i}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let new_side = format!("SELECT {select} FROM jsonb_populate_record(NULL::{relation}, $1) WHERE {pred}");
+    let args = [DatumWithOid::from(pgrx::JsonB(new.clone()))];
+    if lock {
+        let key_row = (0..keys.len()).map(|i| format!("n.k{i}")).collect::<Vec<_>>().join(", ");
+        let lock_sql = format!(
+            "SELECT pg_advisory_xact_lock(hashtextextended({prefix} || ROW({key_row}, NULL)::text, 0)) \
+             FROM ({new_side}) AS n",
+            prefix = super::guard::quote_sql_literal(&format!(
+                "koldstore.uniq:{}:{}:",
+                table_oid.to_u32(),
+                spec.index.as_deref().unwrap_or_default()
+            )),
+        );
+        pgrx::Spi::run_with_args(&lock_sql, &args).map_err(|error| error.to_string())?;
+    }
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM (SELECT {select} FROM {relation} WHERE {pred}) AS t, ({new_side}) AS n \
+         WHERE ({same}) AND NOT ({other_row}))"
+    );
+    crate::txn_writes::with_check_suppressed(|| pgrx::Spi::get_one_with_args::<bool>(&sql, &args))
+        .map(|found| found.unwrap_or(false))
+        .map_err(|error| error.to_string())
+}
+
 /// Backing function for the unique half of the per-table guard trigger. `old_row` is NULL for
 /// an INSERT. Raises a unique-violation error when a conflicting row exists in hot or cold.
 #[pgrx::pg_extern(name = "_cold_unique_guard_check", schema = "koldstore")]
@@ -132,6 +229,29 @@ pub fn cold_unique_guard_check_pg(
     let old = old_row.as_ref().map(|row| &row.0);
     for spec in &specs {
         if !needs_check(spec, &new_row.0, old) {
+            continue;
+        }
+        if !spec.is_plain() {
+            let fail = |error: String| -> bool { pgrx::error!("cold-DML unique guard failed: {error}") };
+            let mut exists = expression_conflict_exists(table_oid, spec, &new_row.0, &pk_columns, true)
+                .unwrap_or_else(fail);
+            if exists && !written_earlier && crate::guc::insert_guard_fence() && crate::guc::hydrate_fence_mirror() {
+                exists = super::key_lock::with_current_view(|| {
+                    expression_conflict_exists(table_oid, spec, &new_row.0, &pk_columns, false)
+                })
+                .unwrap_or_else(fail);
+            }
+            if exists {
+                pgrx::ereport!(
+                    ERROR,
+                    pgrx::PgSqlErrorCode::ERRCODE_UNIQUE_VIOLATION,
+                    format!(
+                        "duplicate key value violates unique index {} on managed table {table_name}; a row with \
+                         the same key already exists (hot or cold)",
+                        spec.index.as_deref().unwrap_or_default()
+                    )
+                );
+            }
             continue;
         }
         // Serialise concurrent writers of the same value: the hot unique index cannot see a
@@ -179,7 +299,7 @@ mod tests {
     use super::{needs_check, UniqueSpec};
 
     fn spec(nnd: bool) -> UniqueSpec {
-        UniqueSpec { cols: vec!["email".to_string()], nnd }
+        UniqueSpec { cols: vec!["email".to_string()], nnd, index: None, keys: None, pred: None }
     }
 
     #[test]
@@ -187,6 +307,21 @@ mod tests {
         let row = json!({"id": 1, "email": null});
         assert!(!needs_check(&spec(false), &row, None));
         assert!(needs_check(&spec(true), &row, None));
+    }
+
+    #[test]
+    fn expression_keys_are_checked_even_over_null_columns() {
+        let expr = UniqueSpec {
+            cols: vec!["email".to_string()],
+            nnd: false,
+            index: Some("u_lower".to_string()),
+            keys: Some(vec!["coalesce(email, 'none')".to_string()]),
+            pred: None,
+        };
+        assert!(needs_check(&expr, &json!({"id": 1, "email": null}), None));
+        // an UPDATE that leaves every column the index reads unchanged is still skipped
+        let old = json!({"id": 1, "email": "a", "n": 1});
+        assert!(!needs_check(&expr, &json!({"id": 1, "email": "a", "n": 2}), Some(&old)));
     }
 
     #[test]

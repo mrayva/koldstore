@@ -25,7 +25,9 @@ Reuse the per-table write-guard trigger (ADR-007) instead of a new constraint in
 - Cost: one merged-view lookup per constrained write; cheap only when the column correlates
   with segment ranges. A value-summary index (as ADR-009 does for primary keys) is the
   upgrade path if this proves too slow.
-- Partial and expression unique indexes remain hot-only (warned about at attach time).
+- Partial and expression unique indexes: hot-only at first (warned about at attach time); enforced
+  since 2026-12-17 by evaluating the index's key expressions and predicate on both sides
+  (`tests/sql/unique_partial_expression.sql`). `INCLUDE` columns are not part of the key.
 - `DROP INDEX` is hooked (the owning table is resolved before the drop and its guard re-planned after).
 - Not covered here: foreign keys (outbound, then inbound), `MERGE`/`ON CONFLICT` upserts onto
   cold rows (still governed by ADR-007's refusal and `hydrate_pk`).
