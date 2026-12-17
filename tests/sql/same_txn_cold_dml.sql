@@ -49,3 +49,27 @@ UPDATE sqlreg.sd SET v = 'a' WHERE id = 11;
 DELETE FROM sqlreg.sd WHERE id BETWEEN 30 AND 32;
 COMMIT;
 RESET koldstore.hydrate_on_write;
+
+-- The same rule with hydrate_on_write off (the default): the cold-match guard used to be skipped
+-- after an earlier write, so these committed while changing nothing cold. Now they are refused.
+BEGIN;
+INSERT INTO sqlreg.sd VALUES (101, 1, 'new');
+DELETE FROM sqlreg.sd WHERE id BETWEEN 26 AND 28;
+ROLLBACK;
+BEGIN;
+UPDATE sqlreg.sd SET v = 'x' WHERE id = 100;
+UPDATE sqlreg.sd SET v = 'changed' WHERE n BETWEEN 33 AND 35;
+ROLLBACK;
+BEGIN;
+UPDATE sqlreg.sd SET v = 'x' WHERE id = 100;
+DELETE FROM sqlreg.sd WHERE id < 30 AND random() >= 0;
+ROLLBACK;
+-- rows the heap holds are still fine after an earlier write
+BEGIN;
+UPDATE sqlreg.sd SET v = 'y' WHERE id = 100;
+UPDATE sqlreg.sd SET v = 'z' WHERE id >= 100;
+COMMIT;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS sd_fenced_4;
+SELECT count(*) FILTER (WHERE v = 'changed') AS sd_changed_33_35, count(*) AS sd_rows_26_28
+FROM sqlreg.sd WHERE n BETWEEN 33 AND 35 OR id BETWEEN 26 AND 28;
+SELECT id, v FROM sqlreg.sd WHERE id >= 100 ORDER BY id;

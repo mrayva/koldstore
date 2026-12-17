@@ -518,7 +518,7 @@ mod live {
         let Some((sql, params)) = candidate.join_probe.as_ref() else {
             return;
         };
-        if candidate.prior_write || crate::sql::cold_dml::guard::suspended() {
+        if skip_after_prior_write(candidate) || crate::sql::cold_dml::guard::suspended() {
             return;
         }
         let has_cold = matches!(
@@ -542,7 +542,8 @@ mod live {
                  matches {cold_matches} cold row(s) that a plain statement cannot modify (they live in \
                  Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/\
                  delete_row(), or narrow the statement to hot rows; if those keys were changed moments ago, \
-                 call koldstore.wait_for_async_mirror() and retry (upstream issue #122)"
+                 call koldstore.wait_for_async_mirror() and retry (upstream issue #122){}",
+                prior_write_hint(candidate)
             );
         }
     }
@@ -618,7 +619,7 @@ mod live {
         if candidate.is_merge
             || candidate.where_sql.is_some()
             || candidate.join_probe.is_some()
-            || candidate.prior_write
+            || skip_after_prior_write(candidate)
             || crate::sql::cold_dml::guard::suspended()
             || !crate::guc::guard_scan_writes()
         {
@@ -644,8 +645,30 @@ mod live {
             "koldstore: refusing this UPDATE/DELETE on managed table {table_name} -- {reason}, so a matching \
              cold row could be silently left unmodified. Narrow it to a plain literal predicate, act on the \
              leaf relation directly, change rows one key at a time with koldstore.update_row()/delete_row(), \
-             or SET koldstore.guard_scan_writes = off to accept the risk (upstream issue #122)"
+             or SET koldstore.guard_scan_writes = off to accept the risk (upstream issue #122){}",
+            prior_write_hint(candidate)
         );
+    }
+
+    /// After an earlier write to the table in this transaction the cold-match guards used to
+    /// return early (the async mirror cannot see uncommitted work, upstream #121), so a range or
+    /// non-key UPDATE/DELETE silently skipped every cold row it matched and still committed.
+    /// They now run anyway: a stale mirror can only make a cold copy look live when it is not,
+    /// so the count can err towards a refusal, never towards a missed row. The documented
+    /// escape hatch `koldstore.allow_same_txn_cold_reads = on` keeps the old skip.
+    fn skip_after_prior_write(candidate: &GuardCandidate) -> bool {
+        candidate.prior_write && crate::guc::allow_same_txn_cold_reads()
+    }
+
+    /// Extra advice appended to a refusal when the transaction had already written the table.
+    fn prior_write_hint(candidate: &GuardCandidate) -> &'static str {
+        if candidate.prior_write {
+            ". This transaction already modified the table, so the count may include a key changed \
+             here; run the statement in its own transaction, or SET koldstore.allow_same_txn_cold_reads \
+             = on to skip the cold rows silently (upstream issue #121)"
+        } else {
+            ""
+        }
     }
 
     /// Generic fallback for every WHERE shape the exact-PK analysis cannot
@@ -656,14 +679,14 @@ mod live {
     ///
     /// Skipped, never rejected, when the answer would be unreliable: the guard
     /// is switched off, the clause cannot be reproduced (`where_sql` is
-    /// `None`), the table has no published cold segment, or the transaction
-    /// already wrote the table (uncommitted work is invisible to the async
-    /// mirror, so a stale cold copy could be miscounted).
+    /// `None`) or the table has no published cold segment. An earlier write to
+    /// the table in this transaction no longer skips it (see
+    /// [`skip_after_prior_write`]).
     fn enforce_generic_cold_match_guard(candidate: &GuardCandidate) {
         let Some(where_sql) = candidate.where_sql.as_deref() else {
             return;
         };
-        if candidate.prior_write
+        if skip_after_prior_write(candidate)
             || crate::hooks::hydrate_on_write::covers_statement()
             || crate::sql::cold_dml::guard::suspended()
         {
@@ -688,7 +711,8 @@ mod live {
                  matches {cold_matches} cold row(s) that a plain statement cannot modify (they live in Parquet \
                  storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), \
                  or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call \
-                 koldstore.wait_for_async_mirror() and retry (upstream issue #122)"
+                 koldstore.wait_for_async_mirror() and retry (upstream issue #122){}",
+                prior_write_hint(candidate)
             );
         }
     }

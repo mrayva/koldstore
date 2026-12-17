@@ -232,6 +232,15 @@ BEGIN
 INSERT 0 1
  delete_between_after_write_in_txn
 -----------------------------------
+ REJECTED scan matches=2
+(1 row)
+
+ROLLBACK
+BEGIN
+SET
+INSERT 0 1
+ delete_between_after_write_skip_allowed
+-----------------------------------------
  ok: 0
 (1 row)
 
@@ -370,7 +379,7 @@ BEGIN
 INSERT 0 1
  delete_using_after_write_in_txn
 ---------------------------------
- ok: 0
+ REJECTED scan matches=2
 (1 row)
 
 ROLLBACK

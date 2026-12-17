@@ -61,3 +61,34 @@ UPDATE 1
 DELETE 0
 COMMIT
 RESET
+BEGIN
+INSERT 0 1
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.sd -- its WHERE clause also matches 3 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122). This transaction already modified the table, so the count may include a key changed here; run the statement in its own transaction, or SET koldstore.allow_same_txn_cold_reads = on to skip the cold rows silently (upstream issue #121)
+ROLLBACK
+BEGIN
+UPDATE 1
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.sd -- its WHERE clause also matches 3 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122). This transaction already modified the table, so the count may include a key changed here; run the statement in its own transaction, or SET koldstore.allow_same_txn_cold_reads = on to skip the cold rows silently (upstream issue #121)
+ROLLBACK
+BEGIN
+UPDATE 1
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.sd -- its WHERE clause (a volatile function, WHERE CURRENT OF, or a join/sub-query shape this guard cannot safely re-run, such as a CTE used as a source) cannot be verified against cold storage, so a matching cold row could be silently left unmodified. Narrow it to a plain literal predicate, act on the leaf relation directly, change rows one key at a time with koldstore.update_row()/delete_row(), or SET koldstore.guard_scan_writes = off to accept the risk (upstream issue #122). This transaction already modified the table, so the count may include a key changed here; run the statement in its own transaction, or SET koldstore.allow_same_txn_cold_reads = on to skip the cold rows silently (upstream issue #121)
+ROLLBACK
+BEGIN
+UPDATE 1
+UPDATE 1
+COMMIT
+ sd_fenced_4
+-------------
+ t
+(1 row)
+
+ sd_changed_33_35 | sd_rows_26_28
+------------------+---------------
+                0 |             6
+(1 row)
+
+ id  | v
+-----+---
+ 100 | z
+(1 row)
+

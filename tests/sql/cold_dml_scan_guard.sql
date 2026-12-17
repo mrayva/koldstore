@@ -154,13 +154,20 @@ SELECT sqlreg.try($$DELETE FROM sqlreg.s1 WHERE id BETWEEN 1 AND 2$$) AS delete_
 RESET koldstore.guard_scan_writes;
 SELECT count(*) FILTER (WHERE id <= 10) AS cold_rows_still_there FROM sqlreg.s1;
 
--- ------------------------------------------- deliberately unguarded (skipped)
--- After a write to the table in the same transaction the probe cannot be
--- trusted (the async mirror has not seen the transaction's own work), so it is
--- skipped rather than risking a false rejection.
+-- ------------------------------------- after a write in the same transaction
+-- The async mirror has not seen the transaction's own work, so the probe can
+-- over-count (a key deleted here may still look live in cold storage). It used
+-- to be skipped for that reason, which let the DELETE below remove nothing and
+-- commit. It now runs: an over-count can only cause a refusal, never a missed
+-- row. allow_same_txn_cold_reads = on keeps the old skip.
 BEGIN;
 INSERT INTO sqlreg.s1 VALUES (13, 'h13', 0);
 SELECT sqlreg.try($$DELETE FROM sqlreg.s1 WHERE id BETWEEN 1 AND 2$$) AS delete_between_after_write_in_txn;
+ROLLBACK;
+BEGIN;
+SET LOCAL koldstore.allow_same_txn_cold_reads = on;
+INSERT INTO sqlreg.s1 VALUES (13, 'h13', 0);
+SELECT sqlreg.try($$DELETE FROM sqlreg.s1 WHERE id BETWEEN 1 AND 2$$) AS delete_between_after_write_skip_allowed;
 ROLLBACK;
 
 -- ------------------------------------------------- joins and sub-queries

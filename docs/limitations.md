@@ -64,9 +64,14 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     the clause also matches any cold-only row; the check counts cold matches
     with a second read of cold storage, so it costs a cold scan for such
     statements on a table that has cold data (`koldstore.guard_scan_writes`,
-    default on, turns it off). It is skipped, not rejected, when the
-    transaction already wrote the table (uncommitted work is invisible to the
-    async mirror, so a stale cold copy could be miscounted).
+    default on, turns it off). The check also runs when the transaction
+    already wrote the table. Uncommitted work is invisible to the async mirror,
+    so it can then over-count -- a key deleted earlier in the transaction may
+    still look live in cold storage -- and refuse a statement that would not
+    have reached a cold row; it can never miss one. (Until 2026-12-17 the check
+    was skipped in that case, so such a statement committed while silently
+    changing none of the cold rows it matched.)
+    `koldstore.allow_same_txn_cold_reads = on` restores the skip.
     Joins, `USING` and sub-queries are handled too: the statement is turned into
     an equivalent `SELECT <primary key>` at plan time and counted the
     same way, with the target table read hot-only and every other managed table
@@ -228,7 +233,7 @@ any row or object is changed.
 | Read of a table written in the same transaction | refused when cold data is consulted | `txn_local_visibility` |
 | User-scoped tables: cold segments per scope | one segment group and folder per scope (`{scopeId}/…`); delete markers follow their row into its scope; a read with a resolvable scope (RLS role or equality / `IN` on the scope column) opens only that scope's segments plus table-wide ones (ADR-010) | `scoped_cold_layout` |
 | `UPDATE` changing a scoped table's scope column | refused (SQLSTATE `0A000`); a key has one scope for life | `scope` |
-| `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | refused (it cannot hydrate them safely; it used to skip them silently) | `same_txn_cold_dml` |
+| `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | refused, with or without `koldstore.hydrate_on_write` (it used to skip them silently); a key changed earlier in the transaction can cause a refusal too | `same_txn_cold_dml`, `cold_dml_scan_guard` |
 | `SELECT ... FOR UPDATE / SHARE` | refused when cold data can contribute | `unsupported_constructs` |
 | `TABLESAMPLE` | refused when cold data can contribute | `unsupported_constructs` |
 | `ctid` / system columns | refused when cold data can contribute | `unsupported_constructs` |

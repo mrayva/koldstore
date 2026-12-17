@@ -203,7 +203,7 @@ pub fn define_gucs() {
     GucRegistry::define_bool_guc(
         c"koldstore.allow_same_txn_cold_reads",
         c"Allows reading cold data of a managed table already modified in this transaction.",
-        c"By default a managed-table read that must consult cold storage fails once the same transaction has modified that table: logical decoding cannot see uncommitted work, so a cold row for a key changed in this transaction could be returned stale (upstream #121). Turn on to accept that risk.",
+        c"By default a managed-table read that must consult cold storage fails once the same transaction has modified that table: logical decoding cannot see uncommitted work, so a cold row for a key changed in this transaction could be returned stale (upstream #121). The same applies to the cold-match check of a later UPDATE/DELETE in the transaction, which refuses rather than skips the cold rows it matches. Turn on to accept the risk; those statements then skip their cold rows silently.",
         &ALLOW_SAME_TXN_COLD_READS,
         GucContext::Userset,
         flags,
