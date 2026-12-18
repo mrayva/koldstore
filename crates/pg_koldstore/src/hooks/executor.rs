@@ -319,7 +319,7 @@ mod live {
             }
             let planned = (*query_desc).plannedstmt;
             let rtable = (*planned).rtable;
-            let result_relations = (*planned).resultRelations;
+            let result_relations = crate::hooks::where_deparse::statement_result_relations(planned);
             if rtable.is_null() || result_relations.is_null() || (*result_relations).length == 0 {
                 return no_candidates;
             }
@@ -666,8 +666,9 @@ mod live {
     }
 
     /// Extra advice appended to a refusal when the transaction had already written the table.
+    /// Not needed where the hydration masks keep the count exact (`crate::cold_masks`).
     fn prior_write_hint(candidate: &GuardCandidate) -> &'static str {
-        if candidate.prior_write {
+        if candidate.prior_write && !crate::cold_masks::available() {
             ". This transaction already modified the table, so the count may include a key changed \
              here; run the statement in its own transaction, or SET koldstore.allow_same_txn_cold_reads \
              = on to skip the cold rows silently (upstream issue #121)"

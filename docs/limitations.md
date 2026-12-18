@@ -89,11 +89,18 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     Joins, `USING` and sub-queries are handled too: the statement is turned into
     an equivalent `SELECT <primary key>` at plan time and counted the
     same way, with the target table read hot-only and every other managed table
-    read hot + cold. A clause that cannot be reproduced at all -- a volatile
-    function, `WHERE CURRENT OF`, a CTE used as a join source, or any other
-    shape the plan-time probe declines -- fails closed instead of silently
-    skipping: rejected whenever the table has cold data at all, regardless of
-    whether the statement would actually have matched a cold row.
+    read hot + cold. A plain (non-recursive, non-data-modifying) CTE used as the
+    row source is reproduced too, and so is a clause the planner proved false
+    (`WHERE false`) or split into a one-time filter (`now() > ...`). An `AND`ed
+    condition calling a volatile function (`random()`, `clock_timestamp()`,
+    `txid_current()`) is left out of the count, which then covers a superset of
+    the rows, so such a statement is refused only if the rest of its clause
+    matches a cold row (2026-12-18). A clause that cannot be reproduced at all --
+    one made only of volatile conditions, `WHERE CURRENT OF`, a volatile function
+    inside a sub-query or join condition, a data-modifying CTE used as the source,
+    or any other shape the plan-time probe declines -- fails closed instead of
+    silently skipping: rejected whenever the table has cold data at all,
+    regardless of whether the statement would actually have matched a cold row.
   - A `MERGE` that updates or deletes target rows through a multi-row join is
     rejected when the table has cold data, because the join only matches hot
     rows and the source keys are gone once it ends. `INSERT`-only and
@@ -276,9 +283,9 @@ any row or object is changed.
 | `UPDATE`/`DELETE` by range, `NOT IN`, `OR`, non-key column, function, no `WHERE` | refused if it also matches cold-only rows | `cold_dml_scan_guard` |
 | `UPDATE`/`DELETE` with a join, `USING` or sub-query (`IN`, `EXISTS`, `NOT IN`, self-join, another managed table as source) | refused if it also matches cold-only target rows | `cold_dml_scan_guard` |
 | `UPDATE`/`DELETE` inside a data-modifying CTE (`WITH d AS (DELETE ... RETURNING ...)`), with `koldstore.hydrate_on_write` off (the default), or with a join/sub-query source | refused if it also matches cold-only rows | `cold_dml_scan_guard` |
-| A statement whose WHERE clause cannot be reproduced at all (a volatile function, `WHERE CURRENT OF`, a CTE used as a join source) | refused whenever the table has cold data | `cold_dml_scan_guard` |
+| A statement whose WHERE clause cannot be reproduced at all (only volatile conditions, `WHERE CURRENT OF`, a volatile function in a sub-query or join condition, a data-modifying CTE as the source) | refused whenever the table has cold data. Since 2026-12-18 `WHERE false`, one-time filters (`now() > ...`), `AND`ed volatile conditions next to others, and a plain CTE as the source are checked like any other clause, and hydrate-on-write handles them | `cold_dml_scan_guard`, `guard_shapes` |
 | Plain `UPDATE`/`DELETE` on cold-only rows, single table -- the top-level statement or a data-modifying CTE's own target -- or a row-changing `MERGE` (experimental, `koldstore.hydrate_on_write = on`) | supported by hydrating the rows first, up to `koldstore.max_hydrate_rows`; `READ COMMITTED`/`REPEATABLE READ` always, `SERIALIZABLE` only when `koldstore.reject_serializable_cold_reads` is off; user insert triggers fire for the hydrated rows; a `MERGE` inside a CTE is not attempted. Concurrency matches PostgreSQL (2026-12-17): a statement that waits for another transaction working on the same cold key acts on that key's committed new version under `READ COMMITTED` (it gets a snapshot taken after the wait), and fails with `40001` under `REPEATABLE READ` when the key was changed or deleted after its snapshot (it used to skip the key, or bring a deleted key back). A key list naming a missing key (`id IN (1, 2, 999)`) is no longer refused afterwards | `hydrate_on_write`, e2e `dml::hydrate_concurrency` |
-| `MERGE` changing target rows through a join the planner hook's probe cannot reproduce (a CTE source, a volatile function in the `ON` clause), or with `koldstore.hydrate_on_write` off (the default) | refused if the `ON` clause also matches cold-only target rows (a precise recount, not a blanket "the table has cold data" rejection) | `cold_dml_scan_guard` |
+| `MERGE` changing target rows through a join the planner hook's probe cannot reproduce (a data-modifying or recursive CTE source, a volatile function in the `ON` clause; a plain CTE source works since 2026-12-18), or with `koldstore.hydrate_on_write` off (the default) | refused if the `ON` clause also matches cold-only target rows (a precise recount, not a blanket "the table has cold data" rejection) | `cold_dml_scan_guard` |
 | Inheritance parents, foreign, temporary, unlogged tables, views | refused by `manage_table` (a partitioned table is managed through its leaves) | `manage_relation_kinds`, `partitioned_parent` |
 | Adding a managed table to a hierarchy | refused | `manage_relation_kinds` |
 | Renaming/moving-schema a managed table (or its schema) with cold data | supported; the object-store prefix is pinned so cold objects stay where they are | `unsupported_constructs` |

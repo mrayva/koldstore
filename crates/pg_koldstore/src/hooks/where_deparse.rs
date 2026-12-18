@@ -10,8 +10,19 @@
 //!
 //! Runs during `ExecutorEnd` phase 1 (plan-tree pointers live, no SPI) and
 //! returns `None` for anything it cannot re-evaluate faithfully in a separate
-//! query: joins, subqueries, volatile functions, `CURRENT OF`, parameters that
-//! are not plain external parameters.
+//! query: joins, subqueries, `CURRENT OF`, parameters that are not plain
+//! external parameters.
+//!
+//! The text may match *more* rows than the statement, never fewer: every caller
+//! uses it to find the cold rows the statement could reach (to hydrate them, or
+//! to refuse when there are any), and a superset only adds candidates. So an
+//! `AND`ed condition calling a volatile function -- which cannot be evaluated
+//! again with the same result -- is left out rather than giving up on the whole
+//! clause, as long as some other condition remains (dropping every condition
+//! would make the whole table a candidate). A one-time filter the planner hoists
+//! above the scan (a condition on no column, such as `now() > ...`) is left out
+//! the same way, and a clause the planner proved false (`WHERE false`, no scan at
+//! all) matches nothing.
 
 use std::ffi::{CStr, c_void};
 
@@ -119,12 +130,65 @@ pub(crate) unsafe fn deparse_where(
         if modify_table_plan.is_null() {
             return None;
         }
-        let subplan = (*modify_table_plan).lefttree;
+        let mut subplan = (*modify_table_plan).lefttree;
         if subplan.is_null() {
             return None;
         }
+        if (*subplan).type_ == pg_sys::NodeTag::T_Result {
+            if (*subplan).lefttree.is_null() {
+                return proven_empty(subplan).then(|| "false".to_string());
+            }
+            // The one-time filter only removes rows; the scan below carries the rest.
+            subplan = (*subplan).lefttree;
+        }
         let (scanrelid, qual_lists) = super::pk_predicate::scan_qual_sources(subplan)?;
         deparse_scan_quals(scanrelid, &qual_lists, params, table_oid)
+    }
+}
+
+/// The result relations of the statement itself. `PlannedStmt.resultRelations` also lists the
+/// targets of data-modifying CTEs (`WITH d AS (DELETE FROM a ...) DELETE FROM b USING d ...`), which
+/// would make a plain target look partitioned; those CTE targets are examined separately, so with a
+/// data-modifying CTE the top `ModifyTable` node's own list is used instead.
+#[must_use]
+pub(crate) unsafe fn statement_result_relations(
+    planned: *mut pg_sys::PlannedStmt,
+) -> *mut pg_sys::List {
+    unsafe {
+        let top = (*planned).planTree;
+        if (*planned).hasModifyingCTE
+            && !top.is_null()
+            && (*top).type_ == pg_sys::NodeTag::T_ModifyTable
+        {
+            (*top.cast::<pg_sys::ModifyTable>()).resultRelations
+        } else {
+            (*planned).resultRelations
+        }
+    }
+}
+
+/// True for a childless `Result` whose one-time filter is a constant `false` or `NULL`: the
+/// planner proved the clause can match no row and planned no scan at all.
+unsafe fn proven_empty(plan: *mut pg_sys::Plan) -> bool {
+    unsafe {
+        if plan.is_null()
+            || (*plan).type_ != pg_sys::NodeTag::T_Result
+            || !(*plan).lefttree.is_null()
+        {
+            return false;
+        }
+        let result = plan.cast::<pg_sys::Result>();
+        literals::list_node_pointers((*result).resconstantqual.cast())
+            .into_iter()
+            .any(|node| {
+                let node = node.cast::<pg_sys::Node>();
+                if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_Const {
+                    return false;
+                }
+                let constant = node.cast::<pg_sys::Const>();
+                (*constant).consttype == pg_sys::BOOLOID
+                    && ((*constant).constisnull || (*constant).constvalue.value() == 0)
+            })
     }
 }
 
@@ -137,11 +201,17 @@ unsafe fn deparse_scan_quals(
     unsafe {
         let dpcontext = pg_sys::deparse_context_for(c"t".as_ptr(), table_oid);
         let mut parts: Vec<String> = Vec::new();
+        let mut dropped_volatile = false;
         for qual_list in qual_lists {
             for node in literals::list_node_pointers(*qual_list) {
                 let node = node.cast::<pg_sys::Node>();
-                if node.is_null() || pg_sys::contain_volatile_functions(node) {
+                if node.is_null() {
                     return None;
+                }
+                // Left out: the clause then matches a superset (see the module doc comment).
+                if pg_sys::contain_volatile_functions(node) {
+                    dropped_volatile = true;
+                    continue;
                 }
                 let mut ctx = Context {
                     scanrelid,
@@ -158,6 +228,9 @@ unsafe fn deparse_scan_quals(
                 }
                 parts.push(format!("({})", CStr::from_ptr(text).to_string_lossy()));
             }
+        }
+        if parts.is_empty() && dropped_volatile {
+            return None;
         }
         Some(if parts.is_empty() { "true".to_string() } else { parts.join(" AND ") })
     }
@@ -196,6 +269,10 @@ unsafe fn collect_leaf_scans(plan: *mut pg_sys::Plan, out: &mut Vec<*mut pg_sys:
                     .into_iter()
                     .all(|child| collect_leaf_scans(child.cast::<pg_sys::Plan>(), out))
             }
+            // A one-time filter over the scans only removes rows; a childless constant-false one
+            // means the planner proved no leaf is touched.
+            pg_sys::NodeTag::T_Result if (*plan).lefttree.is_null() => proven_empty(plan),
+            pg_sys::NodeTag::T_Result => collect_leaf_scans((*plan).lefttree, out),
             pg_sys::NodeTag::T_SeqScan | pg_sys::NodeTag::T_IndexScan | pg_sys::NodeTag::T_BitmapHeapScan => {
                 out.push(plan);
                 true

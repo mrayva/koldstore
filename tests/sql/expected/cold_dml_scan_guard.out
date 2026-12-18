@@ -390,12 +390,12 @@ ROLLBACK
 
  cte_used_as_join_source
 -------------------------
- REJECTED unverifiable
+ REJECTED scan matches=2
 (1 row)
 
  volatile_function_single_table
 --------------------------------
- REJECTED unverifiable
+ REJECTED scan matches=1
 (1 row)
 
 SET

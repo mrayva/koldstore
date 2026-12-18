@@ -32,8 +32,13 @@
 //! up acting on it, and an insert-only `MERGE` (no `WHEN MATCHED`/`NOT MATCHED BY SOURCE`
 //! action that changes an existing row) gets no probe at all, since it never touches one.
 //!
-//! Anything that cannot be re-run faithfully (volatile functions, CTEs,
-//! `CURRENT OF`, no primary key) simply gets no probe: never a false rejection.
+//! Anything that cannot be re-run faithfully (a data-modifying or recursive CTE, a
+//! volatile function outside the `WHERE` clause's top-level `AND` list, `CURRENT OF`, no
+//! primary key) simply gets no probe: never a false rejection. A plain CTE rides along
+//! (the deparsed `SELECT` keeps its `WITH`). An `AND`ed condition with a volatile function
+//! is left out of the probe, which then selects a superset of the rows the statement can
+//! reach -- harmless, since the probe only finds candidates to hydrate or to refuse on --
+//! unless nothing else is left (see `without_volatile_conjuncts`).
 
 use std::ffi::{c_int, CStr, CString};
 
@@ -325,8 +330,10 @@ unsafe fn build_update_delete_probe_sql(parse: *mut pg_sys::Query) -> Option<Str
         if !query.hasSubLinks && from_len <= 1 && rtable_len <= 1 {
             return None;
         }
-        if !query.cteList.is_null()
-            || query.hasModifyingCTE
+        if query.hasModifyingCTE
+            || query.hasRecursive
+            || (!query.cteList.is_null()
+                && pg_sys::contain_volatile_functions(query.cteList.cast()))
             || query.hasAggs
             || query.hasWindowFuncs
             || query.hasTargetSRFs
@@ -344,15 +351,19 @@ unsafe fn build_update_delete_probe_sql(parse: *mut pg_sys::Query) -> Option<Str
         }
         let table_oid = (*rte).relid;
         let pk_attnums = probe_pk_attnums(table_oid)?;
-        // Volatile functions and WHERE CURRENT OF cannot be re-evaluated.
-        if pg_sys::contain_volatile_functions(query.jointree.cast()) {
-            return None;
-        }
+        // WHERE CURRENT OF cannot be re-evaluated.
         if query_mentions_current_of(query.jointree) {
             return None;
         }
 
         let select = pg_sys::copyObjectImpl(parse.cast()).cast::<pg_sys::Query>();
+        // Nor can a volatile function: leave out the top-level conditions that call one (a
+        // superset), and give up if any remains elsewhere (a join's ON clause, a FROM sub-query).
+        let select_jointree = (*select).jointree;
+        (*select_jointree).quals = without_volatile_conjuncts((*select_jointree).quals)?;
+        if pg_sys::contain_volatile_functions(select_jointree.cast()) {
+            return None;
+        }
         let target_list = pk_target_list(table_oid, query.resultRelation, &pk_attnums)?;
         // The DML target's range-table entry is not "in the FROM clause" for a
         // DML statement; the deparser skips such entries, so mark it.
@@ -389,7 +400,11 @@ unsafe fn build_merge_probe_sql(parse: *mut pg_sys::Query) -> Option<String> {
         if query.resultRelation <= 0 || query.jointree.is_null() || query.mergeJoinCondition.is_null() {
             return None;
         }
-        if !query.cteList.is_null() || query.hasModifyingCTE {
+        if query.hasModifyingCTE
+            || query.hasRecursive
+            || (!query.cteList.is_null()
+                && pg_sys::contain_volatile_functions(query.cteList.cast()))
+        {
             return None;
         }
         // An insert-only MERGE (every action is WHEN NOT MATCHED THEN INSERT, or DO NOTHING)
@@ -459,6 +474,50 @@ unsafe fn build_merge_probe_sql(parse: *mut pg_sys::Query) -> Option<String> {
         }
         let inner = CStr::from_ptr(text).to_string_lossy().into_owned();
         Some(inner)
+    }
+}
+
+/// `quals` (a parse-tree `WHERE` expression) without the top-level `AND`ed conditions that call a
+/// volatile function. `None` when such a condition is all there is (or nothing else remains):
+/// dropping it would make every row of the table a candidate.
+unsafe fn without_volatile_conjuncts(quals: *mut pg_sys::Node) -> Option<*mut pg_sys::Node> {
+    unsafe {
+        if quals.is_null() || !pg_sys::contain_volatile_functions(quals) {
+            return Some(quals);
+        }
+        let mut conjuncts = Vec::new();
+        collect_conjuncts(quals, &mut conjuncts);
+        let kept: Vec<_> = conjuncts
+            .into_iter()
+            .filter(|node| !pg_sys::contain_volatile_functions(*node))
+            .collect();
+        match kept.len() {
+            0 => None,
+            1 => Some(kept[0]),
+            _ => {
+                let mut args: *mut pg_sys::List = std::ptr::null_mut();
+                for node in kept {
+                    args = pg_sys::lappend(args, node.cast());
+                }
+                Some(pg_sys::makeBoolExpr(pg_sys::BoolExprType::AND_EXPR, args, -1).cast())
+            }
+        }
+    }
+}
+
+/// The operands of a (possibly nested) `AND`, or the expression itself.
+unsafe fn collect_conjuncts(node: *mut pg_sys::Node, out: &mut Vec<*mut pg_sys::Node>) {
+    unsafe {
+        if !node.is_null() && (*node).type_ == pg_sys::NodeTag::T_BoolExpr {
+            let bool_expr = node.cast::<pg_sys::BoolExpr>();
+            if (*bool_expr).boolop == pg_sys::BoolExprType::AND_EXPR {
+                for arg in crate::merge_scan::pg::literals::list_node_pointers((*bool_expr).args) {
+                    collect_conjuncts(arg.cast(), out);
+                }
+                return;
+            }
+        }
+        out.push(node);
     }
 }
 

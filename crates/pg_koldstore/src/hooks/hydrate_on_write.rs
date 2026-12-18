@@ -470,7 +470,7 @@ unsafe fn top_level_targets(
     planned: *mut pg_sys::PlannedStmt,
 ) -> Vec<HydrateTarget> {
     unsafe {
-        let result_relations = (*planned).resultRelations;
+        let result_relations = crate::hooks::where_deparse::statement_result_relations(planned);
         let rtable = (*planned).rtable;
         if rtable.is_null() || result_relations.is_null() {
             return Vec::new();
@@ -571,7 +571,7 @@ unsafe fn top_level_target(
     planned: *mut pg_sys::PlannedStmt,
 ) -> Option<HydrateTarget> {
     unsafe {
-        let result_relations = (*planned).resultRelations;
+        let result_relations = crate::hooks::where_deparse::statement_result_relations(planned);
         let rtable = (*planned).rtable;
         if rtable.is_null() || result_relations.is_null() || (*result_relations).length != 1 {
             return None;

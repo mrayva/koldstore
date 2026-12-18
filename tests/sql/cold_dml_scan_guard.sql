@@ -237,7 +237,10 @@ SELECT sqlreg.try($$DELETE FROM sqlreg.s1 USING sqlreg.s_other o WHERE s1.id = o
 ROLLBACK;
 
 -- WHERE shapes that cannot be reproduced as a probe at all fail closed
--- (enforce_unverifiable_scan_guard) rather than silently skip verification.
+-- (enforce_unverifiable_scan_guard) rather than silently skip verification:
+-- here a volatile function inside a sub-query. Since 2026-12-18 a plain CTE source
+-- is reproduced (the probe keeps the WITH), and an ANDed volatile condition is left
+-- out of the probe (a superset of the rows), so the next two get an exact count.
 SELECT sqlreg.try($$DELETE FROM sqlreg.s1 WHERE id IN (SELECT id FROM sqlreg.s_other WHERE random() < 2)$$) AS volatile_function_in_subquery;
 SELECT sqlreg.try($$WITH c AS (SELECT id FROM sqlreg.s_other) DELETE FROM sqlreg.s1 USING c WHERE s1.id = c.id$$) AS cte_used_as_join_source;
 SELECT sqlreg.try($$UPDATE sqlreg.s1 SET val = 'x' WHERE id = 3 AND random() < 2$$) AS volatile_function_single_table;

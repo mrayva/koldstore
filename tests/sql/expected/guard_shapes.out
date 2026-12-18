@@ -1,0 +1,82 @@
+CREATE TABLE
+INSERT 0 30
+SELECT 30
+ALTER TABLE
+CREATE TABLE
+INSERT 0 30
+ gs_managed
+------------
+ t
+(1 row)
+
+ gs_flushed
+------------
+ t
+(1 row)
+
+ gs_fenced
+-----------
+ t
+(1 row)
+
+CREATE FUNCTION
+SET
+BEGIN
+UPDATE 0
+UPDATE 0
+UPDATE 3
+UPDATE 3
+UPDATE 1
+UPDATE 1
+DELETE 3
+DELETE 3
+UPDATE 2
+UPDATE 2
+UPDATE 2
+UPDATE 2
+DELETE 2
+DELETE 2
+MERGE 1
+UPDATE 1
+ with_hydration
+----------------
+ same, 25 rows
+(1 row)
+
+COMMIT
+BEGIN
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.gs -- its WHERE clause (a volatile function, WHERE CURRENT OF, or a join/sub-query shape this guard cannot safely re-run, such as a CTE used as a source) cannot be verified against cold storage, so a matching cold row could be silently left unmodified. Narrow it to a plain literal predicate, act on the leaf relation directly, change rows one key at a time with koldstore.update_row()/delete_row(), or SET koldstore.guard_scan_writes = off to accept the risk (upstream issue #122)
+ROLLBACK
+BEGIN
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.gs -- its WHERE clause (a volatile function, WHERE CURRENT OF, or a join/sub-query shape this guard cannot safely re-run, such as a CTE used as a source) cannot be verified against cold storage, so a matching cold row could be silently left unmodified. Narrow it to a plain literal predicate, act on the leaf relation directly, change rows one key at a time with koldstore.update_row()/delete_row(), or SET koldstore.guard_scan_writes = off to accept the risk (upstream issue #122)
+ROLLBACK
+RESET
+ gs_fenced_2
+-------------
+ t
+(1 row)
+
+BEGIN
+UPDATE 0
+UPDATE 1
+UPDATE 1
+UPDATE 1
+UPDATE 1
+UPDATE 0
+ hot_only_without_hydration
+----------------------------
+ same, 25 rows
+(1 row)
+
+COMMIT
+BEGIN
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.gs -- its WHERE clause also matches 1 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
+ROLLBACK
+BEGIN
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.gs -- its join or sub-query also matches 1 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the statement to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
+ROLLBACK
+    at_end
+---------------
+ same, 25 rows
+(1 row)
+
