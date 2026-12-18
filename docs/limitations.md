@@ -275,7 +275,8 @@ any row or object is changed.
 | `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | with `koldstore.hydrate_on_write`, supported like the first statement of a transaction, foreign-key actions on cold children included (since 2026-12-18; refused before, and still in a database without `koldstore.pending_cold_masks`); with it off, refused like any plain statement that matches cold rows | `same_txn_cold_dml`, `same_txn_reads`, `cold_dml_scan_guard`, e2e `dml::hydrate_concurrency`, `dml::fk_guard` |
 | `SELECT ... FOR UPDATE / SHARE` | refused when cold data can contribute | `unsupported_constructs` |
 | `TABLESAMPLE` | refused when cold data can contribute | `unsupported_constructs` |
-| `ctid` / system columns | refused when cold data can contribute | `unsupported_constructs` |
+| `ctid`, `xmin`, `xmax`, `cmin`, `cmax` | refused when cold data can contribute (a cold row has none) | `unsupported_constructs`, `tableoid_reads` |
+| `tableoid` (in the select list, `WHERE`, `GROUP BY`, or `UPDATE`/`DELETE ... WHERE tableoid = ...` on a partitioned parent) | supported since 2026-12-18 (refused before, like the other system columns) | `tableoid_reads` |
 | `SERIALIZABLE` cold reads | refused by default; runs with a weaker guarantee if `koldstore.reject_serializable_cold_reads = off` | `unsupported_constructs` |
 | `TRUNCATE`, `TRUNCATE ... CASCADE` | supported | `truncate_managed` |
 | `INSERT` of an existing hot or cold key | refused | `cold_dml_guard` |

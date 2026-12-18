@@ -1321,7 +1321,7 @@ unsafe extern "C-unwind" fn next_scan_tuple(
     });
 
     match outcome {
-        Some(Ok(true)) => slot,
+        Some(Ok(true)) => stamp_table_oid(node, slot),
         Some(Ok(false)) | None => std::ptr::null_mut(),
         Some(Err(error)) => {
             pgrx::error!("{CUSTOM_PATH_NAME} stream failed: {error}")
@@ -1632,7 +1632,7 @@ unsafe extern "C-unwind" fn next_hot_child_tuple(
     #[cfg(feature = "pg_test")]
     FAST_PATH_TUPLE_COPIES.fetch_add(1, Ordering::Relaxed);
     exec_copy_slot(slot, child_slot);
-    slot
+    stamp_table_oid(node, slot)
 }
 
 #[pgrx::pg_guard]
@@ -1657,6 +1657,19 @@ unsafe extern "C-unwind" fn next_delegate_hot_child_tuple(
         return std::ptr::null_mut();
     }
     exec_copy_slot(slot, child_slot);
+    stamp_table_oid(node, slot)
+}
+
+/// Sets `tableoid` on a scan tuple: a cold row has no heap tuple to carry it, and a copied
+/// hot-child tuple does not keep it, so every row the scan returns gets the scanned relation.
+unsafe fn stamp_table_oid(
+    node: *mut pg_sys::CustomScanState,
+    slot: *mut pg_sys::TupleTableSlot,
+) -> *mut pg_sys::TupleTableSlot {
+    let relation = (*node).ss.ss_currentRelation;
+    if !relation.is_null() {
+        (*slot).tts_tableOid = (*relation).rd_id;
+    }
     slot
 }
 
@@ -1680,7 +1693,7 @@ unsafe extern "C-unwind" fn next_provider_prefetched_hot_child(
         return std::ptr::null_mut();
     }
     exec_copy_slot(slot, child_slot);
-    slot
+    stamp_table_oid(node, slot)
 }
 
 /// Emits HotChild mode rows from [`SCAN_STATES`].

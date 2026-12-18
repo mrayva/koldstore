@@ -55,6 +55,9 @@ unsafe extern "C-unwind" fn mutator(node: *mut pg_sys::Node, context: *mut c_voi
                 let copy = pg_sys::copyObjectImpl(node.cast()).cast::<pg_sys::Var>();
                 (*copy).varno = 1;
                 (*copy).varnosyn = 1;
+                // The deparser names a column by `varattnosyn` once `varnosyn` is set; for a
+                // partition's `tableoid` that still pointed at the parent's whole row (`t.*`).
+                (*copy).varattnosyn = (*copy).varattno;
                 copy.cast()
             }
             pg_sys::NodeTag::T_Param => match extern_param_const(node.cast::<pg_sys::Param>(), ctx.params) {

@@ -1,0 +1,82 @@
+CREATE TABLE
+INSERT 0 20
+ plain_managed
+---------------
+ t
+(1 row)
+
+ plain_flushed
+---------------
+ t
+(1 row)
+
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 20
+ leaf_managed
+--------------
+ t
+(1 row)
+
+ leaf_flushed
+--------------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+    relation     | count
+-----------------+-------
+ sqlreg.to_plain |    20
+(1 row)
+
+ matching_oid
+--------------
+           20
+(1 row)
+
+ other_oid
+-----------
+         0
+(1 row)
+
+    relation     | id
+-----------------+----
+ sqlreg.to_plain |  3
+(1 row)
+
+                      first_three
+-------------------------------------------------------
+ sqlreg.to_plain:1,sqlreg.to_plain:2,sqlreg.to_plain:3
+(1 row)
+
+     relation     | count
+------------------+-------
+ sqlreg.to_part_e |    10
+ sqlreg.to_part_w |    10
+(2 rows)
+
+SET
+BEGIN
+UPDATE 3
+DELETE 1
+ region | east | rows
+--------+------+------
+ e      |    3 |    9
+ w      |    0 |   10
+(2 rows)
+
+ROLLBACK
+RESET
+BEGIN
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.to_part_e -- its WHERE clause also matches 1 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
+ROLLBACK
+BEGIN
+DELETE 1
+ROLLBACK
+psql:<PATH>: ERROR:  KoldMergeScan projection failed: KoldMergeScan cannot materialize PostgreSQL system attribute -1 (ctid/xmin/... exist only on heap rows, not on cold rows; remove it from the query, or use the primary key to identify rows)
+psql:<PATH>: ERROR:  KoldMergeScan projection failed: KoldMergeScan cannot materialize PostgreSQL system attribute -2 (ctid/xmin/... exist only on heap rows, not on cold rows; remove it from the query, or use the primary key to identify rows)

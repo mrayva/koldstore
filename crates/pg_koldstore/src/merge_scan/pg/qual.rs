@@ -104,6 +104,11 @@ pub(super) unsafe fn required_scan_projection(
     let whole_row = unsafe { pg_sys::bms_is_member(whole_row_member, attrs) };
     let mut system_column = None;
     for attnum in (pg_sys::FirstLowInvalidHeapAttributeNumber + 1)..0 {
+        // `tableoid` is the same for every row, cold or hot: the scan stamps it on each
+        // tuple it returns (`pg_sys::slot_getsysattr` reads it from the slot).
+        if attnum == pg_sys::TableOidAttributeNumber as i32 {
+            continue;
+        }
         if unsafe {
             pg_sys::bms_is_member(attnum - pg_sys::FirstLowInvalidHeapAttributeNumber, attrs)
         } {
