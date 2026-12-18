@@ -188,3 +188,70 @@ COMMIT
             1
 (1 row)
 
+CREATE TABLE
+INSERT 0 80
+ scoped_managed
+----------------
+ t
+(1 row)
+
+ settled
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ scopes_with_segments
+----------------------
+                    4
+(1 row)
+
+TRUNCATE TABLE
+ settled
+---------
+ t
+(1 row)
+
+ scoped_rows | scope_b_rows
+-------------+--------------
+           0 |            0
+(1 row)
+
+ scoped_active_segments
+------------------------
+                      0
+(1 row)
+
+INSERT 0 40
+ settled
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ settled
+---------
+ t
+(1 row)
+
+ user_id | rows | old_rows_back
+---------+------+---------------
+ user-a  |   10 |             0
+ user-b  |   10 |             0
+ user-c  |   10 |             0
+ user-d  |   10 |             0
+(4 rows)
+
+ scoped_integrity_ok
+---------------------
+ t
+(1 row)
+

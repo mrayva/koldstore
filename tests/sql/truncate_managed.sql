@@ -90,3 +90,23 @@ SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS settled;
 SELECT sqlreg.flush_table('sqlreg.tm'::regclass) IS NOT NULL AS flushed;
 SELECT string_agg(id || '=' || coalesce(v, 'NULL'), ' ' ORDER BY id) AS rows_after_same_transaction FROM sqlreg.tm;
 SELECT hot_row_count + mirror_row_count + cold_row_count AS counted_rows FROM koldstore.manifest WHERE table_oid = 'sqlreg.tm'::regclass;
+
+-- A user-scoped table: every scope's segments are retired, scope-filtered reads see nothing,
+-- and the same keys come back per scope after a flush.
+CREATE TABLE sqlreg.tms (id bigint PRIMARY KEY, user_id text NOT NULL, n int NOT NULL, v text);
+INSERT INTO sqlreg.tms SELECT g, (ARRAY['user-a', 'user-b', 'user-c', 'user-d'])[1 + g % 4], g, 'v' || g FROM generate_series(1, 80) g;
+SELECT koldstore.manage_table(table_name => 'sqlreg.tms'::regclass, storage => 'sqlreg_fs', table_type => 'user', scope_column => 'user_id',
+  hot_row_limit => 2, min_flush_rows => 1, max_rows_per_file => 10, migration_order_by => 'n', auto_flush => false) IS NOT NULL AS scoped_managed;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS settled;
+SELECT sqlreg.flush_table('sqlreg.tms'::regclass) IS NOT NULL AS flushed;
+SELECT count(DISTINCT scope_id) AS scopes_with_segments FROM koldstore.cold_segments WHERE table_oid = 'sqlreg.tms'::regclass AND status = 'active';
+TRUNCATE sqlreg.tms;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS settled;
+SELECT count(*) AS scoped_rows, (SELECT count(*) FROM sqlreg.tms WHERE user_id = 'user-b') AS scope_b_rows FROM sqlreg.tms;
+SELECT count(*) AS scoped_active_segments FROM koldstore.cold_segments WHERE table_oid = 'sqlreg.tms'::regclass AND status = 'active';
+INSERT INTO sqlreg.tms SELECT g, (ARRAY['user-a', 'user-b', 'user-c', 'user-d'])[1 + g % 4], g, 'new' || g FROM generate_series(1, 40) g;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS settled;
+SELECT sqlreg.flush_table('sqlreg.tms'::regclass) IS NOT NULL AS flushed;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS settled;
+SELECT user_id, count(*) AS rows, count(*) FILTER (WHERE v LIKE 'v%') AS old_rows_back FROM sqlreg.tms GROUP BY user_id ORDER BY user_id;
+SELECT (koldstore.verify_table_integrity('sqlreg.tms'::regclass) ->> 'ok')::boolean AS scoped_integrity_ok;
