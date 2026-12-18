@@ -93,7 +93,8 @@ ROLLBACK;
 BEGIN;
 SET LOCAL koldstore.allow_same_txn_cold_reads = on;
 SELECT (koldstore.delete_row('sqlreg.v1'::regclass, '{"id": 1}'::jsonb, true) ->> 'deleted') AS deleted;
--- the accepted risk: the deleted key's stale cold copy is what the read returns
+-- a key this transaction hydrated is masked by its own pending_cold_masks row (since 2026-12-18), so
+-- the deleted key's stale cold copy no longer comes back; other cold keys still can be stale
 SELECT id FROM sqlreg.v1 WHERE id = 1;
 ROLLBACK;
 

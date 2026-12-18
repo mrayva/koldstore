@@ -169,7 +169,7 @@ unsafe fn zone_sensitive_type(typid: pg_sys::Oid) -> bool {
 
 /// Whether any column of relation `oid` renders differently depending on the session `TimeZone`.
 /// A relation that cannot be opened counts as sensitive.
-pub(super) fn zone_sensitive_relation(oid: pg_sys::Oid) -> bool {
+pub(crate) fn zone_sensitive_relation(oid: pg_sys::Oid) -> bool {
     unsafe {
         let relation = pg_sys::try_relation_open(oid, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
         if relation.is_null() {
@@ -221,7 +221,7 @@ fn session_zone_is_utc() -> bool {
 ///
 /// Only when `needed`: changing the setting runs extension assign hooks, and pg_duckdb's starts a
 /// DuckDB query, which fails while a `COPY ... (FORMAT parquet)` it is running holds its connection.
-pub(super) fn in_utc<T>(needed: bool, f: impl FnOnce() -> T) -> T {
+pub(crate) fn in_utc<T>(needed: bool, f: impl FnOnce() -> T) -> T {
     if !needed || session_zone_is_utc() {
         return f();
     }

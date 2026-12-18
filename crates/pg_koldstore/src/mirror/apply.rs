@@ -250,6 +250,8 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
     let mut saw_row_change = false;
     let mut budget_exhausted = false;
     let mut stop_after_commit = false;
+    let mut committed_xids = Vec::<u32>::new();
+    let mut current_xid = None::<u32>;
     let skip_through = request.skip_through.map(AppliedWalBoundary::get);
 
     // Close the named portal on every exit path (including mid-apply errors).
@@ -270,6 +272,7 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                     PgOutputMessage::Begin { final_lsn, xid } => {
                         flush_batch(&mut batch, &relations, &mut managed, &mut type_names)?;
                         transaction_lsn = Some(final_lsn);
+                        current_xid = Some(xid);
                         FENCE_SOURCE_XID.with(|current| current.set(xid));
                         skipping_flush_origin = false;
                         skipping_transaction = skip_through
@@ -295,6 +298,8 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                         }
                         flush_batch(&mut batch, &relations, &mut managed, &mut type_names)?;
                         transaction_lsn = None;
+                        // Its changes are in the mirror now: drop the masks it left for readers.
+                        committed_xids.extend(current_xid.take());
                         // Flush-origin txns are intentionally not mirrored but must
                         // still advance applied_lsn so the slot can move past them.
                         if !skipping_transaction {
@@ -401,6 +406,7 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
         if transaction_lsn.is_some() {
             return Err("pgoutput stream ended before COMMIT".to_string());
         }
+        crate::cold_masks::forget_transactions(&committed_xids)?;
         if request.acknowledge_durable_checkpoint {
             if let Some(end_lsn) = applied_end_lsn {
                 record_applied_lsn(end_lsn, seq_watermark)?;
@@ -689,6 +695,7 @@ fn record_applied_lsn(applied_lsn: u64, seq_high_watermark: i64) -> Result<(), S
 fn truncate_mirror(table_oid: pgrx::pg_sys::Oid, mirror: &str) -> Result<(), String> {
     pgrx::Spi::run(&format!("DELETE FROM {mirror}"))
         .map_err(|error| format!("async mirror TRUNCATE of {mirror}: {error}"))?;
+    crate::cold_masks::forget_table(table_oid)?;
     crate::row_counter_cache::discard_pending_deltas(table_oid);
     pgrx::Spi::run_with_args(
         "UPDATE koldstore.manifest SET hot_row_count = 0, mirror_row_count = 0, updated_at = now() \

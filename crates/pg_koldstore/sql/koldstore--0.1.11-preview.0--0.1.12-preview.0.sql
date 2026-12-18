@@ -471,6 +471,19 @@ CREATE TABLE IF NOT EXISTS koldstore.reinserted_keys (
 );
 REVOKE ALL ON koldstore.reinserted_keys FROM PUBLIC;
 
+-- Keys a committed transaction hydrated (moved from cold storage back to the heap), until the async
+-- mirror applies that transaction. A read hides cold versions of such a key with seq <= seq_bound, so
+-- a committed DELETE or UPDATE of a cold row is not undone by its stale cold copy in the meantime.
+CREATE TABLE IF NOT EXISTS koldstore.pending_cold_masks (
+  table_oid oid NOT NULL,
+  key jsonb NOT NULL,
+  source_xid bigint NOT NULL,
+  seq_bound bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_cold_masks_table_idx ON koldstore.pending_cold_masks (table_oid);
+CREATE INDEX IF NOT EXISTS pending_cold_masks_xid_idx ON koldstore.pending_cold_masks (source_xid);
+REVOKE ALL ON koldstore.pending_cold_masks FROM PUBLIC;
+
 CREATE FUNCTION koldstore."register_backup"(
 	"name" TEXT,
 	"taken_at" timestamptz DEFAULT now()

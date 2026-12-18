@@ -79,6 +79,7 @@ pub(super) fn unmanage_table_pg_impl(
             pgrx::Spi::run_with_args(statement, &[pgrx::datum::DatumWithOid::from(table_oid)])
                 .map_err(|error| error.to_string())?;
         }
+        crate::cold_masks::forget_table(table_oid)?;
     }
 
     let source = koldstore_common::QualifiedTableName::parse(&relation).map_err(|error| error.to_string())?;

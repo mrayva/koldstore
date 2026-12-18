@@ -1,13 +1,19 @@
 //! Mirror tombstone overlay for masking older cold winners.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use koldstore_common::{ColdRow, LogicalPk};
 
 /// Unflushed mirror tombstones that mask older cold Parquet rows.
+///
+/// Also carries *bounded* masks: keys a committed transaction hydrated (moved back to the heap)
+/// whose change the async mirror has not applied yet. Such a mask hides only cold versions with a
+/// `seq` up to its bound (the cold data that existed when the key was hydrated), so a newer version
+/// flushed later is never hidden by a mask that outlived its purpose.
 #[derive(Debug, Default, Clone)]
 pub struct MirrorOverlay {
     masked_pks: HashSet<LogicalPk>,
+    bounded: HashMap<LogicalPk, i64>,
 }
 
 impl MirrorOverlay {
@@ -16,14 +22,34 @@ impl MirrorOverlay {
     pub fn new(masked_pks: impl IntoIterator<Item = LogicalPk>) -> Self {
         Self {
             masked_pks: masked_pks.into_iter().collect(),
+            bounded: HashMap::new(),
         }
     }
 
     /// Removes masked cold rows in place and returns the number removed.
     pub fn retain_unmasked(&self, cold_rows: &mut Vec<ColdRow>) -> usize {
         let before = cold_rows.len();
-        cold_rows.retain(|row| !self.masked_pks.contains(&row.pk));
+        cold_rows.retain(|row| {
+            !self.masked_pks.contains(&row.pk)
+                && self
+                    .bounded
+                    .get(&row.pk)
+                    .is_none_or(|bound| row.seq.get() > *bound)
+        });
         before.saturating_sub(cold_rows.len())
+    }
+
+    /// Adds a bounded mask: cold versions of `pk` with `seq <= seq_bound` are hidden. Two masks
+    /// for one key keep the higher bound.
+    pub fn insert_bounded(&mut self, pk: LogicalPk, seq_bound: i64) {
+        let bound = self.bounded.entry(pk).or_insert(seq_bound);
+        *bound = (*bound).max(seq_bound);
+    }
+
+    /// Number of bounded masks.
+    #[must_use]
+    pub fn bounded_len(&self) -> usize {
+        self.bounded.len()
     }
 
     /// Adds one exact tombstone key, returning whether it was new.

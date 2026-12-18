@@ -309,3 +309,35 @@ fn changes_since_orders_by_seq_and_detects_retention_gap() {
     )
     .is_err());
 }
+
+#[test]
+fn bounded_mask_hides_only_cold_versions_up_to_its_seq() {
+    let mut overlay = MirrorOverlay::default();
+    overlay.insert_bounded(pk(1), 20);
+    overlay.insert_bounded(pk(1), 15);
+    overlay.insert_bounded(pk(2), 5);
+    let mut rows = vec![
+        cold(1, 10, false, "old one"),
+        cold(1, 20, false, "old one, at the bound"),
+        cold(1, 30, false, "newer one"),
+        cold(2, 10, false, "two, flushed after the mask"),
+        cold(3, 1, false, "unmasked"),
+    ];
+
+    let removed = overlay.retain_unmasked(&mut rows);
+
+    assert_eq!(removed, 2);
+    let bodies: Vec<_> = rows
+        .iter()
+        .map(|row| row.row_image["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        ["newer one", "two, flushed after the mask", "unmasked"]
+    );
+    assert_eq!(overlay.bounded_len(), 2);
+    assert!(
+        !overlay.contains(&pk(1)),
+        "a bounded mask is not an unbounded tombstone"
+    );
+}

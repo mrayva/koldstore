@@ -123,6 +123,7 @@ impl MergeRowStream {
     fn new_ordered_deferred_overlay(
         hot: HotMergeSource,
         cold: ColdRowStream,
+        overlay: MirrorOverlay,
         mirror_relation: koldstore_common::TableName,
         primary_key_columns: Vec<koldstore_common::ColumnRef>,
         include_live_keys: bool,
@@ -130,7 +131,7 @@ impl MergeRowStream {
         Self::new_inner(
             hot,
             cold,
-            MirrorOverlay::default(),
+            overlay,
             Some(DeferredOverlayLoad {
                 include_live_keys,
                 mirror_relation,
@@ -143,6 +144,7 @@ impl MergeRowStream {
     fn new_ordered_progressive(
         hot: HotMergeSource,
         cold: ColdRowStream,
+        overlay: MirrorOverlay,
         mirror_relation: koldstore_common::TableName,
         primary_key_columns: Vec<koldstore_common::ColumnRef>,
         include_live_keys: bool,
@@ -151,7 +153,7 @@ impl MergeRowStream {
         Self::new_inner(
             hot,
             cold,
-            MirrorOverlay::default(),
+            overlay,
             Some(DeferredOverlayLoad {
                 include_live_keys,
                 mirror_relation,
@@ -902,6 +904,7 @@ fn prepare_unordered_hot_first_stream<P: ScanProfileSink>(
     let stream = MergeRowStream::new_ordered_deferred_overlay(
         hot,
         cold_stream,
+        pending_masks_overlay(inputs),
         inputs.snapshot.mirror_relation.clone(),
         inputs.snapshot.primary_key_columns.clone(),
         include_live_keys,
@@ -987,6 +990,7 @@ fn prepare_ordered_merged_stream<P: ScanProfileSink>(
     let stream = MergeRowStream::new_ordered_progressive(
         hot,
         cold_stream,
+        pending_masks_overlay(inputs),
         inputs.snapshot.mirror_relation.clone(),
         inputs.snapshot.primary_key_columns.clone(),
         include_live_keys,
@@ -1114,12 +1118,40 @@ fn load_overlay<P: ScanProfileSink>(
     profiler: &mut P,
 ) -> MirrorOverlay {
     let started = profiler.start_timer();
-    let overlay = load_mirror_tombstone_overlay(
+    let mut overlay = load_mirror_tombstone_overlay(
         &inputs.snapshot.mirror_relation,
         &inputs.snapshot.primary_key_columns,
         inputs.pk_equality,
     )
     .unwrap_or_else(|error| pgrx::error!("{CUSTOM_PATH_NAME} mirror overlay failed: {error}"));
+    add_pending_masks(inputs, &mut overlay);
     profiler.record_mirror_scan(overlay.len(), started);
     overlay
+}
+
+/// An overlay holding only the pending cold masks (`crate::cold_masks`), for the strategies that
+/// load mirror tombstones lazily per cold batch.
+fn pending_masks_overlay(inputs: &ScanSourceInputs<'_>) -> MirrorOverlay {
+    let mut overlay = MirrorOverlay::default();
+    add_pending_masks(inputs, &mut overlay);
+    overlay
+}
+
+/// Adds the keys committed transactions hydrated and the mirror has not caught up with yet.
+fn add_pending_masks(inputs: &ScanSourceInputs<'_>, overlay: &mut MirrorOverlay) {
+    let masks = inputs
+        .snapshot
+        .primary_key_columns
+        .iter()
+        .map(|column| {
+            koldstore_common::PkColumn::new(&column.name).map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|pk_columns| crate::cold_masks::load(inputs.table_oid, &pk_columns))
+        .unwrap_or_else(|error| {
+            pgrx::error!("{CUSTOM_PATH_NAME} pending cold masks failed: {error}")
+        });
+    for (pk, seq_bound) in masks {
+        overlay.insert_bounded(pk, seq_bound);
+    }
 }

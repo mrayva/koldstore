@@ -29,6 +29,7 @@ mod knn;
 pub(crate) mod literals;
 mod missing;
 mod mirror;
+pub(crate) use mirror::{in_utc, zone_sensitive_relation};
 mod path_strategy;
 mod pg_list;
 mod profile;

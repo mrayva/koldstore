@@ -49,13 +49,13 @@ psql:<PATH>: ERROR:  koldstore: refusing INSERT on managed table "sqlreg"."ri" -
 SET
 BEGIN
 DELETE 1
-psql:<PATH>: ERROR:  koldstore: refusing INSERT on managed table "sqlreg"."ri" -- this primary key already exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() to materialize it before an ON CONFLICT upsert (upstream issue #122)
+INSERT 0 1
 ROLLBACK
 RESET
 SET
 SET
 DELETE 1
-psql:<PATH>: ERROR:  koldstore: refusing INSERT on managed table "sqlreg"."ri" -- this primary key already exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() to materialize it before an ON CONFLICT upsert (upstream issue #122)
+INSERT 0 1
 RESET
 RESET
  ri_fenced
@@ -64,6 +64,7 @@ RESET
 (1 row)
 
 DELETE 1
+INSERT 0 1
  ri_content_equal
 ------------------
  t
@@ -71,7 +72,7 @@ DELETE 1
 
  ri_total
 ----------
-       98
+       99
 (1 row)
 
  ri_reflushed

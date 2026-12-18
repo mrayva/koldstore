@@ -34,11 +34,17 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   cold data, and plain `EXPLAIN` are unaffected, and a rolled-back savepoint
   forgets its writes. `SET koldstore.allow_same_txn_cold_reads = on` accepts the
   stale-read risk instead.
-- A committed `DELETE` of a row that had already moved to cold storage (via hydrate-on-write)
-  is masked from reads only once the async mirror applies its tombstone, normally
-  within a few hundred milliseconds. A read issued right after the `COMMIT` can still return the
-  deleted row; call `wait_for_async_mirror()` first when the read must not see it. Updates are not
-  affected (the hot copy wins immediately).
+- A committed `DELETE` or `UPDATE` of a row that had already moved to cold storage is final for
+  every reader from its `COMMIT` (since 2026-12-18). Until then, the deleted row could be returned
+  for a few hundred milliseconds, until the async mirror applied its tombstone, and so could the old
+  version of an updated row when a query filtered on the old value. Each hydration (hydrate-on-write,
+  `update_row`, `delete_row`, `hydrate_pk`, foreign-key actions, upserts) now records the key in
+  `koldstore.pending_cold_masks` in the same transaction; reads hide the cold copy while the row is
+  there, and the applier removes it when it applies that transaction. A mask hides only cold
+  versions that existed when the key was hydrated, so one left behind cannot hide a newer version.
+  The same masks make a `DELETE` and re-`INSERT` of one cold key in a single transaction work. A
+  database whose extension predates the table gets it from `koldstore.sync_sql_objects(dry_run =>
+  false)`; without it, reads behave as before.
 - `wait_for_async_mirror()` fences commits up to a captured WAL boundary. Call
   it before acquiring a fixed `REPEATABLE READ` or `SERIALIZABLE` snapshot; it
   cannot advance an existing snapshot or decode the caller's uncommitted work.

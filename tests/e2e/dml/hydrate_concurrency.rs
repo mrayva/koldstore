@@ -222,3 +222,125 @@ async fn keys_hydrated_earlier_in_the_transaction_do_not_trip_the_write_guard() 
     ensure!(qty(c, &relation, 5).await?.is_some() && qty(c, &relation, 7).await?.is_some(), "rolled-back deletes stuck");
     Ok(())
 }
+
+/// Runs `statement` with hydrate-on-write and commits it while a peer holds the mirror table, so
+/// the async applier cannot apply it. Returns the peer; committing it lets the applier continue.
+async fn commit_while_mirror_is_held(
+    db: &common::TestDb,
+    mirror: &str,
+    statement: &str,
+) -> Result<Client> {
+    // Hydration first applies pending mirror changes itself, so the statement runs before the
+    // mirror is held; only the commit happens while the applier is blocked.
+    let writer = common::connect_peer(db).await?;
+    writer.batch_execute(HYDRATE_ON).await?;
+    writer.batch_execute(&format!("BEGIN; {statement}")).await?;
+    let blocker = common::connect_peer(db).await?;
+    blocker
+        .batch_execute(&format!("BEGIN; LOCK {mirror} IN SHARE MODE"))
+        .await?;
+    writer.batch_execute("COMMIT").await?;
+    Ok(blocker)
+}
+
+async fn count(client: &Client, sql: &str) -> Result<i64> {
+    Ok(client.query_one(sql, &[]).await?.get(0))
+}
+
+/// A committed DELETE or UPDATE of a cold row is final for every later reader at once, before the
+/// async mirror applies it: the deleted row is gone, and the old version of an updated row no longer
+/// matches a filter on the old value.
+#[tokio::test]
+async fn committed_cold_delete_and_update_are_hidden_before_the_mirror_applies_them() -> Result<()>
+{
+    let target = common::scenario_pg_matrix()
+        .into_iter()
+        .next()
+        .expect("PostgreSQL target");
+    let db = common::TestDb::start(target, "hydrate_conc_mask").await?;
+    let relation = cold_table(&db, "conc_mask").await?;
+    let mirror = common::change_log_mirror_relation(&relation);
+    let reader = common::connect_peer(&db).await?;
+    let masks = "SELECT count(*) FROM koldstore.pending_cold_masks";
+
+    let blocker = commit_while_mirror_is_held(
+        &db,
+        &mirror,
+        &format!("DELETE FROM {relation} WHERE id = 3"),
+    )
+    .await?;
+    let applied = count(
+        &reader,
+        &format!("SELECT count(*) FROM {mirror} WHERE id = 3"),
+    )
+    .await?;
+    ensure!(
+        applied == 0,
+        "the mirror applied the DELETE early; the test proves nothing"
+    );
+    let deleted = count(
+        &reader,
+        &format!("SELECT count(*) FROM {relation} WHERE id = 3"),
+    )
+    .await?;
+    ensure!(deleted == 0, "the deleted cold row is still visible");
+    let total = count(&reader, &format!("SELECT count(*) FROM {relation}")).await?;
+    ensure!(
+        total == 19,
+        "{total} rows visible after the DELETE, expected 19"
+    );
+    ensure!(
+        count(&reader, masks).await? == 1,
+        "expected one pending mask for the DELETE"
+    );
+    blocker.batch_execute("COMMIT").await?;
+    common::fence_async_mirror(&db.client).await?;
+    ensure!(
+        count(&db.client, masks).await? == 0,
+        "a mask was left after the mirror applied the DELETE"
+    );
+
+    let before_qty = qty(&reader, &relation, 7).await?.context("id 7")?;
+    let blocker = commit_while_mirror_is_held(
+        &db,
+        &mirror,
+        &format!("UPDATE {relation} SET qty = qty + 1000 WHERE id = 7"),
+    )
+    .await?;
+    let applied = count(
+        &reader,
+        &format!("SELECT count(*) FROM {mirror} WHERE id = 7"),
+    )
+    .await?;
+    ensure!(
+        applied == 0,
+        "the mirror applied the UPDATE early; the test proves nothing"
+    );
+    let old_version = count(
+        &reader,
+        &format!("SELECT count(*) FROM {relation} WHERE id = 7 AND qty = {before_qty}"),
+    )
+    .await?;
+    ensure!(
+        old_version == 0,
+        "the old version of the updated cold row still matches its old value"
+    );
+    let current = qty(&reader, &relation, 7).await?.context("id 7 after")?;
+    ensure!(
+        current == before_qty + 1000,
+        "id 7: {current}, expected {}",
+        before_qty + 1000
+    );
+    blocker.batch_execute("COMMIT").await?;
+    common::fence_async_mirror(&db.client).await?;
+    ensure!(
+        count(&db.client, masks).await? == 0,
+        "a mask was left after the mirror applied the UPDATE"
+    );
+    let total = count(&db.client, &format!("SELECT count(*) FROM {relation}")).await?;
+    ensure!(
+        total == 19,
+        "{total} rows visible after the mirror caught up"
+    );
+    Ok(())
+}

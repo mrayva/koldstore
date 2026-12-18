@@ -67,7 +67,7 @@ pub(crate) mod unique_guard;
 
 /// Resolves `table_oid` to a safely quotable schema-qualified name.
 #[cfg(feature = "pg")]
-fn qualified_relation(table_oid: pgrx::pg_sys::Oid) -> Result<QualifiedTableName, String> {
+pub(crate) fn qualified_relation(table_oid: pgrx::pg_sys::Oid) -> Result<QualifiedTableName, String> {
     let relation = crate::catalog::resolve::relation_context(table_oid)?;
     QualifiedTableName::new(Some(&relation.namespace), &relation.name)
         .map_err(|error| error.to_string())
@@ -451,9 +451,11 @@ pub(crate) fn hydrate_rows(table_oid: pgrx::pg_sys::Oid, rows: &[serde_json::Val
 }
 
 /// Remembers the primary keys of `rows` (just hydrated) for the rest of the transaction
-/// (`txn_writes::hydrated_keys`).
+/// (`txn_writes::hydrated_keys`), and masks their cold copies for other sessions from this
+/// transaction's commit until the async mirror applies it (`crate::cold_masks`).
 #[cfg(feature = "pg")]
 fn record_hydrated_rows(table_oid: pgrx::pg_sys::Oid, rows: &[serde_json::Value]) -> Result<(), String> {
+    crate::cold_masks::record(table_oid, rows)?;
     let quoted = qualified_relation(table_oid)?.quoted();
     let pk_columns = primary_key_columns(table_oid)?;
     let sql = format!(

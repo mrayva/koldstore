@@ -1,8 +1,9 @@
 -- A key deleted from cold storage could not be re-inserted for the few milliseconds until the background applier
 -- had put the delete's tombstone into the mirror: the INSERT guard still found the key in the cold segment and
 -- refused. When the key looks present and the applier is behind, the guard now waits (bounded, no lock) for the
--- applier to catch up and looks again. A genuine duplicate is still refused, and so is a delete+insert inside one
--- transaction (the delete is not committed yet, so nothing can be waited for).
+-- applier to catch up and looks again. A genuine duplicate is still refused. Since 2026-12-18 the deleting
+-- transaction masks the key's cold copy (koldstore.pending_cold_masks), so a delete+insert inside one transaction,
+-- and an immediate re-insert with the fence turned off, are accepted too.
 --
 -- Also: hydrate-on-write on a table with a column named `t` (the hydrate query aliases the table as `t`, and
 -- `to_jsonb(t)` used to resolve to that column instead of the whole row).
@@ -47,7 +48,7 @@ RESET koldstore.hydrate_on_write;
 
 -- a genuine duplicate of a cold key is still refused
 INSERT INTO sqlreg.ri VALUES (9, 9, 'dup', 18);
--- a key deleted and re-inserted in ONE transaction is refused (the delete is not committed yet)
+-- a key deleted and re-inserted in ONE transaction is accepted: the delete's own mask hides the cold copy
 SET koldstore.hydrate_on_write = on;
 BEGIN;
 DELETE FROM sqlreg.ri WHERE id = 30;
@@ -55,7 +56,7 @@ INSERT INTO sqlreg.ri VALUES (30, 30, 'same txn', 60);
 ROLLBACK;
 RESET koldstore.hydrate_on_write;
 
--- with the fence disabled the old behaviour is back for an immediate re-insert
+-- with the fence disabled an immediate re-insert is accepted as well (the committed delete's mask)
 SET koldstore.hydrate_on_write = on;
 SET koldstore.insert_guard_fence = off;
 DELETE FROM sqlreg.ri WHERE id = 40;
@@ -64,8 +65,9 @@ RESET koldstore.insert_guard_fence;
 RESET koldstore.hydrate_on_write;
 
 SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS ri_fenced;
--- id 30 rolled back, 40 deleted by the last statement (its insert was refused)
+-- id 30 rolled back, 40 deleted and re-inserted
 DELETE FROM sqlreg.ri_ctl WHERE id = 40;
+INSERT INTO sqlreg.ri_ctl VALUES (40, 40, 'immediate', 80);
 SELECT (SELECT md5(string_agg(r::text, '|' ORDER BY id)) FROM sqlreg.ri r)
      = (SELECT md5(string_agg(c::text, '|' ORDER BY id)) FROM sqlreg.ri_ctl c) AS ri_content_equal;
 SELECT count(*) AS ri_total FROM sqlreg.ri;

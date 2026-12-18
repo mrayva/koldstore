@@ -97,8 +97,7 @@ SET
 
  id
 ----
-  1
-(1 row)
+(0 rows)
 
 ROLLBACK
 BEGIN

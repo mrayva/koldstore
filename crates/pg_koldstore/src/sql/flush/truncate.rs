@@ -123,6 +123,7 @@ pub(crate) fn clear_cold_state(table_oid: pgrx::pg_sys::Oid) -> Result<(), Strin
             &args,
         )
         .map_err(|error| error.to_string())?;
+        crate::cold_masks::forget_table(table_oid)?;
         if let Some(mirror) = &mirror {
             pgrx::Spi::run(&format!("DELETE FROM {}", mirror.quoted()))
                 .map_err(|error| error.to_string())?;

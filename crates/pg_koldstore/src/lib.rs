@@ -1,6 +1,8 @@
 //! Thin PostgreSQL integration layer for pg-koldstore.
 
 pub mod catalog;
+#[cfg(feature = "pg")]
+pub(crate) mod cold_masks;
 /// Adapter-layer SPI / PostgreSQL error type.
 #[cfg(feature = "pg")]
 pub(crate) mod error;
