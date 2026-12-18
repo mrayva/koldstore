@@ -634,7 +634,14 @@ pub(super) fn prune_flushed_hot_rows(
     // DELETE instead of materializing every PK into JSON and chunking
     // jsonb_to_recordset deletes.
     let plan = prepare_seq_range_cleanup(table_oid, primary_key_columns, mirror_ops, row_filter)?;
-    execute_seq_range_cleanup(&plan, max_seq)
+    let pruned = execute_seq_range_cleanup(&plan, max_seq)?;
+    let mirror = crate::catalog::cache::managed_table_snapshot(table_oid)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "managed schema has no change-log mirror".to_string())?
+        .mirror_relation
+        .quoted();
+    crate::cold_masks::forget_flushed(table_oid, &mirror, primary_key_columns)?;
+    Ok(pruned)
 }
 
 fn prepare_seq_range_cleanup(

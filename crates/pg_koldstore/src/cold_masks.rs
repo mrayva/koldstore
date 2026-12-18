@@ -1,20 +1,23 @@
-//! Masks for keys a committed transaction hydrated, until the async mirror applies that transaction.
+//! Masks for the stale cold copies of keys that were hydrated, until a flush supersedes them.
 //!
 //! A cold row is changed or deleted by hydrating it (copying it from cold storage back into the heap)
-//! and then changing the heap copy. Readers hide the stale cold copy only once the mirror lists the
-//! key, and the mirror is written by the async applier some time after the commit. In between, a
-//! committed `DELETE` would still return the deleted row, and an `UPDATE` whose new value no longer
-//! matches a query's filter would still return the old version.
+//! and then changing the heap copy. Its old cold copy stays in its segment until the key's newer
+//! state is flushed. A reader normally hides that copy because the hot row wins, but once the hot row
+//! is deleted, or updated so that it no longer matches a query's filter, nothing hid it until the
+//! async mirror applied the change, a few hundred milliseconds after the commit: the deleted row, or
+//! the old version, came back. That happened both for a key hydrated by the deleting transaction and
+//! for one hydrated earlier and deleted later.
 //!
 //! The hydrating transaction therefore records each key in `koldstore.pending_cold_masks`, in the
-//! same transaction: the mask becomes visible exactly when the change does, and disappears with it
-//! on rollback. The merge scan hides cold versions of a masked key, and the applier deletes the masks
-//! of every transaction it applies, in the transaction that writes the mirror rows, so readers switch
-//! from the mask to the mirror atomically.
+//! same transaction: the mask becomes visible exactly when the hydration does, and disappears with it
+//! on rollback. The merge scan hides cold versions of a masked key. When the applier has applied the
+//! hydrating transaction it marks the masks applied (`source_xid = 0`); a flush deletes the applied
+//! masks whose key has left the mirror (its newer state, or its tombstone, is cold now), in the
+//! transaction that prunes the mirror.
 //!
 //! A mask carries a `seq` bound: the highest seq stored in the table's cold segments when the key was
-//! hydrated. It hides only cold versions up to that bound, so a newer version flushed later is never
-//! hidden by a mask the applier failed to remove.
+//! hydrated. It hides only cold versions up to that bound -- versions the hydration superseded for
+//! good -- so a mask that outlives its purpose never hides a newer version.
 //!
 //! Databases created before this table existed get it from `koldstore.sync_sql_objects()`; until
 //! then the masks are skipped and reads behave as before.
@@ -116,14 +119,14 @@ pub(crate) fn load(
         .collect()
 }
 
-/// Deletes the masks of transactions `xids`, which the caller has just applied to the mirror in the
-/// current transaction.
+/// Marks the masks of transactions `xids` applied (`source_xid = 0`); the caller has just applied
+/// those transactions to the mirror in the current transaction.
 ///
 /// Each transaction is waited for until it has fully ended (logical decoding can return a commit a
-/// moment before the committing backend leaves the process array), and the delete runs with the
+/// moment before the committing backend leaves the process array), and the update runs with the
 /// latest snapshot rather than the caller's, so a fence running inside a `REPEATABLE READ`
-/// transaction still removes masks committed after that transaction's snapshot.
-pub(crate) fn forget_transactions(xids: &[u32]) -> Result<(), String> {
+/// transaction still marks masks committed after that transaction's snapshot.
+pub(crate) fn mark_applied(xids: &[u32]) -> Result<(), String> {
     if xids.is_empty() || !table_exists() {
         return Ok(());
     }
@@ -142,11 +145,12 @@ pub(crate) fn forget_transactions(xids: &[u32]) -> Result<(), String> {
         }
     }
     let ids = xids.iter().map(|&xid| i64::from(xid)).collect::<Vec<_>>();
-    crate::catalog::owner::with_extension_owner(|| unsafe { delete_with_latest_snapshot(&ids) })?
+    crate::catalog::owner::with_extension_owner(|| unsafe { mark_with_latest_snapshot(&ids) })?
 }
 
-/// `DELETE FROM koldstore.pending_cold_masks WHERE source_xid = ANY($1)` under a fresh snapshot.
-unsafe fn delete_with_latest_snapshot(ids: &[i64]) -> Result<(), String> {
+/// `UPDATE koldstore.pending_cold_masks SET source_xid = 0 WHERE source_xid = ANY($1)` under a
+/// fresh snapshot.
+unsafe fn mark_with_latest_snapshot(ids: &[i64]) -> Result<(), String> {
     unsafe {
         if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT as i32 {
             return Err("pending cold masks: SPI_connect failed".to_string());
@@ -154,7 +158,7 @@ unsafe fn delete_with_latest_snapshot(ids: &[i64]) -> Result<(), String> {
         let result = (|| {
             let mut argtypes = [pg_sys::INT8ARRAYOID];
             let plan = pg_sys::SPI_prepare(
-                c"DELETE FROM koldstore.pending_cold_masks WHERE source_xid = ANY($1)".as_ptr(),
+                c"UPDATE koldstore.pending_cold_masks SET source_xid = 0 WHERE source_xid = ANY($1)".as_ptr(),
                 1,
                 argtypes.as_mut_ptr(),
             );
@@ -177,8 +181,8 @@ unsafe fn delete_with_latest_snapshot(ids: &[i64]) -> Result<(), String> {
                 false,
                 0,
             );
-            if rc != pg_sys::SPI_OK_DELETE as i32 {
-                return Err(format!("pending cold masks: delete returned {rc}"));
+            if rc != pg_sys::SPI_OK_UPDATE as i32 {
+                return Err(format!("pending cold masks: update returned {rc}"));
             }
             Ok(())
         })();
@@ -199,4 +203,30 @@ pub(crate) fn forget_table(table_oid: pg_sys::Oid) -> Result<(), String> {
         )
     })?
     .map_err(|error| format!("clear pending cold masks: {error}"))
+}
+
+/// Deletes the applied masks of `table_oid` whose key is no longer in `mirror` (the table's quoted
+/// mirror relation). Called by flush in the transaction that prunes the mirror: a key that left the
+/// mirror had its newer state or its tombstone written to cold storage, which supersedes the cold
+/// copies the mask hides.
+pub(crate) fn forget_flushed(
+    table_oid: pg_sys::Oid,
+    mirror: &str,
+    pk_columns: &[String],
+) -> Result<(), String> {
+    if !table_exists() {
+        return Ok(());
+    }
+    let sql = format!(
+        "DELETE FROM koldstore.pending_cold_masks m \
+         WHERE m.table_oid = $1 AND m.source_xid = 0 \
+           AND NOT EXISTS (SELECT 1 FROM {mirror} c WHERE jsonb_build_object({pairs}) = m.key)",
+        pairs = pk_pairs("c", pk_columns),
+    );
+    let args = [DatumWithOid::from(table_oid)];
+    let zone_sensitive = crate::merge_scan::pg::zone_sensitive_relation(table_oid);
+    crate::catalog::owner::with_extension_owner(|| {
+        crate::merge_scan::pg::in_utc(zone_sensitive, || pgrx::Spi::run_with_args(&sql, &args))
+    })?
+    .map_err(|error| format!("clear flushed pending cold masks: {error}"))
 }

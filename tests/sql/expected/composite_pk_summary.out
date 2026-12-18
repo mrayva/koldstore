@@ -55,12 +55,12 @@ RESET
 
  every_id_found
 ----------------
- f
+ t
 (1 row)
 
  rows_for_tenant_2
 -------------------
-               401
+               400
 (1 row)
 
  updated_rows_visible | total_updates

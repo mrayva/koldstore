@@ -261,7 +261,10 @@ async fn committed_cold_delete_and_update_are_hidden_before_the_mirror_applies_t
     let relation = cold_table(&db, "conc_mask").await?;
     let mirror = common::change_log_mirror_relation(&relation);
     let reader = common::connect_peer(&db).await?;
-    let masks = "SELECT count(*) FROM koldstore.pending_cold_masks";
+    let masks = &format!(
+        "SELECT count(*) FROM koldstore.pending_cold_masks WHERE table_oid = '{relation}'::regclass"
+    );
+    let unapplied = &format!("{masks} AND source_xid <> 0");
 
     let blocker = commit_while_mirror_is_held(
         &db,
@@ -296,8 +299,8 @@ async fn committed_cold_delete_and_update_are_hidden_before_the_mirror_applies_t
     blocker.batch_execute("COMMIT").await?;
     common::fence_async_mirror(&db.client).await?;
     ensure!(
-        count(&db.client, masks).await? == 0,
-        "a mask was left after the mirror applied the DELETE"
+        count(&db.client, unapplied).await? == 0,
+        "the applier did not mark the DELETE's mask applied"
     );
 
     let before_qty = qty(&reader, &relation, 7).await?.context("id 7")?;
@@ -334,13 +337,46 @@ async fn committed_cold_delete_and_update_are_hidden_before_the_mirror_applies_t
     blocker.batch_execute("COMMIT").await?;
     common::fence_async_mirror(&db.client).await?;
     ensure!(
-        count(&db.client, masks).await? == 0,
-        "a mask was left after the mirror applied the UPDATE"
+        count(&db.client, unapplied).await? == 0,
+        "the applier did not mark the UPDATE's mask applied"
+    );
+
+    // id 7 is hot now, with its old cold copy still in its segment: a later plain DELETE of the
+    // hot row hydrates nothing, and the applied mask from the UPDATE keeps hiding the copy.
+    let blocker = commit_while_mirror_is_held(
+        &db,
+        &mirror,
+        &format!("DELETE FROM {relation} WHERE id = 7"),
+    )
+    .await?;
+    let gone = count(
+        &reader,
+        &format!("SELECT count(*) FROM {relation} WHERE id = 7"),
+    )
+    .await?;
+    ensure!(gone == 0, "the deleted hot row's old cold copy came back");
+    blocker.batch_execute("COMMIT").await?;
+    common::fence_async_mirror(&db.client).await?;
+
+    // A flush that writes a key's newer state (here: tombstones) to cold storage drops its mask.
+    db.flush_table_with_force(&relation, true).await?;
+    let stale = count(
+        &db.client,
+        &format!(
+            "SELECT count(*) FROM koldstore.pending_cold_masks m \
+             WHERE m.table_oid = '{relation}'::regclass AND NOT EXISTS \
+             (SELECT 1 FROM {mirror} c WHERE jsonb_build_object('id', c.id) = m.key)"
+        ),
+    )
+    .await?;
+    ensure!(
+        stale == 0,
+        "{stale} masks left for keys the flush wrote to cold storage"
     );
     let total = count(&db.client, &format!("SELECT count(*) FROM {relation}")).await?;
     ensure!(
-        total == 19,
-        "{total} rows visible after the mirror caught up"
+        total == 18,
+        "{total} rows visible after the flush, expected 18"
     );
     Ok(())
 }

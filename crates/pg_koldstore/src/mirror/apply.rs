@@ -298,7 +298,7 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                         }
                         flush_batch(&mut batch, &relations, &mut managed, &mut type_names)?;
                         transaction_lsn = None;
-                        // Its changes are in the mirror now: drop the masks it left for readers.
+                        // Its changes are in the mirror now: its masks wait only for a flush.
                         committed_xids.extend(current_xid.take());
                         // Flush-origin txns are intentionally not mirrored but must
                         // still advance applied_lsn so the slot can move past them.
@@ -406,7 +406,7 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
         if transaction_lsn.is_some() {
             return Err("pgoutput stream ended before COMMIT".to_string());
         }
-        crate::cold_masks::forget_transactions(&committed_xids)?;
+        crate::cold_masks::mark_applied(&committed_xids)?;
         if request.acknowledge_durable_checkpoint {
             if let Some(end_lsn) = applied_end_lsn {
                 record_applied_lsn(end_lsn, seq_watermark)?;
