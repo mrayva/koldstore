@@ -383,6 +383,17 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                         )?;
                         applied = applied.saturating_add(1);
                     }
+                    PgOutputMessage::Truncate { relation_ids } => {
+                        if skipping_transaction || skipping_flush_origin {
+                            continue;
+                        }
+                        flush_batch(&mut batch, &relations, &mut managed, &mut type_names)?;
+                        for relation_id in relation_ids {
+                            if let Some(config) = managed_relation(&mut managed, relation_id)? {
+                                truncate_mirror(config.table_oid, &config.mirror)?;
+                            }
+                        }
+                    }
                     PgOutputMessage::Ignored { .. } => {}
                 }
             }
@@ -669,6 +680,24 @@ fn record_applied_lsn(applied_lsn: u64, seq_high_watermark: i64) -> Result<(), S
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A committed `TRUNCATE` of a managed table, reached in the stream: the cold data and the mirror
+/// rows of earlier transactions went in the TRUNCATE's own transaction
+/// (`sql::flush::truncate`); this drops what the truncating transaction itself wrote before it,
+/// which could only be decoded after its commit. Changes after it in the stream apply normally.
+/// At this point of the (serial) stream the table has no hot or mirror rows, so the counters are
+/// set outright.
+fn truncate_mirror(table_oid: pgrx::pg_sys::Oid, mirror: &str) -> Result<(), String> {
+    pgrx::Spi::run(&format!("DELETE FROM {mirror}"))
+        .map_err(|error| format!("async mirror TRUNCATE of {mirror}: {error}"))?;
+    crate::row_counter_cache::discard_pending_deltas(table_oid);
+    pgrx::Spi::run_with_args(
+        "UPDATE koldstore.manifest SET hot_row_count = 0, mirror_row_count = 0, updated_at = now() \
+         WHERE table_oid = $1",
+        &[DatumWithOid::from(table_oid)],
+    )
+    .map_err(|error| format!("async mirror TRUNCATE counters: {error}"))
+}
+
 fn push_change(
     batch: &mut Option<ApplyBatch>,
     relations: &HashMap<u32, PgOutputRelation>,

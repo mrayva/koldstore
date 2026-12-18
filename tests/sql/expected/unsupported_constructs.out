@@ -95,13 +95,6 @@ BEGIN
 COMMIT
 RESET
 CREATE TABLE
-psql:<PATH>: ERROR:  TRUNCATE is not supported for KoldStore-managed tables; use DELETE so WAL capture preserves hot/cold consistency
-psql:<PATH>: ERROR:  TRUNCATE is not supported for KoldStore-managed tables; use DELETE so WAL capture preserves hot/cold consistency
- rows_after_truncate
----------------------
-                   7
-(1 row)
-
 ALTER TABLE
 CREATE SCHEMA
 ALTER TABLE

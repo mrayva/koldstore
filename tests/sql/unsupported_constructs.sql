@@ -73,11 +73,8 @@ COMMIT;
 RESET koldstore.reject_serializable_cold_reads;
 
 -- ------------------------------------------------------------- TRUNCATE
+-- Supported since 2026-12-17: see truncate_managed.sql. The referencing table stays for later sections.
 CREATE TABLE sqlreg.u_child (id int PRIMARY KEY, p bigint REFERENCES sqlreg.u1 (id));
-TRUNCATE sqlreg.u1;
-TRUNCATE sqlreg.u1 CASCADE;
--- refused before any effect: nothing was truncated, including the referencing table
-SELECT count(*) AS rows_after_truncate FROM sqlreg.u1;
 
 -- ------------------------------------------------------------- RENAME / SET SCHEMA
 -- Renames and schema moves pin the table's object prefix (upstream #123), so they no longer

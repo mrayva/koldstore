@@ -1,0 +1,190 @@
+SET
+CREATE TABLE
+INSERT 0 30
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ settled
+---------
+ t
+(1 row)
+
+ rows_before | has_cold
+-------------+----------
+          30 | t
+(1 row)
+
+BEGIN
+TRUNCATE TABLE
+ rows_inside_truncate
+----------------------
+                    0
+(1 row)
+
+ROLLBACK
+ rows_after_rollback | still_has_cold
+---------------------+----------------
+                  30 | t
+(1 row)
+
+INSERT 0 1
+TRUNCATE TABLE
+ rows_after_truncate
+---------------------
+                   0
+(1 row)
+
+ settled
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ rows_after_mirror_and_flush
+-----------------------------
+                           0
+(1 row)
+
+  status   | segments
+-----------+----------
+ compacted |        3
+(1 row)
+
+ segment_count | hot_row_count | mirror_row_count | cold_row_count
+---------------+---------------+------------------+----------------
+             0 |             0 |                0 |              0
+(1 row)
+
+INSERT 0 12
+ settled
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ settled
+---------
+ t
+(1 row)
+
+ rows_reinserted | min | max | old_rows_back
+-----------------+-----+-----+---------------
+              12 |   1 |  12 |             0
+(1 row)
+
+ new_rows_cold
+---------------
+ t
+(1 row)
+
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 20
+INSERT 0 6
+ partition_managed
+-------------------
+ t
+(1 row)
+
+ partition_flushed
+-------------------
+ t
+(1 row)
+
+ partitioned_rows_before
+-------------------------
+                      26
+(1 row)
+
+TRUNCATE TABLE
+ settled
+---------
+ t
+(1 row)
+
+ partitioned_rows_after
+------------------------
+                      0
+(1 row)
+
+CREATE TABLE
+INSERT 0 20
+CREATE TABLE
+INSERT 0 20
+ child_managed
+---------------
+ t
+(1 row)
+
+ child_flushed
+---------------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  cannot truncate a table referenced in a foreign key constraint
+TRUNCATE TABLE
+ settled
+---------
+ t
+(1 row)
+
+ parent_rows | child_rows
+-------------+------------
+           0 |          0
+(1 row)
+
+ child_active_segments
+-----------------------
+                     0
+(1 row)
+
+CREATE TABLE
+INSERT 0 2
+INSERT 0 1
+TRUNCATE TABLE
+ plain_rows | managed_rows
+------------+--------------
+          0 |            0
+(1 row)
+
+BEGIN
+INSERT 0 1
+TRUNCATE TABLE
+INSERT 0 1
+COMMIT
+ settled
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ rows_after_same_transaction
+-----------------------------
+ 8000=after
+(1 row)
+
+ counted_rows
+--------------
+            1
+(1 row)
+

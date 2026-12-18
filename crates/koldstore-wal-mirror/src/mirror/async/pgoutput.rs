@@ -101,6 +101,11 @@ pub enum PgOutputMessage {
         /// Origin name from `pg_replication_origin`.
         name: String,
     },
+    /// `TRUNCATE` of one or more published relations.
+    Truncate {
+        /// Truncated relation identifiers.
+        relation_ids: Vec<u32>,
+    },
     /// A known protocol message not needed by protocol version 1 apply.
     Ignored {
         /// Message type byte.
@@ -153,16 +158,27 @@ pub fn decode_message(input: &[u8]) -> Result<PgOutputMessage, PgOutputDecodeErr
         // and apply must skip those deletes (PG16+ also filters via origin=none).
         // Wire order matches logicalrep_write_origin: LSN then cstring name.
         b'O' => decode_origin(&mut reader)?,
-        // Type, truncate, and logical-message records are intentionally ignored
-        // by protocol-v1 mirror apply. The publication excludes messages and
-        // managed tables reject TRUNCATE at their SQL boundary.
-        b'Y' | b'T' | b'M' => PgOutputMessage::Ignored { tag },
+        // TRUNCATE of a managed table empties its mirror at that point of the stream.
+        b'T' => decode_truncate(&mut reader)?,
+        // Type and logical-message records are intentionally ignored by protocol-v1
+        // mirror apply. The publication excludes messages.
+        b'Y' | b'M' => PgOutputMessage::Ignored { tag },
         _ => return Err(PgOutputDecodeError::UnsupportedTag(tag)),
     };
     if !reader.is_empty() && !matches!(message, PgOutputMessage::Ignored { .. }) {
         return Err(PgOutputDecodeError::TrailingBytes(reader.remaining()));
     }
     Ok(message)
+}
+
+fn decode_truncate(reader: &mut Reader<'_>) -> Result<PgOutputMessage, PgOutputDecodeError> {
+    let count = reader.i32("truncate relation count")?;
+    let _options = reader.byte("truncate options")?;
+    let mut relation_ids = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for _ in 0..count.max(0) {
+        relation_ids.push(reader.u32("truncate relation id")?);
+    }
+    Ok(PgOutputMessage::Truncate { relation_ids })
 }
 
 fn decode_begin(reader: &mut Reader<'_>) -> Result<PgOutputMessage, PgOutputDecodeError> {
@@ -407,17 +423,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn truncate_message_with_body_is_ignored_without_trailing_byte_error() {
-        // pgoutput Truncate ('T'): nrels=1, flags=0, oid=12345 — body must not
-        // trip TrailingBytes because Ignored intentionally skips the payload.
+    fn truncate_message_decodes_relation_ids() {
+        // pgoutput Truncate ('T'): nrels=2, flags=1 (CASCADE), oids 12345 and 678.
         let mut message = vec![b'T'];
-        message.extend_from_slice(&1_i32.to_be_bytes());
-        message.push(0);
+        message.extend_from_slice(&2_i32.to_be_bytes());
+        message.push(1);
         message.extend_from_slice(&12_345_u32.to_be_bytes());
+        message.extend_from_slice(&678_u32.to_be_bytes());
         assert_eq!(
             decode_message(&message),
-            Ok(PgOutputMessage::Ignored { tag: b'T' })
+            Ok(PgOutputMessage::Truncate { relation_ids: vec![12_345, 678] })
         );
+        message.push(0);
+        assert_eq!(decode_message(&message), Err(PgOutputDecodeError::TrailingBytes(1)));
     }
 
     #[test]

@@ -190,6 +190,15 @@ pub fn flush_pending_deltas() {
     }
 }
 
+/// Discards one table's pending counter deltas (its counters were just set outright).
+#[cfg(feature = "pg")]
+pub fn discard_pending_deltas(table_oid: pg_sys::Oid) {
+    let table_oid = table_oid.to_u32();
+    PENDING_ROW_COUNT_DELTAS.with(|pending| {
+        pending.borrow_mut().remove(&table_oid);
+    });
+}
+
 /// Discards pending counter deltas after transaction abort.
 #[cfg(feature = "pg")]
 pub fn clear_pending_deltas() {

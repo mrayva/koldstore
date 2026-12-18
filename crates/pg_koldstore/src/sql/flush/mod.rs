@@ -3,6 +3,8 @@
 #[cfg(feature = "pg")]
 pub(crate) mod compact;
 #[cfg(feature = "pg")]
+pub(crate) mod truncate;
+#[cfg(feature = "pg")]
 pub(crate) mod counters;
 #[cfg(feature = "pg")]
 pub(crate) mod execute;

@@ -211,18 +211,29 @@ mod process_utility {
                     }
                     pg_sys::NodeTag::T_TruncateStmt => {
                         let stmt = (*copied).utilityStmt.cast::<pg_sys::TruncateStmt>();
-                        truncate_oids = truncate_table_oids(stmt);
+                        if crate::catalog::cache::managed_catalog_ready() {
+                            truncate_oids = truncate_target_oids(stmt);
+                        }
                     }
                     _ => {}
                 }
             }
-            if !managed_truncate_allowed()
-                && truncate_oids
+            // TRUNCATE of managed tables (named, reached as partitions or children, or through
+            // CASCADE): PostgreSQL empties the heaps, koldstore then empties their mirrors and
+            // retires their cold data in the same transaction (`sql::flush::truncate`).
+            let truncate_managed: Vec<pg_sys::Oid> = if managed_truncate_allowed() {
+                Vec::new()
+            } else {
+                truncate_oids
                     .into_iter()
-                    .any(crate::catalog::cache::is_managed_relation)
-            {
-                pgrx::error!(
-                    "TRUNCATE is not supported for KoldStore-managed tables; use DELETE so WAL capture preserves hot/cold consistency"
+                    .filter(|oid| crate::catalog::cache::is_managed_relation(*oid))
+                    .collect()
+            };
+            let mut truncate_locks = Vec::with_capacity(truncate_managed.len());
+            for oid in &truncate_managed {
+                truncate_locks.push(
+                    crate::sql::flush::truncate::prepare(*oid)
+                        .unwrap_or_else(|error| pgrx::error!("koldstore: TRUNCATE: {error}")),
                 );
             }
             let cold_check = cold_check_oid
@@ -244,6 +255,16 @@ mod process_utility {
             }
             if !mirrors.is_empty() {
                 drop_captured_mirrors(&mirrors);
+            }
+            if !truncate_managed.is_empty() {
+                pg_sys::CommandCounterIncrement();
+                crate::sql::flush::truncate::apply_pending_mirror_changes()
+                    .unwrap_or_else(|error| pgrx::error!("koldstore: TRUNCATE: {error}"));
+                for oid in &truncate_managed {
+                    crate::sql::flush::truncate::clear_cold_state(*oid)
+                        .unwrap_or_else(|error| pgrx::error!("koldstore: TRUNCATE: {error}"));
+                }
+                drop(truncate_locks);
             }
             if let Some((relation, options)) = captured {
                 apply_options(relation, options);
@@ -710,23 +731,71 @@ mod process_utility {
         }
     }
 
-    /// Resolves every explicitly targeted relation before TRUNCATE executes.
-    unsafe fn truncate_table_oids(stmt: *mut pg_sys::TruncateStmt) -> Vec<pg_sys::Oid> {
+    /// Every relation a TRUNCATE will empty, resolved before it executes: the named ones, their
+    /// partitions and inheritance children unless named with `ONLY`, and with `CASCADE` every
+    /// table that references one of those through a foreign key (with its descendants), repeated
+    /// until nothing new is reached -- the set PostgreSQL itself truncates.
+    unsafe fn truncate_target_oids(stmt: *mut pg_sys::TruncateStmt) -> Vec<pg_sys::Oid> {
         unsafe {
             if stmt.is_null() || (*stmt).relations.is_null() {
                 return Vec::new();
             }
             let relations = (*stmt).relations;
-            let mut oids = Vec::with_capacity((*relations).length as usize);
+            let mut oids: Vec<pg_sys::Oid> = Vec::with_capacity((*relations).length as usize);
+            let mut push_with_descendants = |oids: &mut Vec<pg_sys::Oid>, oid: pg_sys::Oid, recurse: bool| {
+                for target in if recurse { relation_and_descendants(oid) } else { vec![oid] } {
+                    if !oids.contains(&target) {
+                        oids.push(target);
+                    }
+                }
+            };
             for index in 0..(*relations).length as usize {
                 let relation = (*(*relations).elements.add(index))
                     .ptr_value
                     .cast::<pg_sys::RangeVar>();
                 if let Some(oid) = relation_oid_from_range_var(relation) {
-                    oids.push(oid);
+                    push_with_descendants(&mut oids, oid, (*relation).inh);
+                }
+            }
+            if (*stmt).behavior == pg_sys::DropBehavior::DROP_CASCADE {
+                loop {
+                    let referencing = pgrx::Spi::get_one_with_args::<Vec<pg_sys::Oid>>(
+                        "SELECT coalesce(array_agg(DISTINCT conrelid), '{}') FROM pg_catalog.pg_constraint \
+                         WHERE contype = 'f' AND confrelid = ANY($1) AND NOT (conrelid = ANY($1))",
+                        &[pgrx::datum::DatumWithOid::from(oids.clone())],
+                    )
+                    .unwrap_or_else(|error| pgrx::error!("koldstore: TRUNCATE CASCADE lookup failed: {error}"))
+                    .unwrap_or_default();
+                    if referencing.is_empty() {
+                        break;
+                    }
+                    for oid in referencing {
+                        push_with_descendants(&mut oids, oid, true);
+                    }
                 }
             }
             oids
+        }
+    }
+
+    /// `oid` and every relation inheriting from it, at any depth.
+    unsafe fn relation_and_descendants(oid: pg_sys::Oid) -> Vec<pg_sys::Oid> {
+        unsafe {
+            if !pg_sys::has_subclass(oid) {
+                return vec![oid];
+            }
+            let list = pg_sys::find_all_inheritors(oid, pg_sys::NoLock as pg_sys::LOCKMODE, std::ptr::null_mut());
+            let mut out = Vec::new();
+            if !list.is_null() {
+                for index in 0..(*list).length {
+                    out.push(pg_sys::list_nth_oid(list, index));
+                }
+                pg_sys::list_free(list);
+            }
+            if !out.contains(&oid) {
+                out.insert(0, oid);
+            }
+            out
         }
     }
 

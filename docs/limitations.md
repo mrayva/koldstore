@@ -93,8 +93,13 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   When cold data can contribute, `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY
   SHARE`, `TABLESAMPLE` and system-column projections (`ctid`, `xmin`, ...) are
   refused with an error naming the table and the construct; a managed table with
-  no cold data keeps the ordinary PostgreSQL behavior. `TRUNCATE` (including
-  `CASCADE`) is refused before anything is changed. `SERIALIZABLE` reading cold
+  no cold data keeps the ordinary PostgreSQL behavior. `TRUNCATE` works (since
+  2026-12-17; refused before), including several tables at once, `RESTART IDENTITY`,
+  a partitioned parent and `CASCADE`: in the same transaction the mirror is emptied
+  and every cold segment is retired like a compacted one (the reaper deletes the
+  objects after the retention period and follower acks), so a rollback keeps
+  everything. It waits up to 10 s for a running flush or compaction of the table,
+  and is refused on a follower. `SERIALIZABLE` reading cold
   data is not a PostgreSQL-equivalent guarantee (no predicate locks on cold
   rows), so it is refused by default (2026-09-27, matching #121's
   same-transaction guard); `koldstore.reject_serializable_cold_reads = off`
@@ -252,7 +257,7 @@ any row or object is changed.
 | `TABLESAMPLE` | refused when cold data can contribute | `unsupported_constructs` |
 | `ctid` / system columns | refused when cold data can contribute | `unsupported_constructs` |
 | `SERIALIZABLE` cold reads | refused by default; runs with a weaker guarantee if `koldstore.reject_serializable_cold_reads = off` | `unsupported_constructs` |
-| `TRUNCATE`, `TRUNCATE ... CASCADE` | refused | `unsupported_constructs` |
+| `TRUNCATE`, `TRUNCATE ... CASCADE` | supported | `truncate_managed` |
 | `INSERT` of an existing hot or cold key | refused | `cold_dml_guard` |
 | `UPDATE`/`DELETE` by primary key reaching a cold-only row | refused | `cold_dml_guard` |
 | `UPDATE`/`DELETE` by range, `NOT IN`, `OR`, non-key column, function, no `WHERE` | refused if it also matches cold-only rows | `cold_dml_scan_guard` |
