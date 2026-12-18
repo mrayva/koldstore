@@ -51,12 +51,15 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     per-table `BEFORE INSERT` trigger, with SQLSTATE `23505` (`unique_violation`), the
     code PostgreSQL uses for a duplicate hot key (it was `XX000` until 2026-12-17). Native `ON CONFLICT` inspects only the hot
     index, so hydrate the key first with `koldstore.hydrate_pk()`. With the
-    experimental `koldstore.hydrate_on_write = on`, a top-level
-    `INSERT ... ON CONFLICT (pk) DO NOTHING / DO UPDATE` onto a managed table
-    hydrates the conflicting cold key itself and then lets native conflict
-    handling run. Not covered: inserts inside CTEs, partitioned parents, and
-    arbiters other than the primary key (a conflict on a non-PK unique key held
-    only by a cold row is still refused).
+    experimental `koldstore.hydrate_on_write = on`, an
+    `INSERT ... ON CONFLICT ... DO NOTHING / DO UPDATE` onto a managed table
+    hydrates every cold row holding a conflicting primary key or unique value
+    and then lets native conflict handling run, so the outcome is PostgreSQL's
+    own: the arbiter's action, or a unique violation for a conflict on another
+    key. Since 2026-12-18 this covers data-modifying CTEs, partitioned parents
+    with managed partitions, and any arbiter (a unique constraint or index,
+    partial or expression, or none); before, only a top-level statement with
+    the primary key as arbiter.
   - `UPDATE`/`DELETE`/`MERGE` on a primary key (equality, `IN`, an `OR` chain on
     one column, combined with further conditions) that exists but was not reached
     is rejected, naming the key.

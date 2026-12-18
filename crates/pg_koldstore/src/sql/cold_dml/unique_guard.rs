@@ -116,14 +116,14 @@ fn needs_check(spec: &UniqueSpec, new: &serde_json::Value, old: Option<&serde_js
     }
 }
 
-/// True when a row other than the one identified by `own_pk` already holds the new row's
-/// values for `spec`, in the merged hot+cold view.
+/// The primary keys (objects naming each key column) of the rows other than the new row's own
+/// that already hold its values for `spec`, in the merged hot+cold view; empty when none does.
 fn conflict_exists(
     table_oid: pgrx::pg_sys::Oid,
     spec: &UniqueSpec,
     new: &serde_json::Value,
     pk_columns: &[String],
-) -> Result<bool, String> {
+) -> Result<Vec<serde_json::Value>, String> {
     let relation = super::qualified_relation(table_oid)?.quoted();
     let quote = koldstore_common::sql::ident::quote_ident;
     let same = spec
@@ -144,18 +144,40 @@ fn conflict_exists(
         .map(|col| format!("t.{0} IS NOT DISTINCT FROM n.{0}", quote(col)))
         .collect::<Vec<_>>()
         .join(" AND ");
+    let pk_object = pk_object(pk_columns, |col| format!("t.{}", quote(col)));
     let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM {relation} AS t, \
-         jsonb_populate_record(NULL::{relation}, $1) AS n WHERE ({same}) AND NOT ({other_row}))"
+        "SELECT coalesce(jsonb_agg({pk_object}), '[]') FROM {relation} AS t, \
+         jsonb_populate_record(NULL::{relation}, $1) AS n WHERE ({same}) AND NOT ({other_row})"
     );
     let args = [DatumWithOid::from(pgrx::JsonB(new.clone()))];
-    crate::txn_writes::with_check_suppressed(|| pgrx::Spi::get_one_with_args::<bool>(&sql, &args))
-        .map(|found| found.unwrap_or(false))
-        .map_err(|error| error.to_string())
+    conflicting_keys(&sql, &args)
+}
+
+/// `jsonb_build_object('<pk col>', <expr>, ...)` over the primary-key columns.
+fn pk_object(pk_columns: &[String], expr: impl Fn(&str) -> String) -> String {
+    let pairs = pk_columns
+        .iter()
+        .map(|col| format!("{}, {}", super::guard::quote_sql_literal(col), expr(col)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("jsonb_build_object({pairs})")
+}
+
+/// Runs a conflict query returning a jsonb array of primary-key objects.
+fn conflicting_keys(
+    sql: &str,
+    args: &[DatumWithOid<'_>],
+) -> Result<Vec<serde_json::Value>, String> {
+    let found = crate::txn_writes::with_check_suppressed(|| pgrx::Spi::get_one_with_args::<pgrx::JsonB>(sql, args))
+        .map_err(|error| error.to_string())?;
+    match found.map(|keys| keys.0) {
+        Some(serde_json::Value::Array(keys)) => Ok(keys),
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// A partial or expression index: evaluates its key expressions (and predicate) over the merged
-/// hot+cold view and over the new row, and reports whether a different row has the same keys.
+/// hot+cold view and over the new row, and returns the primary keys of the other rows with the same keys.
 /// Also takes the advisory lock that serialises writers of the same key values. A new row the
 /// predicate excludes, or (without `NULLS NOT DISTINCT`) with a NULL key, cannot conflict.
 fn expression_conflict_exists(
@@ -164,7 +186,7 @@ fn expression_conflict_exists(
     new: &serde_json::Value,
     pk_columns: &[String],
     lock: bool,
-) -> Result<bool, String> {
+) -> Result<Vec<serde_json::Value>, String> {
     let relation = super::qualified_relation(table_oid)?.quoted();
     let quote = koldstore_common::sql::ident::quote_ident;
     let keys = spec.keys.as_deref().unwrap_or_default();
@@ -199,13 +221,34 @@ fn expression_conflict_exists(
         );
         pgrx::Spi::run_with_args(&lock_sql, &args).map_err(|error| error.to_string())?;
     }
+    let pk_object = {
+        let pairs = pk_columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| format!("{}, t.p{i}", super::guard::quote_sql_literal(col)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("jsonb_build_object({pairs})")
+    };
     let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM (SELECT {select} FROM {relation} WHERE {pred}) AS t, ({new_side}) AS n \
-         WHERE ({same}) AND NOT ({other_row}))"
+        "SELECT coalesce(jsonb_agg({pk_object}), '[]') FROM (SELECT {select} FROM {relation} WHERE {pred}) AS t, \
+         ({new_side}) AS n WHERE ({same}) AND NOT ({other_row})"
     );
-    crate::txn_writes::with_check_suppressed(|| pgrx::Spi::get_one_with_args::<bool>(&sql, &args))
-        .map(|found| found.unwrap_or(false))
-        .map_err(|error| error.to_string())
+    conflicting_keys(&sql, &args)
+}
+
+/// For an `INSERT ... ON CONFLICT` (with `koldstore.hydrate_on_write`): hydrates every row in
+/// `keys` and lets native conflict handling decide. `false` when the statement is not such an
+/// upsert and the guard must refuse as before.
+fn hydrate_for_upsert(table_oid: pgrx::pg_sys::Oid, keys: &[serde_json::Value]) -> bool {
+    if !crate::hooks::upsert_hydrate::is_upsert(table_oid) {
+        return false;
+    }
+    for key in keys {
+        crate::hooks::upsert_hydrate::hydrate_pk(table_oid, key)
+            .unwrap_or_else(|error| pgrx::error!("cold-DML upsert hydration failed: {error}"));
+    }
+    true
 }
 
 /// Backing function for the unique half of the per-table guard trigger. `old_row` is NULL for
@@ -232,16 +275,20 @@ pub fn cold_unique_guard_check_pg(
             continue;
         }
         if !spec.is_plain() {
-            let fail = |error: String| -> bool { pgrx::error!("cold-DML unique guard failed: {error}") };
-            let mut exists = expression_conflict_exists(table_oid, spec, &new_row.0, &pk_columns, true)
-                .unwrap_or_else(fail);
-            if exists && !written_earlier && crate::guc::insert_guard_fence() && crate::guc::hydrate_fence_mirror() {
-                exists = super::key_lock::with_current_view(|| {
+            let fail_keys =
+                |error: String| -> Vec<serde_json::Value> { pgrx::error!("cold-DML unique guard failed: {error}") };
+            let mut keys = expression_conflict_exists(table_oid, spec, &new_row.0, &pk_columns, true)
+                .unwrap_or_else(fail_keys);
+            if !keys.is_empty() && !written_earlier && crate::guc::insert_guard_fence() && crate::guc::hydrate_fence_mirror() {
+                keys = super::key_lock::with_current_view(|| {
                     expression_conflict_exists(table_oid, spec, &new_row.0, &pk_columns, false)
                 })
-                .unwrap_or_else(fail);
+                .unwrap_or_else(fail_keys);
             }
-            if exists {
+            if !keys.is_empty() && old.is_none() && hydrate_for_upsert(table_oid, &keys) {
+                continue;
+            }
+            if !keys.is_empty() {
                 pgrx::ereport!(
                     ERROR,
                     pgrx::PgSqlErrorCode::ERRCODE_UNIQUE_VIOLATION,
@@ -270,15 +317,19 @@ pub fn cold_unique_guard_check_pg(
         pgrx::Spi::run_with_args("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &lock_args)
             .unwrap_or_else(|error| pgrx::error!("cold-DML unique guard failed: {error}"));
 
-        let mut exists = conflict_exists(table_oid, spec, &new_row.0, &pk_columns)
+        let mut keys = conflict_exists(table_oid, spec, &new_row.0, &pk_columns)
             .unwrap_or_else(|error| pgrx::error!("cold-DML unique guard failed: {error}"));
         // Same mirror-lag fence as the primary-key guard: a delete committed moments ago may not be
         // masked from cold reads yet.
-        if exists && !written_earlier && crate::guc::insert_guard_fence() && crate::guc::hydrate_fence_mirror() {
-            exists = super::key_lock::with_current_view(|| conflict_exists(table_oid, spec, &new_row.0, &pk_columns))
+        if !keys.is_empty() && !written_earlier && crate::guc::insert_guard_fence() && crate::guc::hydrate_fence_mirror() {
+            keys = super::key_lock::with_current_view(|| conflict_exists(table_oid, spec, &new_row.0, &pk_columns))
                 .unwrap_or_else(|error| pgrx::error!("cold-DML unique guard failed: {error}"));
         }
-        if exists {
+        // INSERT ... ON CONFLICT: the holder becomes hot and native conflict handling decides.
+        if !keys.is_empty() && old.is_none() && hydrate_for_upsert(table_oid, &keys) {
+            continue;
+        }
+        if !keys.is_empty() {
             pgrx::ereport!(
                 ERROR,
                 pgrx::PgSqlErrorCode::ERRCODE_UNIQUE_VIOLATION,

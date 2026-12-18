@@ -742,7 +742,7 @@ mod process_utility {
             }
             let relations = (*stmt).relations;
             let mut oids: Vec<pg_sys::Oid> = Vec::with_capacity((*relations).length as usize);
-            let mut push_with_descendants = |oids: &mut Vec<pg_sys::Oid>, oid: pg_sys::Oid, recurse: bool| {
+            let push_with_descendants = |oids: &mut Vec<pg_sys::Oid>, oid: pg_sys::Oid, recurse: bool| {
                 for target in if recurse { relation_and_descendants(oid) } else { vec![oid] } {
                     if !oids.contains(&target) {
                         oids.push(target);
