@@ -215,8 +215,14 @@ async fn keys_hydrated_earlier_in_the_transaction_do_not_trip_the_write_guard() 
     ensure!(c.execute(&format!("DELETE FROM {relation} WHERE id = 7"), &[]).await? == 1);
     let again = c.execute(&format!("UPDATE {relation} SET qty = qty + 1 WHERE id = 7"), &[]).await;
     ensure!(matches!(again, Ok(0)), "updating the key deleted earlier in the transaction: {again:?}");
+    // Since the hydration masks (2026-12-18) a later statement reaching another cold row hydrates it
+    // like any other, and the key deleted earlier stays deleted.
+    let before_8 = qty(c, &relation, 8).await?.context("id 8")?;
     let other = c.execute(&format!("UPDATE {relation} SET qty = qty + 1 WHERE id BETWEEN 7 AND 8"), &[]).await;
-    ensure!(refused(&other), "untouched cold id 8 must still be refused: {other:?}");
+    ensure!(matches!(other, Ok(1)), "the later UPDATE must change cold id 8 only: {other:?}");
+    ensure!(qty(c, &relation, 7).await?.is_none(), "id 7, deleted earlier in the transaction, came back");
+    let after_8 = qty(c, &relation, 8).await?.context("id 8 after")?;
+    ensure!(after_8 == before_8 + 1, "id 8: {after_8}, expected {}", before_8 + 1);
     c.batch_execute("ROLLBACK").await?;
     c.batch_execute("RESET koldstore.hydrate_on_write").await?;
     ensure!(qty(c, &relation, 5).await?.is_some() && qty(c, &relation, 7).await?.is_some(), "rolled-back deletes stuck");

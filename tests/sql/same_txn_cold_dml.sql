@@ -1,6 +1,9 @@
--- An UPDATE/DELETE that matches cold rows after an earlier write to the table in the same transaction
--- cannot hydrate them (the merged view is stale for keys changed here). It used to skip them silently, so
--- a DELETE of 601 rows deleted only the already-hot ones. It is now refused unless nothing cold matches.
+-- An UPDATE/DELETE that matches cold rows after an earlier write to the table in the same transaction.
+-- It used to skip them silently (a DELETE of 601 rows deleted only the already-hot ones), and was then
+-- refused, because the merged view was stale for keys changed here. Since 2026-12-18 the hydration masks
+-- (koldstore.pending_cold_masks) keep that view exact, and with hydrate_on_write the statement hydrates
+-- and changes the cold rows like any other. With hydrate_on_write off, cold rows still cannot be changed
+-- by a plain statement, so it is refused whenever it matches any.
 
 \set ON_ERROR_STOP off
 \set VERBOSITY terse
@@ -16,7 +19,7 @@ SELECT sqlreg.flush_table('sqlreg.sd'::regclass) IS NOT NULL AS sd_flushed;
 SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS sd_fenced;
 SET koldstore.hydrate_on_write = on;
 
--- first statement hydrates 5, 10 ...; a second one over other cold rows is refused, not skipped
+-- first statement hydrates 5, 10 ...; a second one over other cold rows hydrates them too
 BEGIN;
 UPDATE sqlreg.sd SET v = 'a' WHERE id IN (5, 10);
 DELETE FROM sqlreg.sd WHERE id BETWEEN 20 AND 25;
@@ -42,7 +45,7 @@ DELETE FROM sqlreg.sd WHERE id BETWEEN 20 AND 25;
 SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS sd_fenced_3;
 SELECT count(*) AS sd_between_20_25 FROM sqlreg.sd WHERE id BETWEEN 20 AND 25;
 
--- the documented escape hatch skips the cold rows (old behaviour)
+-- allow_same_txn_cold_reads no longer changes anything here: the cold rows are deleted
 BEGIN;
 SET LOCAL koldstore.allow_same_txn_cold_reads = on;
 UPDATE sqlreg.sd SET v = 'a' WHERE id = 11;

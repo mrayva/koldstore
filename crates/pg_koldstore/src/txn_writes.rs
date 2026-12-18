@@ -9,6 +9,10 @@
 //! the same transaction shows the row again. `koldstore.wait_for_async_mirror()`
 //! cannot help; it only covers committed WAL.
 //!
+//! Since 2026-12-18 the hydration masks (`crate::cold_masks`) keep such reads
+//! exact, so the check below only applies in a database that does not have
+//! `koldstore.pending_cold_masks` yet (`sync_sql_objects()` creates it).
+//!
 //! Rather than return a stale row, a KoldMergeScan that must consult cold data
 //! fails with a clear error when the transaction (or an enclosing one) has
 //! already written the scanned managed table. Writes are recorded per
@@ -159,6 +163,7 @@ pub(crate) fn enforce_before_cold_read(relid: pg_sys::Oid) {
         || SUPPRESSED.with(Cell::get) > 0
         || crate::sql::cold_dml::guard::suspended()
         || !was_written(relid)
+        || crate::cold_masks::available()
     {
         return;
     }

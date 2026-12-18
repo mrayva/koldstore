@@ -56,7 +56,10 @@ BEGIN
  true
 (1 row)
 
-psql:<PATH>: ERROR:  koldstore: refusing to read cold data of managed table sqlreg.v1 -- this transaction has already modified it, and a cold row for a key changed here could be returned stale (logical decoding cannot see uncommitted work; upstream issue #121). COMMIT first (then call koldstore.wait_for_async_mirror() if you need to see the effect immediately), or set koldstore.allow_same_txn_cold_reads = on to accept the risk
+ id
+----
+(0 rows)
+
 ROLLBACK
  rolled_back_delete_still_visible
 ----------------------------------
@@ -69,15 +72,27 @@ BEGIN
  true
 (1 row)
 
-psql:<PATH>: ERROR:  koldstore: refusing to read cold data of managed table sqlreg.v1 -- this transaction has already modified it, and a cold row for a key changed here could be returned stale (logical decoding cannot see uncommitted work; upstream issue #121). COMMIT first (then call koldstore.wait_for_async_mirror() if you need to see the effect immediately), or set koldstore.allow_same_txn_cold_reads = on to accept the risk
+ count
+-------
+     4
+(1 row)
+
 ROLLBACK
 BEGIN
 INSERT 0 1
-psql:<PATH>: ERROR:  koldstore: refusing to read cold data of managed table sqlreg.v1 -- this transaction has already modified it, and a cold row for a key changed here could be returned stale (logical decoding cannot see uncommitted work; upstream issue #121). COMMIT first (then call koldstore.wait_for_async_mirror() if you need to see the effect immediately), or set koldstore.allow_same_txn_cold_reads = on to accept the risk
+ count
+-------
+     5
+(1 row)
+
 ROLLBACK
 BEGIN
 COPY 1
-psql:<PATH>: ERROR:  koldstore: refusing to read cold data of managed table sqlreg.v1 -- this transaction has already modified it, and a cold row for a key changed here could be returned stale (logical decoding cannot see uncommitted work; upstream issue #121). COMMIT first (then call koldstore.wait_for_async_mirror() if you need to see the effect immediately), or set koldstore.allow_same_txn_cold_reads = on to accept the risk
+ count
+-------
+     5
+(1 row)
+
 ROLLBACK
 BEGIN
 INSERT 0 1
@@ -120,7 +135,11 @@ SAVEPOINT
 (1 row)
 
 RELEASE
-psql:<PATH>: ERROR:  koldstore: refusing to read cold data of managed table sqlreg.v1 -- this transaction has already modified it, and a cold row for a key changed here could be returned stale (logical decoding cannot see uncommitted work; upstream issue #121). COMMIT first (then call koldstore.wait_for_async_mirror() if you need to see the effect immediately), or set koldstore.allow_same_txn_cold_reads = on to accept the risk
+ count
+-------
+     3
+(1 row)
+
 ROLLBACK
 BEGIN
  updated_3

@@ -770,7 +770,9 @@ fn hydrate_target(target: &HydrateTarget) -> HydrateOutcome {
     // make the statement miss every cold row it should change, so a statement that matches
     // cold-only rows is refused instead. Rows the heap holds (already hydrated or inserted here)
     // are not cold-only, so repeated edits of the same rows stay fine.
-    if crate::txn_writes::was_written(table_oid) {
+    // With the hydration masks (`crate::cold_masks`) the merged view is exact here too, and the
+    // statement hydrates like any other.
+    if crate::txn_writes::was_written(table_oid) && !crate::cold_masks::available() {
         if crate::guc::allow_same_txn_cold_reads() {
             return HydrateOutcome::default();
         }

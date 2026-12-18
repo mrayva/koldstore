@@ -182,9 +182,9 @@ ROLLBACK
 
 BEGIN
 DELETE 1
-                                                                                                                                                                                                    read_after_hydrating_write
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- ERROR: koldstore: refusing to read cold data of managed table sqlreg.h1 -- this transaction has already modified it, and a cold row for a key changed here could be returned stale (logical decoding cannot see uncommitted work; upstream issue #121). COMMIT first (then call koldstore.wait_for_async_mirror() if you need to see the effect immediately), or set koldstore.allow_same_txn_cold_reads = on to accept the risk
+ read_after_hydrating_write
+----------------------------
+ 15
 (1 row)
 
 ROLLBACK

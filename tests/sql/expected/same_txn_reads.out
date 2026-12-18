@@ -1,0 +1,197 @@
+CREATE TABLE
+INSERT 0 40
+SELECT 40
+ALTER TABLE
+ str_managed
+-------------
+ t
+(1 row)
+
+ str_flushed
+-------------
+ t
+(1 row)
+
+ str_fenced
+------------
+ t
+(1 row)
+
+SET
+CREATE FUNCTION
+BEGIN
+DELETE 1
+DELETE 1
+            str_cmp
+-------------------------------
+ after a delete: same, 39 rows
+(1 row)
+
+ deleted_key_visible
+---------------------
+                   0
+(1 row)
+
+UPDATE 2
+UPDATE 2
+ old_value_matches
+-------------------
+                 0
+(1 row)
+
+UPDATE 7
+UPDATE 7
+INSERT 0 1
+INSERT 0 1
+DELETE 1
+INSERT 0 1
+DELETE 1
+INSERT 0 1
+           str_cmp
+------------------------------
+ before commit: same, 40 rows
+(1 row)
+
+  first_six
+-------------
+ 1,2,4,5,6,7
+(1 row)
+
+COMMIT
+           str_cmp
+-----------------------------
+ after commit: same, 40 rows
+(1 row)
+
+BEGIN
+UPDATE 1
+UPDATE 1
+SAVEPOINT
+DELETE 2
+DELETE 2
+               str_cmp
+-------------------------------------
+ inside the savepoint: same, 38 rows
+(1 row)
+
+ROLLBACK
+                  str_cmp
+--------------------------------------------
+ after rollback to savepoint: same, 40 rows
+(1 row)
+
+DELETE 1
+DELETE 1
+COMMIT
+            str_cmp
+-------------------------------
+ after commit 2: same, 39 rows
+(1 row)
+
+ str_fenced_2
+--------------
+ t
+(1 row)
+
+BEGIN
+DELETE 1
+DELETE 1
+ earlier_hydrated_key_visible
+------------------------------
+                            0
+(1 row)
+
+COMMIT
+BEGIN
+ purged_cold
+-------------
+ 3
+(1 row)
+
+DELETE 3
+             str_cmp
+----------------------------------
+ after purge_where: same, 35 rows
+(1 row)
+
+UPDATE 1
+UPDATE 1
+COMMIT
+            str_cmp
+-------------------------------
+ after commit 3: same, 35 rows
+(1 row)
+
+BEGIN
+DELETE 1
+DELETE 1
+UPDATE 1
+UPDATE 1
+            str_cmp
+--------------------------------
+ repeatable read: same, 34 rows
+(1 row)
+
+COMMIT
+BEGIN
+DELETE 5
+ rows_inside
+-------------
+          29
+(1 row)
+
+ROLLBACK
+            str_cmp
+-------------------------------
+ after rollback: same, 34 rows
+(1 row)
+
+ str_fenced_3
+--------------
+ t
+(1 row)
+
+ str_reflushed
+---------------
+ t
+(1 row)
+
+          str_cmp
+----------------------------
+ after flush: same, 34 rows
+(1 row)
+
+CREATE TABLE
+INSERT 0 5
+CREATE TABLE
+INSERT 0 40
+ kid_managed
+-------------
+ t
+(1 row)
+
+ kid_flushed
+-------------
+ t
+(1 row)
+
+ kid_fenced
+------------
+ t
+(1 row)
+
+BEGIN
+UPDATE 1
+DELETE 1
+ children_of_3 | children
+---------------+----------
+             0 |       32
+(1 row)
+
+COMMIT
+ children_of_3_after_commit | children | touched
+----------------------------+----------+---------
+                          0 |       32 | touched
+(1 row)
+
+RESET

@@ -132,7 +132,7 @@ SELECT sqlreg.settle();
 SELECT sqlreg.val($$SELECT count(*) FROM sqlreg.h1 WHERE id = 8$$) AS row_8_after_rollback;
 SELECT sqlreg.val($$SELECT count(*) FROM sqlreg.h1$$) AS total_after_rollback;
 
--- the read after a write in the same transaction is refused (upstream #121)
+-- a read after a write in the same transaction sees that write (upstream #121; refused before 2026-12-18)
 BEGIN;
 DELETE FROM sqlreg.h1 WHERE id = 9;
 SELECT sqlreg.val($$SELECT count(*) FROM sqlreg.h1$$) AS read_after_hydrating_write;

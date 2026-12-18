@@ -27,6 +27,17 @@ use pgrx::datum::DatumWithOid;
 use pgrx::pg_sys;
 
 /// Whether `koldstore.pending_cold_masks` exists in this database.
+///
+/// With it, the merged view stays exact inside a transaction that has already written a managed
+/// table, so the same-transaction refusals (upstream #121) are not needed: a key the transaction
+/// hydrated is masked by its own mask, a hot key with a stale cold copy keeps the mask of the
+/// hydration that made it hot until a flush, a newly inserted key has no cold copy (the insert
+/// guard refuses one that does), and `purge_where` writes its tombstones into the mirror within
+/// the transaction.
+pub(crate) fn available() -> bool {
+    table_exists()
+}
+
 fn table_exists() -> bool {
     // SAFETY: catalog lookups by name; both return InvalidOid when missing.
     unsafe {

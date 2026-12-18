@@ -1,11 +1,11 @@
--- Same-transaction visibility (upstream #121, "fail closed"): once a transaction
--- has modified a managed table, a read that must consult its cold storage is
--- refused, because logical decoding cannot see uncommitted work and the cold row
--- for a key changed in this transaction would come back stale.
+-- Same-transaction visibility (upstream #121). Logical decoding cannot see uncommitted work, so the
+-- async mirror does not know what this transaction changed, and a cold row for a key changed here could
+-- come back stale. Until 2026-12-18 such reads were refused ("fail closed"). Now every hydration records
+-- a mask for the key's cold copy in the same transaction (koldstore.pending_cold_masks), which this
+-- transaction's own reads see, so the reads below return the transaction's own view of the table.
+-- (A database without that table, before sync_sql_objects() creates it, still refuses them.)
 --
--- Errors are expected here and the transactions are driven by hand, so psql
--- keeps going after an error and each aborted transaction is rolled back
--- explicitly.
+-- The transactions are driven by hand; psql keeps going after an error.
 
 \set ON_ERROR_STOP off
 \set VERBOSITY terse
@@ -54,28 +54,27 @@ INSERT INTO sqlreg.v2 VALUES (2, 'y');
 SELECT count(*) AS other_table_after_write FROM sqlreg.v1;
 COMMIT;
 
--- ------------------------------------------- the #121 scenario, now refused
--- delete_row() then read the same key in the same transaction: the cold copy
--- would resurface until the async mirror masks it
+-- ------------------------------------------- the #121 scenario, now answered exactly
+-- delete_row() then read the same key in the same transaction: the key is gone
 BEGIN;
 SELECT (koldstore.delete_row('sqlreg.v1'::regclass, '{"id": 1}'::jsonb, true) ->> 'deleted') AS deleted;
 SELECT id FROM sqlreg.v1 WHERE id = 1;
 ROLLBACK;
 SELECT count(*) AS rolled_back_delete_still_visible FROM sqlreg.v1 WHERE id = 1;
 
--- a full scan after any write is refused too (fail closed, not just exact-PK)
+-- a full scan after a write sees the transaction's changes
 BEGIN;
 SELECT (koldstore.update_row('sqlreg.v1'::regclass, '{"id": 2}'::jsonb, '{"val": "u2"}'::jsonb, true) ->> 'updated') AS updated;
 SELECT count(*) FROM sqlreg.v1;
 ROLLBACK;
 
--- a brand-new key is refused as well: the check cannot know the key is new
+-- a brand-new key is counted
 BEGIN;
 INSERT INTO sqlreg.v1 VALUES (10, 'new');
 SELECT count(*) FROM sqlreg.v1;
 ROLLBACK;
 
--- COPY reaches the same rule (it never goes through ExecutorEnd)
+-- and so is one written by COPY (which never goes through ExecutorEnd)
 BEGIN;
 COPY sqlreg.v1 (id, val) FROM STDIN WITH (FORMAT csv);
 11,copied
@@ -108,7 +107,7 @@ SELECT count(*) AS after_rollback_to_savepoint FROM sqlreg.v1;
 SAVEPOINT s2;
 SELECT (koldstore.delete_row('sqlreg.v1'::regclass, '{"id": 3}'::jsonb, true) ->> 'deleted') AS deleted;
 RELEASE SAVEPOINT s2;
--- a released savepoint hands its write to the parent: still refused
+-- a released savepoint hands its write to the parent: the deleted key stays gone
 SELECT count(*) FROM sqlreg.v1;
 ROLLBACK;
 

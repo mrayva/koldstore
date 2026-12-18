@@ -273,7 +273,7 @@ fn hydrate_cold_matching_impl(child_oid: pgrx::pg_sys::Oid, where_sql: &str, str
     if probe.is_empty() {
         return Ok(());
     }
-    if strict && crate::txn_writes::was_written(child_oid) {
+    if strict && crate::txn_writes::was_written(child_oid) && !crate::cold_masks::available() {
         return Err(format!(
             "cannot apply the foreign key action to cold rows of {}: this transaction already modified the table, \
              so they cannot be hydrated safely; run the parent change in its own transaction",

@@ -25,15 +25,18 @@ The original relation remains a PostgreSQL heap, but a cold row returned from
 Parquet is not a heap tuple. The preview therefore does not claim that every
 PostgreSQL operation keeps its normal semantics across both tiers.
 
-- Mirror capture is asynchronous and sees committed WAL only, so it cannot
-  provide read-your-own-uncommitted-writes for a key with an older cold version
-  ([#121](https://github.com/kalamdb/koldstore/issues/121)). Rather than return
-  a stale cold row, a read that has to consult cold data **fails** once the same
-  transaction (or an enclosing one) has written that table: `COMMIT`, call
-  `wait_for_async_mirror()`, then read. Reads of other tables, of tables with no
-  cold data, and plain `EXPLAIN` are unaffected, and a rolled-back savepoint
-  forgets its writes. `SET koldstore.allow_same_txn_cold_reads = on` accepts the
-  stale-read risk instead.
+- Mirror capture is asynchronous and sees committed WAL only, so on its own it
+  cannot provide read-your-own-uncommitted-writes for a key with an older cold
+  version ([#121](https://github.com/kalamdb/koldstore/issues/121)). Since
+  2026-12-18 a transaction that has written a managed table reads it exactly
+  anyway: every hydration masks the key's cold copy in the hydrating transaction
+  (`koldstore.pending_cold_masks`, below), a newly inserted key has no cold copy,
+  and `purge_where` writes its delete markers into the mirror within the
+  transaction. Reads after writes, and later `UPDATE`/`DELETE` statements that
+  reach other cold rows, work as on a plain table, savepoints included. Until
+  then such a read **failed** (`COMMIT` first); it still does in a database
+  without that table, until `koldstore.sync_sql_objects(dry_run => false)`
+  creates it. `koldstore.allow_same_txn_cold_reads` only matters there.
 - A committed `DELETE` or `UPDATE` of a row that had already moved to cold storage is final for
   every reader from its `COMMIT` (since 2026-12-18). Until then, the deleted row could be returned
   for a few hundred milliseconds, until the async mirror applied its tombstone, and so could the old
@@ -259,10 +262,10 @@ any row or object is changed.
 | Construct | Behavior | Case |
 |-----------|----------|------|
 | `SELECT` hot + cold, `ORDER BY` (incl. composite primary key) | supported | `merge_order_composite_pk`, `query_semantics` |
-| Read of a table written in the same transaction | refused when cold data is consulted | `txn_local_visibility` |
+| Read of a table written in the same transaction | supported (refused before 2026-12-18, and still in a database without `koldstore.pending_cold_masks`) | `txn_local_visibility`, `same_txn_reads` |
 | User-scoped tables: cold segments per scope | one segment group and folder per scope (`{scopeId}/…`); delete markers follow their row into its scope; a read with a resolvable scope (RLS role or equality / `IN` on the scope column) opens only that scope's segments plus table-wide ones (ADR-010) | `scoped_cold_layout` |
 | `UPDATE` changing a scoped table's scope column | refused (SQLSTATE `0A000`); a key has one scope for life | `scope` |
-| `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | refused, with or without `koldstore.hydrate_on_write` (it used to skip them silently). A key this transaction hydrated earlier (`update_row`, `delete_row`, `hydrate_pk`, a foreign-key action, hydrate-on-write) does not count: its heap copy is authoritative, so a foreign-key `CASCADE`/`SET NULL` reaching cold children, or a second statement on a key the transaction already hydrated, is not refused because of that key's stale cold copy (2026-12-17); a key changed any other way earlier in the transaction (for example by `purge_where`) can still cause a refusal | `same_txn_cold_dml`, `cold_dml_scan_guard`, e2e `dml::hydrate_concurrency`, `dml::fk_guard` |
+| `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | with `koldstore.hydrate_on_write`, supported like the first statement of a transaction, foreign-key actions on cold children included (since 2026-12-18; refused before, and still in a database without `koldstore.pending_cold_masks`); with it off, refused like any plain statement that matches cold rows | `same_txn_cold_dml`, `same_txn_reads`, `cold_dml_scan_guard`, e2e `dml::hydrate_concurrency`, `dml::fk_guard` |
 | `SELECT ... FOR UPDATE / SHARE` | refused when cold data can contribute | `unsupported_constructs` |
 | `TABLESAMPLE` | refused when cold data can contribute | `unsupported_constructs` |
 | `ctid` / system columns | refused when cold data can contribute | `unsupported_constructs` |

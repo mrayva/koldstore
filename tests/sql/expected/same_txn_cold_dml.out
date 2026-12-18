@@ -23,7 +23,7 @@ INSERT 0 40
 SET
 BEGIN
 UPDATE 2
-psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.sd -- it matches cold row(s), and this transaction has already modified the table, so those rows cannot be hydrated safely (a key changed here could be resurrected; upstream issue #121). Run it in its own transaction (COMMIT first, then koldstore.wait_for_async_mirror() if the earlier change must be visible to it), or set koldstore.allow_same_txn_cold_reads = on to skip the cold rows silently
+DELETE 6
 ROLLBACK
 BEGIN
 UPDATE 2
@@ -58,7 +58,7 @@ DELETE 6
 BEGIN
 SET
 UPDATE 1
-DELETE 0
+DELETE 3
 COMMIT
 RESET
 BEGIN
