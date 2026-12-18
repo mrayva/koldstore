@@ -433,6 +433,7 @@ fn compact_unit(
     let hints: Vec<SegmentStatsHint> = members.iter().map(|segment| segment.hint.clone()).collect();
     let read_members = |hints: &[SegmentStatsHint]| {
         crate::merge_scan::pg::read_clean_rows_of_segments(
+            table_oid,
             client,
             hints,
             catalog,

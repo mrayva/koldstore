@@ -104,6 +104,8 @@ pub(super) enum ColdReadPhase {
 /// Lazily opens safe newest-first segment groups for one CustomScan.
 #[derive(Debug)]
 pub(super) struct ColdRowStream {
+    /// The managed table (for the values of columns added after a segment was written).
+    table_oid: pg_sys::Oid,
     client: koldstore_storage::ObjectStoreClient,
     segment_groups: Vec<Vec<SegmentStatsHint>>,
     next_group: usize,
@@ -151,6 +153,7 @@ pub(super) struct ColdStreamPlanRequest<'a> {
 
 /// Inputs for decoding one catalog-selected group of cold segments.
 struct ColdSegmentReadRequest<'a> {
+    table_oid: pg_sys::Oid,
     client: &'a koldstore_storage::ObjectStoreClient,
     segment_hints: &'a [SegmentStatsHint],
     projected_columns: &'a [ColumnRef],
@@ -226,6 +229,7 @@ impl ColdRowStream {
         self.next_group += 1;
         let projected = self.columns_for_phase(phase);
         let (rows, profiles) = cold_rows_from_segments(ColdSegmentReadRequest {
+            table_oid: self.table_oid,
             client: &self.client,
             segment_hints: group,
             projected_columns: projected,
@@ -267,6 +271,7 @@ impl ColdRowStream {
         self.next_group += 1;
         let projected = self.body_read_columns();
         let (rows, profiles) = cold_rows_from_segments(ColdSegmentReadRequest {
+            table_oid: self.table_oid,
             client: &self.client,
             segment_hints: group,
             projected_columns: &projected,
@@ -364,6 +369,7 @@ pub(super) fn prepare_cold_row_stream(
         Ok((
             profile,
             Some(ColdRowStream {
+                table_oid: request.table_oid,
                 client,
                 segment_groups,
                 next_group: 0,
@@ -1691,6 +1697,7 @@ fn cold_rows_from_segments(
 /// column names and the mirror operation code (which [`ColdRow`] drops). Compaction rewrites
 /// segments from these, so an update stays an update and its history metadata is preserved.
 pub(crate) fn read_clean_rows_of_segments(
+    table_oid: pg_sys::Oid,
     client: &koldstore_storage::ObjectStoreClient,
     segment_hints: &[SegmentStatsHint],
     catalog: &koldstore_migrate::ExistingTableCatalog,
@@ -1709,6 +1716,7 @@ pub(crate) fn read_clean_rows_of_segments(
         .collect::<Vec<_>>();
     let (rows, _) = read_cold_segments_with(
         ColdSegmentReadRequest {
+            table_oid,
             client,
             segment_hints,
             projected_columns: &projected_columns,
@@ -1728,6 +1736,7 @@ fn read_cold_segments_with<T>(
     mut convert: impl FnMut(koldstore_parquet::CleanColdRow, &[String]) -> Result<T, String>,
 ) -> Result<(Vec<T>, Vec<SegmentReadProfile>), String> {
     let ColdSegmentReadRequest {
+        table_oid,
         client,
         segment_hints,
         projected_columns,
@@ -1749,6 +1758,9 @@ fn read_cold_segments_with<T>(
         .iter()
         .map(|column| column.name.clone())
         .collect::<Vec<_>>();
+    // Values for columns a segment predates: PostgreSQL's own "missing value" for a column added
+    // with a constant default (`attmissingval`), else NULL -- what a heap row of that age reads.
+    let mut missing_values: Option<HashMap<String, koldstore_common::CellValue>> = None;
     let mut rows = Vec::new();
     let mut segments = if profile_mode.collects_counts() {
         Vec::with_capacity(segment_hints.len())
@@ -1849,10 +1861,21 @@ fn read_cold_segments_with<T>(
                 parquet: Some(parquet_profile),
             });
         }
+        let missing_values = if missing_logical_names.is_empty() {
+            None
+        } else {
+            if missing_values.is_none() {
+                missing_values = Some(super::missing::column_missing_values(
+                    table_oid,
+                    catalog_columns,
+                )?);
+            }
+            missing_values.as_ref()
+        };
         for mut row in segment_rows {
             remap_json_to_logical_names(&mut row.pk_json, &physical_names);
             remap_row_to_logical_names(&mut row.row_image, &physical_names);
-            fill_missing_logical_nulls(&mut row.row_image, &missing_logical_names);
+            fill_missing_logical_values(&mut row.row_image, &missing_logical_names, missing_values);
             rows.push(convert(row, &logical_pk_names)?);
         }
     }
@@ -1913,10 +1936,18 @@ fn remap_row_to_logical_names(
     }
 }
 
-fn fill_missing_logical_nulls(image: &mut koldstore_common::RowImage, missing_names: &[String]) {
+fn fill_missing_logical_values(
+    image: &mut koldstore_common::RowImage,
+    missing_names: &[String],
+    values: Option<&HashMap<String, koldstore_common::CellValue>>,
+) {
     for name in missing_names {
         if !image.contains_key(name) {
-            image.insert(name.clone(), koldstore_common::CellValue::Null);
+            let value = values
+                .and_then(|values| values.get(name))
+                .cloned()
+                .unwrap_or(koldstore_common::CellValue::Null);
+            image.insert(name.clone(), value);
         }
     }
 }

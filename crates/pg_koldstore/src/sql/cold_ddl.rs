@@ -20,13 +20,19 @@ WITH rels AS (
   JOIN pg_catalog.pg_class r ON r.oid = x.oid
   JOIN koldstore.schemas s ON s.table_oid::oid = r.oid AND s.active
 )
--- Columns: cold rows read a column they predate as NULL.
+-- Columns: cold rows read a column they predate as its missing value -- the constant default
+-- PostgreSQL stored when it was added (atthasmissing, attmissingval), else NULL -- exactly like heap
+-- rows of that age. A column whose existing rows each need their own value (identity, generated, a
+-- volatile default: PostgreSQL rewrites the heap for those) cannot be given to cold rows.
 SELECT r.oid AS relid, 'column ' || a.attnum AS key, NULL::text AS probe,
-       CASE WHEN a.atthasdef OR a.atthasmissing OR a.attnotnull OR a.attidentity <> ''
-                 OR a.attgenerated <> '' OR t.typnotnull OR t.typdefault IS NOT NULL
+       CASE WHEN a.attidentity <> '' OR a.attgenerated <> ''
+                 OR (NOT a.atthasmissing
+                     AND (a.atthasdef OR a.attnotnull OR t.typnotnull OR t.typdefault IS NOT NULL))
             THEN pg_catalog.format(
-              'new column %I of %s would read as NULL in cold rows, not its default (add it without '
-              'a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or %s)',
+              'new column %I of %s needs a value computed for each existing row (identity, generated, a '
+              'volatile default, or a domain with constraints), which cold rows cannot get (add it with '
+              'a constant default, or without a default and use ALTER COLUMN ... SET DEFAULT for new '
+              'rows only, or %s)',
               a.attname, r.name, $2) END AS refusal
 FROM rels r
 JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped

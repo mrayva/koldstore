@@ -19,10 +19,9 @@ psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, viola
 psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new unique index (checked: SELECT 1 FROM sqlreg.cc WHERE ((v < 10)) AND pg_catalog.num_nulls(((v % 4))) = 0 GROUP BY ((v % 4)) HAVING pg_catalog.count(*) > 1 LIMIT 1)
 psql:<PATH>: ERROR:  koldstore: rows of sqlreg.cc, including cold storage, violate the new not null (checked: SELECT 1 FROM sqlreg.cc WHERE pg_catalog.num_nulls(n) > 0 LIMIT 1)
 psql:<PATH>: ERROR:  insert or update on table "cc" violates foreign key constraint "cc_fk"
-psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
-psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
-psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
-psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc needs a value computed for each existing row (identity, generated, a volatile default, or a domain with constraints), which cold rows cannot get (add it with a constant default, or without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc needs a value computed for each existing row (identity, generated, a volatile default, or a domain with constraints), which cold rows cannot get (add it with a constant default, or without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.cc needs a value computed for each existing row (identity, generated, a volatile default, or a domain with constraints), which cold rows cannot get (add it with a constant default, or without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
  leftover_columns
 ------------------
                 0
@@ -43,6 +42,13 @@ ALTER TABLE
    20 |      0
 (1 row)
 
+ALTER TABLE
+ALTER TABLE
+ rows | with_default
+------+--------------
+   20 |           20
+(1 row)
+
 CREATE TABLE
 INSERT 0 20
 ALTER TABLE
@@ -60,5 +66,10 @@ INSERT 0 20
 (1 row)
 
 psql:<PATH>: ERROR:  koldstore: rows of sqlreg.ccp1, including cold storage, violate the new check (checked: SELECT 1 FROM sqlreg.ccp1 WHERE ((v > 3)) IS FALSE LIMIT 1)
-psql:<PATH>: ERROR:  koldstore: new column d of sqlreg.ccp1 would read as NULL in cold rows, not its default (add it without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+ALTER TABLE
+ rows | with_default
+------+--------------
+   20 |           20
+(1 row)
+
 ALTER TABLE

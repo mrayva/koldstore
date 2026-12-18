@@ -138,9 +138,30 @@ impl HotMergeBatchReader {
                 select_names.push(pk.name.clone());
             }
         }
+        // `to_jsonb` turns an array into a JSON array and a composite into a JSON object, which the
+        // emit path would hand to the type's input function as `[1,2]` / `{"a":1}`. Carry those
+        // columns as their text literal instead, as cold rows store them (never a key column: the
+        // key object below is built from the projection's own values).
+        let as_text = |name: &str| {
+            !snapshot
+                .primary_key_columns
+                .iter()
+                .any(|pk| pk.name == name)
+                && projected_columns.iter().any(|column| {
+                    column.name == name
+                        && (column.pg_type.catalog_type_name().ends_with("[]")
+                            || matches!(column.pg_type, koldstore_schema::PgType::Composite))
+                })
+        };
         let select_list = select_names
             .iter()
-            .map(|name| format!("hot.{}", quote_ident(name)))
+            .map(|name| {
+                if as_text(name) {
+                    format!("hot.{ident}::text AS {ident}", ident = quote_ident(name))
+                } else {
+                    format!("hot.{}", quote_ident(name))
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let hot_pk = super::spi_query::jsonb_pk_object_pairs(

@@ -27,6 +27,7 @@ mod hot_cursor;
 mod keyset;
 mod knn;
 pub(crate) mod literals;
+mod missing;
 mod mirror;
 mod path_strategy;
 mod pg_list;

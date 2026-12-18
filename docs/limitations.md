@@ -204,10 +204,19 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   back in the heap).
   Because PostgreSQL fills new columns and validates constraints for heap rows only,
   these are checked against cold rows too, and the statement is rolled back if it cannot
-  hold: a new column with a default, `NOT NULL`, identity or generated value is refused
-  (cold rows would read NULL; add it bare and `SET DEFAULT` afterwards for new rows, or
-  use `rebuild_table`), as is changing a generated expression or adding an exclusion
-  constraint. New or validated `CHECK`, `NOT NULL`, `UNIQUE` and foreign key constraints
+  hold. A new column with a constant default (also `NOT NULL DEFAULT <constant>`) is
+  accepted (since 2026-12-17): cold rows written before it read the value PostgreSQL stored
+  for the older heap rows (`pg_attribute.attmissingval`), through every read, hydration and
+  compaction (which then stores it), and a later `SET DEFAULT` changes new rows only, as in
+  PostgreSQL. `changes_since` still returns such a cold row as it was written, without the
+  column. A new column that needs a value computed for each existing row is refused:
+  identity, generated, a volatile default (`random()`, `serial`, ...) or a domain with
+  constraints (PostgreSQL rewrites the heap for those; add it bare and `SET DEFAULT`
+  afterwards for new rows, or use `rebuild_table`), as is changing a generated expression or
+  adding an exclusion constraint. An `ALTER TABLE` on a partitioned or inheritance parent
+  updates the stored schema of each managed partition or child at once (before 2026-12-17 it
+  waited for that table's next flush, so its cold rows were read under the old schema
+  meanwhile). New or validated `CHECK`, `NOT NULL`, `UNIQUE` and foreign key constraints
   are checked through the merged hot and cold view, which reads cold data and holds the
   DDL lock meanwhile. `CREATE UNIQUE INDEX CONCURRENTLY` is refused. `ALTER DOMAIN ... ADD CONSTRAINT`, `VALIDATE CONSTRAINT` and
   `SET NOT NULL` are checked against cold rows too (since 2026-12-17): every managed column of

@@ -9,7 +9,7 @@ pub(crate) mod execute;
 #[cfg(feature = "pg")]
 pub(crate) mod jobs;
 #[cfg(feature = "pg")]
-mod mirror_fetch;
+pub(crate) mod mirror_fetch;
 #[cfg(feature = "pg")]
 pub(crate) mod export;
 #[cfg(feature = "pg")]

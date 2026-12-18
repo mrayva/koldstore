@@ -1,0 +1,150 @@
+SET
+CREATE FUNCTION
+CREATE PROCEDURE
+CREATE TABLE
+CREATE TABLE
+ managed
+---------
+ t
+(1 row)
+
+INSERT 0 10
+INSERT 0 10
+ flushed_1
+-----------
+ t
+(1 row)
+
+INSERT 0 10
+INSERT 0 10
+ flushed_2
+-----------
+ t
+(1 row)
+
+INSERT 0 5
+INSERT 0 5
+CALL
+CALL
+ diff_all
+----------
+        0
+(1 row)
+
+ diff_filter
+-------------
+           0
+(1 row)
+
+ diff_filter_2
+---------------
+             0
+(1 row)
+
+ diff_nulls
+------------
+          0
+(1 row)
+
+ diff_agg
+----------
+        0
+(1 row)
+
+ diff_key_list
+---------------
+             0
+(1 row)
+
+ id | a |  b  |   e   |   g    |  h   |     j      | k | n
+----+---+-----+-------+--------+------+------------+---+---
+  1 | 7 | x y | {1,2} | \x01ff | 1.50 | 2020-02-29 | t |
+ 15 | 7 | x y | {1,2} | \x01ff | 1.50 | 2020-02-29 | t |
+ 22 | 7 | x y | {1,2} | \x01ff | 1.50 | 2020-02-29 | t |
+(3 rows)
+
+INSERT 0 1
+INSERT 0 1
+ flushed_3
+-----------
+ t
+(1 row)
+
+ diff_after_flush
+------------------
+                0
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+ diff_after_set_default
+------------------------
+                      0
+(1 row)
+
+SET
+UPDATE 2
+UPDATE 2
+RESET
+ diff_after_hydrate
+--------------------
+                  0
+(1 row)
+
+ compacted
+-----------
+ t
+(1 row)
+
+ diff_after_compaction
+-----------------------
+                     0
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+ diff_after_rename
+-------------------
+                 0
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: new column r of sqlreg.acd needs a value computed for each existing row (identity, generated, a volatile default, or a domain with constraints), which cold rows cannot get (add it with a constant default, or without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+psql:<PATH>: ERROR:  koldstore: new column s of sqlreg.acd needs a value computed for each existing row (identity, generated, a volatile default, or a domain with constraints), which cold rows cannot get (add it with a constant default, or without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+CREATE DOMAIN
+psql:<PATH>: ERROR:  koldstore: new column p of sqlreg.acd needs a value computed for each existing row (identity, generated, a volatile default, or a domain with constraints), which cold rows cannot get (add it with a constant default, or without a default and use ALTER COLUMN ... SET DEFAULT for new rows only, or apply it with koldstore.rebuild_table(table, 'ALTER TABLE ...'))
+ refused_columns_left
+----------------------
+                    0
+(1 row)
+
+CREATE TABLE
+CREATE TABLE
+INSERT 0 10
+ partition_managed
+-------------------
+ t
+(1 row)
+
+ partition_flushed
+-------------------
+ t
+(1 row)
+
+ALTER TABLE
+ rows | with_default
+------+--------------
+   10 |           10
+(1 row)
+
+ALTER TABLE
+ renamed_through_parent
+------------------------
+                     10
+(1 row)
+
+  e
+-----
+ {3}
+ {3}
+(2 rows)
+

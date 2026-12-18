@@ -280,23 +280,29 @@ mod process_utility {
                     // ProcessUtility returns. Refresh/SPI must see the just-applied
                     // ALTER (e.g. RENAME COLUMN) in this same transaction.
                     pg_sys::CommandCounterIncrement();
-                    // Do not abort the user ALTER on refresh failure. Unsupported
-                    // type additions must remain allowed at DDL time; flush refreshes
-                    // again and records an error job without pruning hot rows.
-                    if let Err(error) =
-                        crate::sql::migrate::refresh_active_schema_if_changed(table_oid)
-                    {
-                        // A change the cold segments cannot be read under is refused outright
-                        // (rolling the ALTER back); otherwise queries would start failing.
-                        if unsafe_for_cold_data(&error) && managed_with_cold_data(table_oid) {
-                            pgrx::error!(
-                                "{error} (the table has cold data: apply it with \
-                                 koldstore.rebuild_table(table, 'ALTER TABLE ...'))"
+                    // The ALTER recursed into the table's partitions and inheritance children:
+                    // a managed one among them must get its new schema version now too, or its
+                    // cold segments are read as if written under the changed definition until
+                    // its next flush.
+                    for target in schema_refresh_targets(table_oid) {
+                        // Do not abort the user ALTER on refresh failure. Unsupported
+                        // type additions must remain allowed at DDL time; flush refreshes
+                        // again and records an error job without pruning hot rows.
+                        if let Err(error) =
+                            crate::sql::migrate::refresh_active_schema_if_changed(target)
+                        {
+                            // A change the cold segments cannot be read under is refused outright
+                            // (rolling the ALTER back); otherwise queries would start failing.
+                            if unsafe_for_cold_data(&error) && managed_with_cold_data(target) {
+                                pgrx::error!(
+                                    "{error} (the table has cold data: apply it with \
+                                     koldstore.rebuild_table(table, 'ALTER TABLE ...'))"
+                                );
+                            }
+                            pgrx::warning!(
+                                "KoldStore schema refresh after ALTER TABLE deferred: {error}"
                             );
                         }
-                        pgrx::warning!(
-                            "KoldStore schema refresh after ALTER TABLE deferred: {error}"
-                        );
                     }
                 }
             }
@@ -772,6 +778,33 @@ mod process_utility {
         unsafe {
             pg_sys::object_ownercheck(pg_sys::RelationRelationId, oid, role)
         }
+    }
+
+    /// The ALTERed table, then each managed table that inherits from it (partitions at any depth and
+    /// inheritance children), which an ALTER on the parent changes too. The ALTER holds their locks.
+    fn schema_refresh_targets(table_oid: pg_sys::Oid) -> Vec<pg_sys::Oid> {
+        let mut targets = vec![table_oid];
+        // SAFETY: catalog lookups on a relation this ALTER has locked, with its descendants.
+        unsafe {
+            if !pg_sys::has_subclass(table_oid) {
+                return targets;
+            }
+            let list = pg_sys::find_all_inheritors(
+                table_oid,
+                pg_sys::NoLock as pg_sys::LOCKMODE,
+                std::ptr::null_mut(),
+            );
+            if !list.is_null() {
+                for index in 0..(*list).length {
+                    let oid = pg_sys::list_nth_oid(list, index);
+                    if oid != table_oid && crate::catalog::cache::is_managed_relation(oid) {
+                        targets.push(oid);
+                    }
+                }
+                pg_sys::list_free(list);
+            }
+        }
+        targets
     }
 }
 
