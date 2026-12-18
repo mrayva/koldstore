@@ -163,6 +163,18 @@ pub(crate) fn count_cold_only_matches(table_oid: pgrx::pg_sys::Oid, where_sql: &
     Ok(merged - hot)
 }
 
+/// [`count_cold_only_matches`] without the keys this transaction hydrated: their heap copy is
+/// authoritative (even when deleted since), and their stale cold copy stays unmasked until the
+/// async mirror applies the commit (`txn_writes::hydrated_keys`).
+pub(crate) fn count_unhydrated_cold_only_matches(table_oid: pgrx::pg_sys::Oid, where_sql: &str) -> Result<i64, String> {
+    let hydrated = crate::txn_writes::hydrated_keys(table_oid);
+    if hydrated.is_empty() {
+        return count_cold_only_matches(table_oid, where_sql);
+    }
+    let rows = cold_only_matching_rows_with_params(table_oid, where_sql, &[])?;
+    Ok(i64::try_from(rows.iter().filter(|(key, _)| !hydrated.contains(key)).count()).unwrap_or(i64::MAX))
+}
+
 /// The cold-only matches of `where_sql` (a condition over the table aliased `t`) as
 /// `(lock key, full row as a jsonb object)`: rows of the merged hot+cold view whose primary
 /// key the heap-only view does not have. Used by hydrate-on-write. The key text is rendered
@@ -350,10 +362,17 @@ pub fn cold_insert_guard_check_pg(table_oid: pgrx::pg_sys::Oid, row: pgrx::JsonB
         }
     }
     if exists {
-        pgrx::error!(
-            "koldstore: refusing INSERT on managed table {table_name} -- this primary key already \
-             exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() \
-             to materialize it before an ON CONFLICT upsert (upstream issue #122)"
+        // unique_violation, like the duplicate-key error PostgreSQL raises for a hot key, so callers
+        // that handle duplicates (`EXCEPTION WHEN unique_violation`, drivers mapping 23505) work the
+        // same whether the existing row is hot or cold.
+        pgrx::ereport!(
+            ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_UNIQUE_VIOLATION,
+            format!(
+                "koldstore: refusing INSERT on managed table {table_name} -- this primary key already \
+                 exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() \
+                 to materialize it before an ON CONFLICT upsert (upstream issue #122)"
+            )
         );
     }
 }

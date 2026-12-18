@@ -30,6 +30,37 @@ thread_local! {
     static WRITTEN: RefCell<Vec<(pg_sys::Oid, pg_sys::SubTransactionId)>> =
         const { RefCell::new(Vec::new()) };
     static SUPPRESSED: Cell<u32> = const { Cell::new(0) };
+    /// `(managed relation, subtransaction, primary-key text)` of every cold row this transaction
+    /// hydrated into the heap (`key_lock::key_sql` format). The heap copy of such a key is
+    /// authoritative for the rest of the transaction -- even once deleted here -- while its old cold
+    /// copy stays unmasked until the async mirror applies the commit, so a cold-match recount must
+    /// not mistake that stale copy for a cold row the statement failed to reach.
+    static HYDRATED: RefCell<Vec<(pg_sys::Oid, pg_sys::SubTransactionId, String)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Records that the current (sub)transaction hydrated `keys` of managed relation `relid`.
+pub(crate) fn record_hydrated_keys(relid: pg_sys::Oid, keys: impl IntoIterator<Item = String>) {
+    // SAFETY: plain backend-local read of transaction state.
+    let subid = unsafe { pg_sys::GetCurrentSubTransactionId() };
+    HYDRATED.with(|hydrated| {
+        if let Ok(mut hydrated) = hydrated.try_borrow_mut() {
+            hydrated.extend(keys.into_iter().map(|key| (relid, subid, key)));
+        }
+    });
+}
+
+/// The keys of `relid` this transaction (or a committed subtransaction of it) hydrated.
+#[must_use]
+pub(crate) fn hydrated_keys(relid: pg_sys::Oid) -> std::collections::HashSet<String> {
+    HYDRATED.with(|hydrated| {
+        hydrated
+            .try_borrow()
+            .map(|hydrated| {
+                hydrated.iter().filter(|(oid, _, _)| *oid == relid).map(|(_, _, key)| key.clone()).collect()
+            })
+            .unwrap_or_default()
+    })
 }
 
 /// Records that the current (sub)transaction wrote managed relation `relid`.
@@ -52,6 +83,11 @@ pub(crate) fn clear() {
             written.clear();
         }
     });
+    HYDRATED.with(|hydrated| {
+        if let Ok(mut hydrated) = hydrated.try_borrow_mut() {
+            hydrated.clear();
+        }
+    });
 }
 
 /// A subtransaction committed: its writes now belong to its parent.
@@ -67,6 +103,15 @@ pub(crate) fn on_subxact_commit(my: pg_sys::SubTransactionId, parent: pg_sys::Su
             written.dedup();
         }
     });
+    HYDRATED.with(|hydrated| {
+        if let Ok(mut hydrated) = hydrated.try_borrow_mut() {
+            for entry in hydrated.iter_mut() {
+                if entry.1 == my {
+                    entry.1 = parent;
+                }
+            }
+        }
+    });
 }
 
 /// A subtransaction aborted: its writes were rolled back with it.
@@ -74,6 +119,11 @@ pub(crate) fn on_subxact_abort(my: pg_sys::SubTransactionId) {
     WRITTEN.with(|written| {
         if let Ok(mut written) = written.try_borrow_mut() {
             written.retain(|&(_, sub)| sub != my);
+        }
+    });
+    HYDRATED.with(|hydrated| {
+        if let Ok(mut hydrated) = hydrated.try_borrow_mut() {
+            hydrated.retain(|(_, sub, _)| *sub != my);
         }
     });
 }

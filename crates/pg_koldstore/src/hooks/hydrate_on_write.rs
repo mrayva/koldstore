@@ -79,6 +79,57 @@ use crate::sql::job_lock::TableJobLockGuard;
 thread_local! {
     /// Job locks taken by hydration, released when the statement (or transaction) ends.
     static HELD_LOCKS: RefCell<Vec<TableJobLockGuard>> = const { RefCell::new(Vec::new()) };
+    /// `(QueryDesc address, table oid, covered)` for each `UPDATE`/`DELETE`/`MERGE` target
+    /// hydration examined. `covered`: every cold-only row the statement's own condition matches
+    /// was put into the heap before the scan (or there was none), so the post-statement write
+    /// guards have nothing left to find for that table (`take_covered_tables`). Taken by
+    /// `ExecutorEnd`, purged for a reused address at `ExecutorStart`, cleared at transaction end.
+    static COVERED: RefCell<Vec<(usize, pg_sys::Oid, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Forgets what hydration covered (transaction end).
+pub(crate) fn clear_covered() {
+    COVERED.with(|covered| {
+        if let Ok(mut covered) = covered.try_borrow_mut() {
+            covered.clear();
+        }
+    });
+}
+
+/// Removes and returns the tables whose matching cold rows hydration fully put into the heap
+/// for this statement (every target of the table covered, none left to the guards).
+pub(crate) fn take_covered_tables(query_desc: *mut pg_sys::QueryDesc) -> Vec<pg_sys::Oid> {
+    let address = query_desc as usize;
+    COVERED.with(|covered| {
+        let Ok(mut covered) = covered.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let mine: Vec<(usize, pg_sys::Oid, bool)> =
+            covered.iter().copied().filter(|(entry, _, _)| *entry == address).collect();
+        covered.retain(|(entry, _, _)| *entry != address);
+        let mut tables: Vec<pg_sys::Oid> = mine.iter().filter(|(_, _, ok)| *ok).map(|(_, oid, _)| *oid).collect();
+        tables.retain(|oid| !mine.iter().any(|(_, other, ok)| other == oid && !ok));
+        tables.sort_unstable_by_key(|oid| oid.to_u32());
+        tables.dedup();
+        tables
+    })
+}
+
+fn record_covered(query_desc: *mut pg_sys::QueryDesc, table_oid: pg_sys::Oid, ok: bool) {
+    COVERED.with(|covered| {
+        if let Ok(mut covered) = covered.try_borrow_mut() {
+            covered.push((query_desc as usize, table_oid, ok));
+        }
+    });
+}
+
+fn forget_covered(query_desc: *mut pg_sys::QueryDesc) {
+    let address = query_desc as usize;
+    COVERED.with(|covered| {
+        if let Ok(mut covered) = covered.try_borrow_mut() {
+            covered.retain(|(entry, _, _)| *entry != address);
+        }
+    });
 }
 
 static mut PREVIOUS: pg_sys::ExecutorStart_hook_type = None;
@@ -110,6 +161,8 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
             }
             return;
         }
+        // A QueryDesc address can be reused after a statement that failed before ExecutorEnd.
+        forget_covered(query_desc);
         if crate::guc::hydrate_on_write() {
             hydrate_before_scan(query_desc, eflags);
             hydrate_row_lock_target(query_desc, eflags);
@@ -148,13 +201,17 @@ unsafe fn hydrate_before_scan(query_desc: *mut pg_sys::QueryDesc, eflags: std::f
         }
         let planned = (*query_desc).plannedstmt;
         let mut hydrated_any = false;
+        let mut rechecked_any = false;
 
         if matches!(
             (*query_desc).operation,
             pg_sys::CmdType::CMD_UPDATE | pg_sys::CmdType::CMD_DELETE | pg_sys::CmdType::CMD_MERGE
         ) {
             for target in top_level_targets(query_desc, planned) {
-                hydrated_any |= hydrate_target(&target);
+                let outcome = hydrate_target(&target);
+                hydrated_any |= outcome.inserted;
+                rechecked_any |= outcome.rechecked;
+                record_covered(query_desc, target.table_oid, outcome.covered);
             }
         }
 
@@ -166,7 +223,10 @@ unsafe fn hydrate_before_scan(query_desc: *mut pg_sys::QueryDesc, eflags: std::f
         // ... FROM d`), so this runs independently of the check above, not instead of it.
         if (*planned).hasModifyingCTE {
             for target in cte_targets(query_desc, planned) {
-                hydrated_any |= hydrate_target(&target);
+                let outcome = hydrate_target(&target);
+                hydrated_any |= outcome.inserted;
+                rechecked_any |= outcome.rechecked;
+                record_covered(query_desc, target.table_oid, outcome.covered);
             }
         }
 
@@ -177,6 +237,9 @@ unsafe fn hydrate_before_scan(query_desc: *mut pg_sys::QueryDesc, eflags: std::f
             // hence the same snapshot.
             pg_sys::CommandCounterIncrement();
             (*(*query_desc).snapshot).curcid = pg_sys::GetCurrentCommandId(false);
+        }
+        if rechecked_any {
+            refresh_statement_snapshot(query_desc);
         }
     }
 }
@@ -216,6 +279,7 @@ unsafe fn hydrate_row_lock_target(query_desc: *mut pg_sys::QueryDesc, eflags: st
             return;
         }
         let mut hydrated = false;
+        let mut rechecked = false;
         for node in nodes {
             let lock_rows = node.cast::<pg_sys::LockRows>();
             let marks = crate::merge_scan::pg::literals::list_node_pointers((*lock_rows).rowMarks);
@@ -266,13 +330,45 @@ unsafe fn hydrate_row_lock_target(query_desc: *mut pg_sys::QueryDesc, eflags: st
                     );
                     return;
                 };
-                hydrated |= hydrate_target(&target);
+                let outcome = hydrate_target(&target);
+                hydrated |= outcome.inserted;
+                rechecked |= outcome.rechecked;
             }
         }
         if hydrated {
             pg_sys::CommandCounterIncrement();
             (*(*query_desc).snapshot).curcid = pg_sys::GetCurrentCommandId(false);
         }
+        if rechecked {
+            refresh_statement_snapshot(query_desc);
+        }
+    }
+}
+
+/// After hydration waited on candidate keys and re-read them through a current view
+/// (`key_lock::with_current_view`), a `READ COMMITTED` statement's own snapshot is older than
+/// that view. A key another transaction hydrated and committed while this one waited is then hot
+/// in the view, so it is not hydrated again, yet its heap row is invisible to the statement's
+/// older snapshot: the scan would silently skip it (a lost update, unlike native PostgreSQL,
+/// which would follow the row's update chain). So the statement gets a fresh snapshot, taken
+/// after the re-read: the same as if it had started a moment later, which `READ COMMITTED`
+/// permits, and the locked keys cannot change in between. `REPEATABLE READ`/`SERIALIZABLE`
+/// keep their transaction snapshot; there the view does not move (`GetTransactionSnapshot`
+/// returns the transaction snapshot), so the re-read still sees the key as cold-only and the
+/// hydrating insert fails with a serialization error, as PostgreSQL would.
+unsafe fn refresh_statement_snapshot(query_desc: *mut pg_sys::QueryDesc) {
+    unsafe {
+        if pg_sys::XactIsoLevel != pg_sys::XACT_READ_COMMITTED as std::ffi::c_int
+            || (*query_desc).snapshot.is_null()
+        {
+            return;
+        }
+        // `CreateQueryDesc` registered the old snapshot and `FreeQueryDesc` unregisters whatever
+        // the descriptor holds, so swap one registration for the other. The copy taken here
+        // carries the current command id, so rows hydrated above stay visible.
+        let fresh = pg_sys::RegisterSnapshot(pg_sys::GetTransactionSnapshot());
+        pg_sys::UnregisterSnapshot((*query_desc).snapshot);
+        (*query_desc).snapshot = fresh;
     }
 }
 
@@ -570,10 +666,22 @@ unsafe fn cte_targets(query_desc: *mut pg_sys::QueryDesc, planned: *mut pg_sys::
     }
 }
 
-/// Hydrates `target`'s cold-only matching rows into the heap, if any. Returns whether anything
-/// was inserted -- the caller advances the statement's command id once, after every target
-/// (top-level and every data-modifying CTE) has been examined, not once per target.
-fn hydrate_target(target: &HydrateTarget) -> bool {
+/// What `hydrate_target` did: `inserted` -- rows went into the heap (the caller advances the
+/// statement's command id once, after every target -- top-level and every data-modifying CTE --
+/// has been examined, not once per target); `rechecked` -- candidates were locked and re-read
+/// through a current view, so a `READ COMMITTED` statement needs a snapshot at least that new
+/// (`refresh_statement_snapshot`).
+/// `covered` -- every cold-only row the target's condition matches is now in the heap (or there
+/// was none), so the statement's own scan sees them all and the post-statement write guards can
+/// skip the table (`take_covered_tables`).
+#[derive(Default)]
+struct HydrateOutcome {
+    inserted: bool,
+    rechecked: bool,
+    covered: bool,
+}
+
+fn hydrate_target(target: &HydrateTarget) -> HydrateOutcome {
     let table_oid = target.table_oid;
     let where_sql = &target.where_sql;
     let params = &target.params;
@@ -582,7 +690,7 @@ fn hydrate_target(target: &HydrateTarget) -> bool {
         Ok(Some((segments, _))) if segments > 0
     );
     if !has_cold {
-        return false;
+        return HydrateOutcome { covered: true, ..HydrateOutcome::default() };
     }
     // After an earlier write in this transaction the merged view cannot be trusted (upstream
     // #121): a cold row whose key this transaction deleted or edited still looks live, and
@@ -592,12 +700,17 @@ fn hydrate_target(target: &HydrateTarget) -> bool {
     // are not cold-only, so repeated edits of the same rows stay fine.
     if crate::txn_writes::was_written(table_oid) {
         if crate::guc::allow_same_txn_cold_reads() {
-            return false;
+            return HydrateOutcome::default();
         }
-        let probe = crate::sql::cold_dml::guard::cold_only_matching_rows_with_params(
+        let hydrated = crate::txn_writes::hydrated_keys(table_oid);
+        let probe: Vec<_> = crate::sql::cold_dml::guard::cold_only_matching_rows_with_params(
             table_oid, where_sql, params,
         )
-        .unwrap_or_else(|error| pgrx::error!("koldstore: hydrate-on-write failed: {error}"));
+        .unwrap_or_else(|error| pgrx::error!("koldstore: hydrate-on-write failed: {error}"))
+        .into_iter()
+        // Keys hydrated earlier in this transaction are settled in the heap; their cold copy is stale.
+        .filter(|(key, _)| !hydrated.contains(key))
+        .collect();
         if !probe.is_empty() {
             pgrx::ereport!(
                 pgrx::PgLogLevel::ERROR,
@@ -613,7 +726,7 @@ fn hydrate_target(target: &HydrateTarget) -> bool {
                 )
             );
         }
-        return false;
+        return HydrateOutcome::default();
     }
 
     // Keep flush away from the hydrated rows until the statement has scanned them.
@@ -639,7 +752,7 @@ fn hydrate_target(target: &HydrateTarget) -> bool {
     let probe = crate::sql::cold_dml::guard::cold_only_matching_rows_with_params(table_oid, where_sql, params)
         .unwrap_or_else(|error| pgrx::error!("koldstore: hydrate-on-write failed: {error}"));
     if probe.is_empty() {
-        return false;
+        return HydrateOutcome { covered: true, ..HydrateOutcome::default() };
     }
     let mut locked = std::collections::HashSet::<String>::new();
     // The fence below takes the slot lock, which this transaction then holds to its end, so
@@ -684,7 +797,7 @@ fn hydrate_target(target: &HydrateTarget) -> bool {
         locked.extend(new_keys);
     }
     if rows.is_empty() {
-        return false;
+        return HydrateOutcome { inserted: false, rechecked: true, covered: true };
     }
     if !settled && rows.len() <= crate::guc::max_hydrate_rows() {
         pgrx::error!(
@@ -703,9 +816,37 @@ fn hydrate_target(target: &HydrateTarget) -> bool {
             rows.len()
         );
     }
+    // REPEATABLE READ / SERIALIZABLE: the re-read above went through the transaction snapshot, so
+    // a key another transaction hydrated and then deleted (or changed) and committed after that
+    // snapshot still looks cold-only here. Hydrating it would resurrect a deleted row (its heap
+    // copy is dead, so the hydrating INSERT does not even conflict). PostgreSQL refuses to update
+    // or delete a row changed by a transaction that committed after the snapshot, so do the same:
+    // every key about to be hydrated must still be cold-only in the latest committed state (the
+    // mirror is fenced and the keys are locked, so that state cannot move under us).
+    if unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as std::ffi::c_int {
+        let latest: std::collections::HashSet<String> = crate::sql::cold_dml::key_lock::with_latest_view(|| {
+            crate::sql::cold_dml::guard::cold_only_matching_rows_with_params(table_oid, where_sql, params)
+        })
+        .unwrap_or_else(|error| pgrx::error!("koldstore: hydrate-on-write failed: {error}"))
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+        if let Some((key, _)) = rows.iter().find(|(key, _)| !latest.contains(key)) {
+            pgrx::ereport!(
+                pgrx::PgLogLevel::ERROR,
+                pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent update",
+                format!(
+                    "koldstore: cold row {key} of {} was changed or deleted by a transaction that committed after \
+                     this transaction's snapshot",
+                    crate::txn_writes::relation_display_name(table_oid)
+                )
+            );
+        }
+    }
     let rows: Vec<serde_json::Value> = rows.into_iter().map(|(_, row)| row).collect();
     crate::sql::cold_dml::hydrate_rows(table_oid, &rows)
         .unwrap_or_else(|error| pgrx::error!("koldstore: hydrate-on-write failed: {error}"));
     crate::txn_writes::record_managed_write(table_oid);
-    true
+    HydrateOutcome { inserted: true, rechecked: true, covered: true }
 }

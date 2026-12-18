@@ -10,6 +10,7 @@ mod changes_since_latency;
 mod cold_dml_matrix;
 mod persistent_wal_applier;
 mod fk_guard;
+mod hydrate_concurrency;
 mod copy_to_cold;
 mod inbound_fk_guard;
 mod alter_table;

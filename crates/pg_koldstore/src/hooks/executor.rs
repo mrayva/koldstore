@@ -120,6 +120,11 @@ mod live {
             // `UPDATE`/`DELETE` inside a data-modifying CTE live in the plan's sub-plans; the
             // top-level statement is a SELECT (or an INSERT), so they need their own look.
             let cte_guard_candidates = cold_only_cte_candidates(query_desc);
+            // Tables whose matching cold rows hydrate-on-write already put into the heap before
+            // the scan: the statement saw them all, so the guards below have nothing to find, and
+            // their re-check would wrongly count a key this statement itself hydrated and changed
+            // (an `IN` list naming a missing key leaves `es_processed` below the key count).
+            let hydrated_tables = crate::hooks::hydrate_on_write::take_covered_tables(query_desc);
             if let Some(previous) = PREVIOUS {
                 previous(query_desc);
             } else {
@@ -142,10 +147,10 @@ mod live {
             crate::hooks::hydrate_on_write::release_locks();
             crate::hooks::upsert_hydrate::release(query_desc);
             // Phase 2: SPI-safe now that standard_ExecutorEnd has run.
-            for candidate in &cold_guard_candidates {
-                enforce_cold_only_update_delete_guard(candidate);
-            }
-            for candidate in &cte_guard_candidates {
+            for candidate in cold_guard_candidates.iter().chain(&cte_guard_candidates) {
+                if hydrated_tables.contains(&candidate.table_oid) {
+                    continue;
+                }
                 enforce_cold_only_update_delete_guard(candidate);
             }
         }
@@ -699,7 +704,8 @@ mod live {
         if !has_cold {
             return;
         }
-        let Ok(cold_matches) = crate::sql::cold_dml::guard::count_cold_only_matches(candidate.table_oid, where_sql)
+        let Ok(cold_matches) =
+            crate::sql::cold_dml::guard::count_unhydrated_cold_only_matches(candidate.table_oid, where_sql)
         else {
             return;
         };
@@ -748,7 +754,15 @@ mod live {
         if es_processed as usize >= candidates.len() {
             return true;
         }
+        // A key this transaction hydrated is settled in the heap; its cold copy is stale.
+        let hydrated = crate::txn_writes::hydrated_keys(table_oid);
         for pk_json in candidates {
+            if !hydrated.is_empty()
+                && crate::sql::cold_dml::key_lock::key_of_pk_json(table_oid, &pk_json)
+                    .is_ok_and(|key| hydrated.contains(&key))
+            {
+                continue;
+            }
             let Ok(Some(row_json)) = crate::sql::cold_dml::guard::locate_row(table_oid, &pk_json) else {
                 continue; // genuinely doesn't exist anywhere -- a legitimate zero-row result
             };

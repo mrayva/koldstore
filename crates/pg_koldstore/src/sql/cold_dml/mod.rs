@@ -374,8 +374,10 @@ fn hydrate_pk_impl(
     );
     let statement = koldstore_common::SqlStatement::write("koldstore hydrate_pk", &insert_sql)
         .map_err(|error| error.to_string())?;
+    let record_row = row_json.0.clone();
     let insert_args = [DatumWithOid::from(row_json)];
     let rows = as_hydration(|| crate::spi::update(&statement, &insert_args)).map_err(|error| error.to_string())?;
+    record_hydrated_rows(table_oid, std::slice::from_ref(&record_row))?;
     Ok(rows.rows_affected)
 }
 
@@ -444,7 +446,31 @@ pub(crate) fn hydrate_rows(table_oid: pgrx::pg_sys::Oid, rows: &[serde_json::Val
     let args = [DatumWithOid::from(pgrx::JsonB(serde_json::Value::Array(rows.to_vec())))];
     let done = as_hydration(|| guard::with_guard_suspended(|| crate::spi::update(&statement, &args)))
         .map_err(|error| error.to_string())?;
+    record_hydrated_rows(table_oid, rows)?;
     Ok(done.rows_affected)
+}
+
+/// Remembers the primary keys of `rows` (just hydrated) for the rest of the transaction
+/// (`txn_writes::hydrated_keys`).
+#[cfg(feature = "pg")]
+fn record_hydrated_rows(table_oid: pgrx::pg_sys::Oid, rows: &[serde_json::Value]) -> Result<(), String> {
+    let quoted = qualified_relation(table_oid)?.quoted();
+    let pk_columns = primary_key_columns(table_oid)?;
+    let sql = format!(
+        "SELECT coalesce(jsonb_agg({}), '[]'::jsonb) FROM jsonb_populate_recordset(NULL::{quoted}, $1) AS r",
+        key_lock::key_sql(&pk_columns, "r")
+    );
+    let args = [DatumWithOid::from(pgrx::JsonB(serde_json::Value::Array(rows.to_vec())))];
+    let keys = pgrx::Spi::get_one_with_args::<pgrx::JsonB>(&sql, &args).map_err(|error| error.to_string())?;
+    let keys = match keys {
+        Some(pgrx::JsonB(serde_json::Value::Array(keys))) => keys,
+        _ => Vec::new(),
+    };
+    crate::txn_writes::record_hydrated_keys(
+        table_oid,
+        keys.into_iter().filter_map(|key| key.as_str().map(str::to_string)),
+    );
+    Ok(())
 }
 
 /// Hydrates one cold-only primary key under the table job lock and the per-key lock, with this

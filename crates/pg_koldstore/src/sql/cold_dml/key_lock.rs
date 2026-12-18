@@ -95,6 +95,19 @@ pub(crate) fn lock_keys_within(
     }
 }
 
+/// Runs `f` through the latest committed state, whatever the isolation level: under
+/// `REPEATABLE READ`/`SERIALIZABLE`, `with_current_view` still reads through the transaction
+/// snapshot, so this is how a caller holding the key locks (and having fenced the mirror) learns
+/// whether a key its snapshot treats as cold-only has since been changed or deleted by a
+/// transaction that committed after that snapshot.
+pub(crate) fn with_latest_view<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: balanced push/pop; an error aborts the (sub)transaction, which unwinds it.
+    unsafe { pgrx::pg_sys::PushActiveSnapshot(pgrx::pg_sys::GetLatestSnapshot()) };
+    let result = f();
+    unsafe { pgrx::pg_sys::PopActiveSnapshot() };
+    result
+}
+
 /// Runs `f` after making everything committed so far visible to cold reads: applies
 /// committed WAL to the async mirror (when `koldstore.hydrate_fence_mirror` is on) and
 /// looks through a fresh snapshot. Callers hold the key locks first.
