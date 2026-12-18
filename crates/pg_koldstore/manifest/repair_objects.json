@@ -310,6 +310,12 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column cold_segments.retired_generation bigint": {
+            "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN retired_generation bigint",
+            "table": "cold_segments",
+            "unsupported": false,
+            "needs_default": false
+        },
         "column storage.name text not null": {
             "add": "ALTER TABLE koldstore.storage ADD COLUMN name text",
             "table": "storage",
