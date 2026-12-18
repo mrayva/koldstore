@@ -372,6 +372,7 @@ unsafe extern "C-unwind" fn merge_scan_xact_callback(
             crate::txn_writes::clear();
             crate::hooks::hydrate_on_write::release_locks();
             crate::hooks::hydrate_on_write::clear_covered();
+            crate::mirror::apply::clear_fence_applied();
             crate::hooks::upsert_hydrate::clear();
         }
         pg_sys::XactEvent::XACT_EVENT_COMMIT
@@ -380,6 +381,7 @@ unsafe extern "C-unwind" fn merge_scan_xact_callback(
             crate::txn_writes::clear();
             crate::hooks::hydrate_on_write::release_locks();
             crate::hooks::hydrate_on_write::clear_covered();
+            crate::mirror::apply::clear_fence_applied();
             crate::hooks::upsert_hydrate::clear();
         }
         _ => {}

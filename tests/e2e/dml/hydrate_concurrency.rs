@@ -113,6 +113,43 @@ async fn repeatable_read_update_of_a_concurrently_deleted_cold_key_is_a_serializ
     Ok(())
 }
 
+/// REPEATABLE READ, single key: a peer hydrates and *updates* the cold key the statement names, and
+/// commits while the statement waits. The statement's snapshot still sees the old version, so
+/// PostgreSQL would fail with a serialization error; it must not skip the row silently.
+#[tokio::test]
+async fn repeatable_read_update_of_a_concurrently_updated_cold_key_is_a_serialization_failure() -> Result<()> {
+    let target = common::scenario_pg_matrix().into_iter().next().expect("PostgreSQL target");
+    let db = common::TestDb::start(target, "hydrate_conc_rr_upd").await?;
+    let relation = cold_table(&db, "conc_rr_upd").await?;
+    let before = qty(&db.client, &relation, 7).await?.context("id 7")?;
+
+    let holder = common::connect_peer(&db).await?;
+    holder.batch_execute(HYDRATE_ON).await?;
+    holder.batch_execute("BEGIN").await?;
+    holder.batch_execute(&format!("UPDATE {relation} SET qty = qty + 100 WHERE id = 7")).await?;
+
+    let waiter = common::connect_peer(&db).await?;
+    waiter.batch_execute(HYDRATE_ON).await?;
+    let pid: i32 = waiter.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    waiter.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
+    let statement = format!("UPDATE {relation} SET qty = qty + 1 WHERE id = 7 /* rr_upd_waiter */");
+    let run = tokio::spawn(async move {
+        let result = waiter.execute(&statement, &[]).await;
+        let _ = waiter.batch_execute("ROLLBACK").await;
+        result
+    });
+    wait_until_running(&db.client, pid, "rr_upd_waiter").await?;
+    holder.batch_execute("COMMIT").await?;
+    let result = run.await?;
+
+    let code = result.as_ref().err().and_then(|e| e.as_db_error()).map(|e| e.code().code().to_string());
+    ensure!(code.as_deref() == Some("40001"), "expected a serialization failure, got {result:?}");
+    common::fence_async_mirror(&db.client).await?;
+    let after = qty(&db.client, &relation, 7).await?.context("id 7 after")?;
+    ensure!(after == before + 100, "id 7 is {after}, expected the peer's {}", before + 100);
+    Ok(())
+}
+
 /// An IN list that names a key that does not exist: the cold keys that do exist are hydrated and
 /// changed, and the statement is not refused for them afterwards.
 #[tokio::test]

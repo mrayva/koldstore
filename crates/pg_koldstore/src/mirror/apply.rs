@@ -267,9 +267,10 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                     break;
                 }
                 match message {
-                    PgOutputMessage::Begin { final_lsn, .. } => {
+                    PgOutputMessage::Begin { final_lsn, xid } => {
                         flush_batch(&mut batch, &relations, &mut managed, &mut type_names)?;
                         transaction_lsn = Some(final_lsn);
+                        FENCE_SOURCE_XID.with(|current| current.set(xid));
                         skipping_flush_origin = false;
                         skipping_transaction = skip_through
                             .map(|boundary| final_lsn <= boundary)
@@ -788,6 +789,10 @@ fn push_change(
     let seq = next_id_after(crate::sql::session::snowflake_worker_id(), floor)
         .map_err(|error| error.to_string())?;
     *seq_watermark = seq;
+    if FENCE_RECORDING.with(std::cell::Cell::get) {
+        let xid = FENCE_SOURCE_XID.with(std::cell::Cell::get);
+        FENCE_APPLIED.with(|applied| applied.borrow_mut().push((seq, xid)));
+    }
     if type_oids.is_some() && batch.is_some() {
         flush_batch(batch, relations, managed, type_names)?;
     }
@@ -1087,6 +1092,43 @@ fn take_slot_lock_polling() -> Result<(), String> {
 /// Unlike [`wait_for_async_mirror`], the applied rows live only in this (sub)transaction
 /// and the slot is never advanced, so an abort discards them and the same WAL is decoded
 /// again later. Used by hydrate-on-write, whose statement may fail after the fence.
+thread_local! {
+    /// Set while this backend applies WAL for a read fence (`fence_for_read`).
+    static FENCE_RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Source transaction of the change being applied.
+    static FENCE_SOURCE_XID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// `(mirror seq, source xid)` of every mirror row a read fence wrote in this transaction.
+    static FENCE_APPLIED: std::cell::RefCell<Vec<(i64, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct FenceRecording;
+
+impl FenceRecording {
+    fn start() -> Self {
+        FENCE_RECORDING.with(|recording| recording.set(true));
+        Self
+    }
+}
+
+impl Drop for FenceRecording {
+    fn drop(&mut self) {
+        FENCE_RECORDING.with(|recording| recording.set(false));
+    }
+}
+
+/// `(mirror seq, source xid)` of the mirror rows read fences applied in this transaction. A read
+/// fence applies inside the caller's transaction, so those rows are the caller's own writes and
+/// visible even to a REPEATABLE READ snapshot taken before the source transaction committed; the
+/// source xid says whether that snapshot could see the change itself.
+pub(crate) fn fence_applied_sources() -> Vec<(i64, u32)> {
+    FENCE_APPLIED.with(|applied| applied.borrow().clone())
+}
+
+/// Forgets the fence-applied rows at transaction end.
+pub(crate) fn clear_fence_applied() {
+    FENCE_APPLIED.with(|applied| applied.borrow_mut().clear());
+}
+
 pub fn fence_for_read() -> Result<(), String> {
     // Both callers act on managed tables, so a missing slot means the mirror has stopped
     // recording changes (e.g. a promoted standby that never received the slot). Proceeding
@@ -1113,6 +1155,7 @@ pub fn fence_for_read() -> Result<(), String> {
         return Ok(());
     }
     take_slot_lock_polling()?;
+    let _recording = FenceRecording::start();
     loop {
         let outcome = apply_bounded(BoundedApplyRequest {
             upper_bound: Some(fence),

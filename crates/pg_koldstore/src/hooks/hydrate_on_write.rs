@@ -681,6 +681,78 @@ struct HydrateOutcome {
     covered: bool,
 }
 
+fn serialization_failure(table_oid: pg_sys::Oid, key: &str) -> ! {
+    pgrx::ereport!(
+        pgrx::PgLogLevel::ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent update",
+        format!(
+            "koldstore: cold row {key} of {} was changed or deleted by a transaction that committed after \
+             this transaction's snapshot",
+            crate::txn_writes::relation_display_name(table_oid)
+        )
+    );
+    unreachable!("ereport(ERROR) does not return")
+}
+
+/// Of `keys`, the first one with a mirror row that a read fence applied in this transaction for a
+/// source transaction the transaction snapshot does not see (it was running, or had not started,
+/// when the snapshot was taken).
+fn changed_after_snapshot(
+    table_oid: pg_sys::Oid,
+    keys: &[String],
+) -> Result<Option<String>, String> {
+    let sources = crate::mirror::apply::fence_applied_sources();
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let Some(mirror) = crate::catalog::resolve::mirror_relation_by_table_oid(table_oid)? else {
+        return Ok(None);
+    };
+    let pk_columns = crate::sql::cold_dml::primary_key_columns(table_oid)?;
+    let key = crate::sql::cold_dml::key_lock::key_sql(&pk_columns, "m");
+    let seqs: Vec<i64> = sources.iter().map(|(seq, _)| *seq).collect();
+    let sql = format!(
+        "SELECT {key}, m.seq FROM {mirror} AS m WHERE m.seq = ANY($1) AND {key} = ANY($2)",
+        mirror = mirror.quoted()
+    );
+    let keys = keys.to_vec();
+    let rows: Vec<(String, i64)> = crate::sql::cold_dml::key_lock::with_latest_view(|| {
+        pgrx::Spi::connect(|client| -> pgrx::spi::Result<Vec<(String, i64)>> {
+            let mut out = Vec::new();
+            for row in client.select(
+                &sql,
+                None,
+                &[
+                    pgrx::datum::DatumWithOid::from(seqs),
+                    pgrx::datum::DatumWithOid::from(keys),
+                ],
+            )? {
+                if let (Some(key), Some(seq)) = (row.get::<String>(1)?, row.get::<i64>(2)?) {
+                    out.push((key, seq));
+                }
+            }
+            Ok(out)
+        })
+    })
+    .map_err(|error| error.to_string())?;
+    // SAFETY: the transaction snapshot of a running transaction; read only.
+    let snapshot = unsafe { pg_sys::GetTransactionSnapshot() };
+    for (key, seq) in rows {
+        let invisible = sources
+            .iter()
+            .filter(|(source_seq, _)| *source_seq == seq)
+            .any(|(_, xid)| {
+                // SAFETY: plain snapshot membership test.
+                unsafe { pg_sys::XidInMVCCSnapshot(pg_sys::TransactionId::from(*xid), snapshot) }
+            });
+        if invisible {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
 fn hydrate_target(target: &HydrateTarget) -> HydrateOutcome {
     let table_oid = target.table_oid;
     let where_sql = &target.where_sql;
@@ -796,6 +868,28 @@ fn hydrate_target(target: &HydrateTarget) -> HydrateOutcome {
             .unwrap_or_else(|error| pgrx::error!("koldstore: hydrate-on-write: {error}"));
         locked.extend(new_keys);
     }
+    // REPEATABLE READ / SERIALIZABLE: a key the first look found but the re-read no longer does was
+    // masked by a mirror change the fence above applied. The fence applies inside this transaction,
+    // so that change is visible here even when its source transaction committed after this
+    // transaction's snapshot -- and then skipping the key would silently miss a row the snapshot
+    // still sees, where PostgreSQL raises a serialization failure.
+    if unsafe { pg_sys::XactIsoLevel } >= pg_sys::XACT_REPEATABLE_READ as std::ffi::c_int {
+        let reread: std::collections::HashSet<&str> =
+            rows.iter().map(|(key, _)| key.as_str()).collect();
+        let dropped: Vec<String> = probe
+            .iter()
+            .map(|(key, _)| key.clone())
+            .filter(|key| !reread.contains(key.as_str()))
+            .collect();
+        if !dropped.is_empty() {
+            let changed = changed_after_snapshot(table_oid, &dropped).unwrap_or_else(|error| {
+                pgrx::error!("koldstore: hydrate-on-write failed: {error}")
+            });
+            if let Some(key) = changed {
+                serialization_failure(table_oid, &key);
+            }
+        }
+    }
     if rows.is_empty() {
         return HydrateOutcome { inserted: false, rechecked: true, covered: true };
     }
@@ -832,16 +926,7 @@ fn hydrate_target(target: &HydrateTarget) -> HydrateOutcome {
         .map(|(key, _)| key)
         .collect();
         if let Some((key, _)) = rows.iter().find(|(key, _)| !latest.contains(key)) {
-            pgrx::ereport!(
-                pgrx::PgLogLevel::ERROR,
-                pgrx::PgSqlErrorCode::ERRCODE_T_R_SERIALIZATION_FAILURE,
-                "could not serialize access due to concurrent update",
-                format!(
-                    "koldstore: cold row {key} of {} was changed or deleted by a transaction that committed after \
-                     this transaction's snapshot",
-                    crate::txn_writes::relation_display_name(table_oid)
-                )
-            );
+            serialization_failure(table_oid, key);
         }
     }
     let rows: Vec<serde_json::Value> = rows.into_iter().map(|(_, row)| row).collect();
