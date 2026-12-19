@@ -119,6 +119,8 @@ pub(super) struct ColdRowStream {
     pk_probe: Option<(ColumnRef, Vec<String>)>,
     /// No primary key is stored in more than one active segment (see [`cold_pk_ranges_disjoint`]).
     pk_ranges_disjoint: bool,
+    /// Inclusive range of the integer primary keys in the active segments (see [`cold_integer_key_range`]).
+    integer_key_range: Option<(i64, i64)>,
 }
 
 type ColdBatch = (Vec<ColdRow>, Vec<SegmentReadProfile>);
@@ -170,6 +172,12 @@ impl ColdRowStream {
     #[must_use]
     pub(super) fn pk_ranges_disjoint(&self) -> bool {
         self.pk_ranges_disjoint
+    }
+
+    /// Inclusive range every cold key of this scan lies in, for a single integer primary key.
+    #[must_use]
+    pub(super) fn integer_key_range(&self) -> Option<(i64, i64)> {
+        self.integer_key_range
     }
 
     /// Enables compete-then-body opens for OrderedProgressive when beneficial.
@@ -380,6 +388,7 @@ pub(super) fn prepare_cold_row_stream(
                 schema_version: request.snapshot.schema_version,
                 pk_probe: planned.pk_probe,
                 pk_ranges_disjoint: planned.pk_ranges_disjoint,
+                integer_key_range: planned.integer_key_range,
             }),
         ))
     })
@@ -393,6 +402,7 @@ struct PlannedColdSegments {
     projection_columns: Vec<ColumnRef>,
     pk_probe: Option<(ColumnRef, Vec<String>)>,
     pk_ranges_disjoint: bool,
+    integer_key_range: Option<(i64, i64)>,
 }
 
 fn plan_cold_segments(
@@ -576,7 +586,51 @@ fn plan_cold_segments(
         projection_columns,
         pk_probe,
         pk_ranges_disjoint,
+        integer_key_range: scope_column_id
+            .is_none()
+            .then(|| cold_integer_key_range(*table_oid, manifest_stats.generation, catalog))
+            .flatten(),
     }))
+}
+
+/// The lowest and highest key in the active cold segments, for a table whose primary key is one
+/// `smallint` / `integer` / `bigint` column and that is not user-scoped. A hot row whose key lies
+/// outside it has no cold version, so the merge need not remember it (`koldstore.max_merge_seen_keys`
+/// then only counts hot keys inside the cold range). `None` -- remember every hot key -- when any
+/// active segment lacks bounds, or on any catalog error. Cached per manifest generation.
+fn cold_integer_key_range(
+    table_oid: pg_sys::Oid,
+    manifest_generation: u64,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+) -> Option<(i64, i64)> {
+    use koldstore_sortkey::{SortKeyType, SortKeyValue};
+
+    let [key] = catalog.primary_key.columns.as_slice() else {
+        return None;
+    };
+    let column = catalog.column_by_id(key.column_id)?;
+    let type_oid = column.pg_type.type_oid();
+    let sort_type = SortKeyType::from_type_oid_for_bounds(type_oid)?;
+    if !matches!(
+        sort_type,
+        SortKeyType::Int2 | SortKeyType::Int4 | SortKeyType::Int8
+    ) {
+        return None;
+    }
+    let cache_key = crate::catalog::cache::ColdColumnBoundsCacheKey::new(
+        table_oid.to_u32(),
+        manifest_generation,
+        key.column_id.get(),
+        type_oid,
+    );
+    let bounds = crate::catalog::cache::cached_cold_column_bounds(cache_key).ok()??;
+    let as_i64 = |bytes: &[u8]| match koldstore_sortkey::decode_sort_key(sort_type, bytes).ok()? {
+        SortKeyValue::Int2(value) => Some(i64::from(value)),
+        SortKeyValue::Int4(value) => Some(i64::from(value)),
+        SortKeyValue::Int8(value) => Some(value),
+        _ => None,
+    };
+    Some((as_i64(&bounds.min_value)?, as_i64(&bounds.max_value)?))
 }
 
 /// Most clauses sent to the catalog per predicate; dropping clauses only weakens the prune.

@@ -341,3 +341,39 @@ fn bounded_mask_hides_only_cold_versions_up_to_its_seq() {
         "a bounded mask is not an unbounded tombstone"
     );
 }
+
+#[test]
+fn streaming_resolver_does_not_retain_hot_keys_outside_cold_key_range() {
+    // Cold keys span 1..=10. Hot keys 11..=20 cannot collide with any cold row, so a cap of 2
+    // retained identities is enough; hot key 5 (inside the range) is retained and masks cold 5.
+    let mut resolver = NewestFirstWinnerResolver::default()
+        .with_max_seen_keys(Some(2))
+        .with_cold_key_range(1, 10);
+    let hot_rows = (11..=20)
+        .map(|id| hot(id, 50, false, "hot"))
+        .chain([hot(5, 50, false, "hot-5")])
+        .collect::<Vec<_>>();
+    let hot_winners = resolver
+        .resolve_hot_batch(hot_rows)
+        .expect("hot batch within cap");
+    assert_eq!(hot_winners.len(), 11);
+    assert_eq!(resolver.seen_key_count(), 1);
+
+    let cold_winners = resolver
+        .resolve_cold_batch(vec![
+            cold(5, 10, false, "cold-5"),
+            cold(6, 10, false, "cold-6"),
+        ])
+        .expect("cold batch within cap");
+    let bodies = cold_winners
+        .iter()
+        .map(|row| row.row_image["body"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(bodies, vec!["cold-6"]);
+
+    // Without the range every hot key is retained and the cap trips.
+    let mut capped = NewestFirstWinnerResolver::default().with_max_seen_keys(Some(2));
+    assert!(capped
+        .resolve_hot_batch((11..=20).map(|id| hot(id, 50, false, "hot")).collect())
+        .is_err());
+}

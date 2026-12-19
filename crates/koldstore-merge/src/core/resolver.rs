@@ -178,6 +178,10 @@ pub struct NewestFirstWinnerResolver {
     /// the hot / tombstone set but never retained, so a scan over any number of cold rows needs no
     /// memory for them. Set by the planner only when the segments' key ranges are provably disjoint.
     skip_cold_identity_retention: bool,
+    /// Inclusive range of the integer primary keys stored in the active cold segments, when known. A
+    /// hot key outside it has no cold version to mask, so it is not retained: a table whose hot rows
+    /// are newer keys than every cold one merges any number of hot rows without memory for them.
+    cold_key_range: Option<(i64, i64)>,
 }
 
 /// Raised when a scan would retain more exact PK identities than allowed.
@@ -214,6 +218,7 @@ impl NewestFirstWinnerResolver {
             masked,
             max_seen_keys: None,
             skip_cold_identity_retention: false,
+            cold_key_range: None,
         }
     }
 
@@ -224,6 +229,15 @@ impl NewestFirstWinnerResolver {
     #[must_use]
     pub fn without_cold_identity_retention(mut self) -> Self {
         self.skip_cold_identity_retention = true;
+        self
+    }
+
+    /// Declares the inclusive range of the integer primary keys in the active cold segments (see
+    /// [`Self::cold_key_range`]). Only correct when every cold row this scan can read has its key in
+    /// `[min, max]`.
+    #[must_use]
+    pub fn with_cold_key_range(mut self, min: i64, max: i64) -> Self {
+        self.cold_key_range = Some((min, max));
         self
     }
 
@@ -287,7 +301,7 @@ impl NewestFirstWinnerResolver {
                 order.push(identity);
             }
         }
-        self.take_unseen_ordered(winners, order, retain_identities)
+        self.take_unseen_ordered(winners, order, retain_identities, source)
     }
 
     /// Masks keys only for batches supplied after this call.
@@ -325,13 +339,16 @@ impl NewestFirstWinnerResolver {
         mut winners: HashMap<LogicalPkValues, Candidate>,
         order: Vec<LogicalPkValues>,
         retain_identities: bool,
+        source: RowSource,
     ) -> Result<Vec<ResolvedRow>, SeenKeyLimitExceeded> {
         let mut resolved = Vec::with_capacity(order.len());
         for identity in order {
             let Some(winner) = winners.remove(&identity) else {
                 continue;
             };
-            if !retain_identities {
+            if !retain_identities
+                || (source == RowSource::Hot && self.outside_cold_key_range(&identity))
+            {
                 // Disjoint cold segments: a key can be masked only by the hot / tombstone set that is
                 // already in `seen`, and nothing later needs this one.
                 if !winner.deleted && !self.seen.contains(&identity) {
@@ -349,6 +366,17 @@ impl NewestFirstWinnerResolver {
             resolved.push(winner.into_resolved(None));
         }
         Ok(resolved)
+    }
+
+    /// True when `identity` is an integer key outside the cold key range, so no cold row has it.
+    fn outside_cold_key_range(&self, identity: &LogicalPkValues) -> bool {
+        match (self.cold_key_range, identity) {
+            (Some((min, max)), LogicalPkValues::Single(value)) => value
+                .as_json()
+                .as_i64()
+                .is_some_and(|key| key < min || key > max),
+            _ => false,
+        }
     }
 
     /// Inserts `identity` into `seen`.

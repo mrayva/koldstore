@@ -175,6 +175,9 @@ impl MergeRowStream {
         if cold.pk_ranges_disjoint() {
             resolver = resolver.without_cold_identity_retention();
         }
+        if let Some((min, max)) = cold.integer_key_range() {
+            resolver = resolver.with_cold_key_range(min, max);
+        }
         Self {
             hot,
             cold,
