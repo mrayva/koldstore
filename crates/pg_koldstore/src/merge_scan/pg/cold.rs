@@ -585,7 +585,8 @@ fn plan_cold_segments(
         segments,
         projection_columns,
         pk_probe,
-        pk_ranges_disjoint,
+        // A single segment stores each key once, so its rows need no cross-segment dedup either.
+        pk_ranges_disjoint: pk_ranges_disjoint || scoped_segment_count <= 1,
         integer_key_range: scope_column_id
             .is_none()
             .then(|| cold_integer_key_range(*table_oid, manifest_stats.generation, catalog))

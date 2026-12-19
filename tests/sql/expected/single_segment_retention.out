@@ -1,0 +1,62 @@
+CREATE TABLE
+INSERT 0 1000
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+ segments
+----------
+        1
+(1 row)
+
+SELECT 1000
+SET
+ count |  sum
+-------+--------
+  1000 | 500500
+(1 row)
+
+ count
+-------
+   142
+(1 row)
+
+SET
+UPDATE 3
+UPDATE 3
+DELETE 1
+DELETE 1
+INSERT 0 1
+INSERT 0 1
+ fenced
+--------
+ t
+(1 row)
+
+ same_count | same_sum
+------------+----------
+ t          | t
+(1 row)
+
+ k  | j | n
+----+---+----
+ k4 | 4 |  4
+ k5 | 5 | -5
+ k7 | 7 |  7
+(3 rows)
+
+SET
+psql:<PATH>: ERROR:  KoldMergeScan stream failed: KoldMergeScan retained too many exact primary-key identities (seen=2, limit=2). Raise koldstore.max_merge_seen_keys for large intentional scans, set it to 0 to disable the cap, or add filters to reduce distinct keys.
+RESET
+RESET
