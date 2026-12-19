@@ -1,0 +1,76 @@
+CREATE TABLE
+ managed
+---------
+ t
+(1 row)
+
+BEGIN
+INSERT 0 1
+ALTER TABLE
+COMMIT
+ key_rename_applied
+--------------------
+ t
+(1 row)
+
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ALTER TABLE
+INSERT 0 1
+COMMIT
+ order_and_key_rename_applied
+------------------------------
+ t
+(1 row)
+
+BEGIN
+INSERT 0 1
+ALTER TABLE
+INSERT 0 1
+ALTER TABLE
+COMMIT
+UPDATE 1
+DELETE 1
+ rename_back_applied
+---------------------
+ t
+(1 row)
+
+ id | op | has_order_key
+----+----+---------------
+  1 |  1 | t
+  2 |  1 | t
+  3 |  2 | t
+  4 |  3 | t
+  5 |  1 | t
+(5 rows)
+
+CREATE TABLE
+ managed
+---------
+ t
+(1 row)
+
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ALTER TABLE
+INSERT 0 1
+COMMIT
+ composite_rename_applied
+--------------------------
+ t
+(1 row)
+
+ a | bb | op
+---+----+----
+ 1 | x  |  1
+ 2 | y  |  1
+(2 rows)
+
+ rows
+------
+    4
+(1 row)
+

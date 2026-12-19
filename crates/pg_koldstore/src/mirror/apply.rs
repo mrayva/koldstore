@@ -313,7 +313,8 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                             stop_after_commit = true;
                         }
                     }
-                    PgOutputMessage::Relation(relation) => {
+                    PgOutputMessage::Relation(mut relation) => {
+                        align_renamed_columns(&mut relation)?;
                         let id = relation.id;
                         relations.insert(id, relation);
                         if let Some(Some(config)) = managed.get_mut(&id) {
@@ -651,6 +652,61 @@ fn read_durable_seq_high_watermark() -> Result<i64, String> {
     .map_err(|error| error.to_string())?
     .unwrap_or(0)
     .max(0))
+}
+
+/// Rewrites a pgoutput relation message's column names to the table's current names when the
+/// message predates a `RENAME COLUMN`.
+///
+/// pgoutput describes a change with the relation as it was when the change was written, while the
+/// applier resolves the primary-key, segment-order and scope columns by their current names (the
+/// catalog and the mirror follow a rename at once). A change written before a rename but applied
+/// after it -- the rename in the same transaction, or committed before the applier caught up --
+/// then named a column the catalog no longer knew, and the applier failed on it again on every run,
+/// stopping mirror capture for the whole database. When every name still exists nothing changes.
+/// Otherwise, if the message has exactly the table's published columns (live, not generated, in the
+/// publication's column list, in attnum order) with the same type in each position, only renames happened and the current names
+/// are taken; any other difference (a column added, dropped or retyped since) is left for the
+/// usual error.
+fn align_renamed_columns(relation: &mut PgOutputRelation) -> Result<(), String> {
+    // The publication names a column list per table (the key and order columns); without one every
+    // column is published.
+    let current = crate::spi::select_one_sql::<String>(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_array(a.attname::text, a.atttypid::bigint) ORDER BY a.attnum), \
+                '[]'::jsonb)::text \
+         FROM pg_catalog.pg_attribute a \
+         LEFT JOIN pg_catalog.pg_publication_rel pr ON pr.prrelid = a.attrelid \
+          AND pr.prpubid = (SELECT oid FROM pg_catalog.pg_publication WHERE pubname = $2) \
+         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
+           AND (pr.prattrs IS NULL OR a.attnum = ANY (pr.prattrs::int2[]))",
+        &[
+            DatumWithOid::from(pgrx::pg_sys::Oid::from(relation.id)),
+            DatumWithOid::from(PUBLICATION_NAME),
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let current: Vec<(String, u32)> =
+        serde_json::from_str(&current).map_err(|error| error.to_string())?;
+    if relation
+        .columns
+        .iter()
+        .all(|column| current.iter().any(|(name, _)| *name == column.name))
+    {
+        return Ok(());
+    }
+    let renames_only = current.len() == relation.columns.len()
+        && current
+            .iter()
+            .zip(&relation.columns)
+            .all(|((_, type_oid), column)| *type_oid == column.type_oid);
+    if renames_only {
+        for ((name, _), column) in current.into_iter().zip(relation.columns.iter_mut()) {
+            column.name = name;
+        }
+    }
+    Ok(())
 }
 
 fn record_applied_lsn(applied_lsn: u64, seq_high_watermark: i64) -> Result<(), String> {
