@@ -64,14 +64,11 @@ impl TableJobLockGuard {
             let limit = std::time::Duration::from_secs(u64::from(limit.unsigned_abs()) + 60);
             return Self::lock_bounded(table_oid, limit);
         }
-        loop {
-            if let Some(guard) = Self::try_lock(table_oid)? {
-                return Ok(guard);
-            }
-            // SAFETY: plain sleep; then honour cancel/terminate requests while waiting.
-            unsafe { pgrx::pg_sys::pg_usleep(5_000) };
-            pgrx::check_for_interrupts();
-        }
+        poll_lock(|| try_lock_table_job(table_oid), None)?;
+        Ok(Self {
+            table_oid,
+            held: true,
+        })
     }
 
     /// Acquires the lock, waiting at most `timeout`, polling instead of blocking.
@@ -87,22 +84,17 @@ impl TableJobLockGuard {
     ///
     /// Returns an error when the lock is still held elsewhere after `timeout`.
     pub fn lock_bounded(table_oid: pgrx::pg_sys::Oid, timeout: std::time::Duration) -> Result<Self, String> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            if let Some(guard) = Self::try_lock(table_oid)? {
-                return Ok(guard);
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(format!(
-                    "table oid {} is busy: a flush or maintenance job has held its job lock for more than {}s; retry",
-                    table_oid.to_u32(),
-                    timeout.as_secs()
-                ));
-            }
-            // SAFETY: plain sleep; then honour cancel/terminate requests while waiting.
-            unsafe { pgrx::pg_sys::pg_usleep(5_000) };
-            pgrx::check_for_interrupts();
+        if poll_lock(|| try_lock_table_job(table_oid), Some(timeout))? {
+            return Ok(Self {
+                table_oid,
+                held: true,
+            });
         }
+        Err(format!(
+            "table oid {} is busy: a flush or maintenance job has held its job lock for more than {}s; retry",
+            table_oid.to_u32(),
+            timeout.as_secs()
+        ))
     }
 
     /// Attempts a non-blocking acquire.
@@ -160,12 +152,6 @@ unsafe extern "C-unwind" fn advisory_unlock_int8(
     unsafe { pgrx::pg_sys::pg_advisory_unlock_int8(call_info) }
 }
 
-unsafe extern "C-unwind" fn advisory_xact_lock_int8(
-    call_info: pgrx::pg_sys::FunctionCallInfo,
-) -> pgrx::pg_sys::Datum {
-    unsafe { pgrx::pg_sys::pg_advisory_xact_lock_int8(call_info) }
-}
-
 unsafe extern "C-unwind" fn advisory_try_xact_lock_int8(
     call_info: pgrx::pg_sys::FunctionCallInfo,
 ) -> pgrx::pg_sys::Datum {
@@ -189,19 +175,56 @@ unsafe extern "C-unwind" fn advisory_try_xact_lock_int8(
 /// connection is already open. The caller must already be inside a transaction;
 /// the lock lasts until that transaction commits.
 ///
+/// Polls the non-blocking variant (see [`poll_lock`]) for at most
+/// [`ENQUEUE_LOCK_TIMEOUT`]: the holder is another enqueue that has not committed yet.
+///
 /// # Errors
 ///
-/// Returns an error when PostgreSQL cannot evaluate the advisory lock.
+/// Returns an error when another transaction still holds the lock after the timeout, or when
+/// PostgreSQL cannot evaluate the advisory lock.
 pub(crate) fn lock_table_job_enqueue(table_oid: pgrx::pg_sys::Oid) -> Result<(), String> {
-    let key = table_job_enqueue_lock_key(table_oid.to_u32());
-    unsafe {
-        pgrx::pg_sys::DirectFunctionCall1Coll(
-            Some(advisory_xact_lock_int8),
-            pgrx::pg_sys::InvalidOid,
-            pgrx::pg_sys::Datum::from(key),
-        );
+    let attempt = || try_lock_table_job_enqueue(table_oid);
+    if poll_lock(attempt, Some(ENQUEUE_LOCK_TIMEOUT))? {
+        return Ok(());
     }
-    Ok(())
+    Err(format!(
+        "table oid {} is busy: another transaction has been enqueuing a flush job for it for more than {}s; retry",
+        table_oid.to_u32(),
+        ENQUEUE_LOCK_TIMEOUT.as_secs()
+    ))
+}
+
+/// Longest a flush enqueue waits for another transaction's enqueue of the same table to commit.
+pub(crate) const ENQUEUE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits for a lock by repeating a non-blocking `attempt` until it succeeds, honouring cancel and
+/// terminate requests between attempts. Returns `Ok(true)` once acquired, `Ok(false)` when
+/// `timeout` passed first (no timeout: waits until acquired or the statement is cancelled).
+///
+/// Never wait in a blocking advisory-lock call made through `DirectFunctionCall`: an error raised
+/// while waiting there (the deadlock detector choosing the waiter, a statement timeout, a cancel)
+/// cannot unwind through that FFI boundary and aborts the server. Polling never enters the lock
+/// manager's wait queue, and interrupts are taken here, outside the call.
+///
+/// # Errors
+///
+/// Returns the error of a failed `attempt`.
+pub(crate) fn poll_lock(
+    mut attempt: impl FnMut() -> Result<bool, String>,
+    timeout: Option<std::time::Duration>,
+) -> Result<bool, String> {
+    let started = std::time::Instant::now();
+    loop {
+        if attempt()? {
+            return Ok(true);
+        }
+        if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
+            return Ok(false);
+        }
+        // SAFETY: plain sleep; then honour cancel/terminate requests while waiting.
+        unsafe { pgrx::pg_sys::pg_usleep(5_000) };
+        pgrx::check_for_interrupts();
+    }
 }
 
 /// Attempts the flush-enqueue lock without waiting.

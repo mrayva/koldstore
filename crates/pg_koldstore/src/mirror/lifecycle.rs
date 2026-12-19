@@ -70,9 +70,9 @@ pub(crate) fn prepare_capture() -> Result<(), String> {
     // Native advisory locking and slot discovery avoid SPI assigning the
     // parent transaction an XID before the autonomous worker finds its
     // consistent point.
-    native_slot_provision_lock(database_oid, true);
+    native_slot_provision_lock(database_oid, true)?;
     let prepared = prepare_slot_locked(database_oid, &slot);
-    native_slot_provision_lock(database_oid, false);
+    native_slot_provision_lock(database_oid, false)?;
     prepared?;
     // Held until manage_table commits. Cleanup takes the same lock, preventing
     // it from removing infrastructure between slot preparation and catalog
@@ -152,10 +152,10 @@ pub(crate) fn native_slot_confirmed_flush_cstr(slot: &std::ffi::CStr) -> Option<
     Some(unsafe { (*ptr).data.confirmed_flush })
 }
 
-unsafe extern "C-unwind" fn advisory_lock_int4(
+unsafe extern "C-unwind" fn advisory_try_lock_int4(
     call_info: pgrx::pg_sys::FunctionCallInfo,
 ) -> pgrx::pg_sys::Datum {
-    unsafe { pgrx::pg_sys::pg_advisory_lock_int4(call_info) }
+    unsafe { pgrx::pg_sys::pg_try_advisory_lock_int4(call_info) }
 }
 
 unsafe extern "C-unwind" fn advisory_unlock_int4(
@@ -164,20 +164,29 @@ unsafe extern "C-unwind" fn advisory_unlock_int4(
     unsafe { pgrx::pg_sys::pg_advisory_unlock_int4(call_info) }
 }
 
-fn native_slot_provision_lock(database_oid: u32, acquire: bool) {
-    let function = if acquire {
-        advisory_lock_int4
-    } else {
-        advisory_unlock_int4
-    };
-    unsafe {
+type AdvisoryFunction =
+    unsafe extern "C-unwind" fn(pgrx::pg_sys::FunctionCallInfo) -> pgrx::pg_sys::Datum;
+
+/// Takes (`acquire`) or releases the session lock that serializes slot provisioning in a
+/// database. Taking it polls the non-blocking variant (see [`crate::sql::job_lock::poll_lock`]):
+/// slot creation waits for running transactions, so the holder may keep it a while, and an error
+/// raised inside a blocking wait in `DirectFunctionCall` (a cancel, a timeout, a deadlock) aborts
+/// the server.
+fn native_slot_provision_lock(database_oid: u32, acquire: bool) -> Result<(), String> {
+    let call = |function: AdvisoryFunction| unsafe {
         pgrx::pg_sys::DirectFunctionCall2Coll(
             Some(function),
             pgrx::pg_sys::InvalidOid,
             pgrx::pg_sys::Datum::from(SLOT_PROVISION_LOCK_NAMESPACE),
             pgrx::pg_sys::Datum::from(database_oid as i32),
-        );
+        )
+    };
+    if !acquire {
+        call(advisory_unlock_int4);
+        return Ok(());
     }
+    crate::sql::job_lock::poll_lock(|| Ok(call(advisory_try_lock_int4).value() != 0), None)?;
+    Ok(())
 }
 
 /// Publishes one managed table for WAL capture and schedules maintenance.
