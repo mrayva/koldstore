@@ -280,6 +280,14 @@ unsafe fn hot_row_from_slot(
         ));
     }
 
+    // The slot yields columns in table order; a key declared in another order (`PRIMARY KEY (b, a)`)
+    // must still compare equal to the cold and mirror identities, which use key order.
+    pk_pairs.sort_by_key(|(column, _)| {
+        pk_columns
+            .iter()
+            .position(|pk| pk.as_str() == column.as_str())
+            .unwrap_or(usize::MAX)
+    });
     let pk = LogicalPk::new(pk_pairs).map_err(|error| error.to_string())?;
     let seq = SeqId::new(HOT_SEQ_SENTINEL).map_err(|error| error.to_string())?;
     Ok(HotRow {

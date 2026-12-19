@@ -1,0 +1,65 @@
+CREATE TABLE
+INSERT 0 1200
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+SET
+UPDATE 3
+RESET
+ fenced
+--------
+ t
+(1 row)
+
+DELETE 3
+ all_rows | updates
+----------+---------
+     1200 |       3
+(1 row)
+
+ tenant_3
+----------
+      400
+(1 row)
+
+ id  | tenant | v
+-----+--------+---
+ 590 |      3 | 1
+(1 row)
+
+ id  | tenant | v
+-----+--------+---
+ 590 |      3 | 1
+(1 row)
+
+ tenant | id | v
+--------+----+---
+      1 |  3 | 1
+      1 |  6 | 0
+      1 |  9 | 0
+(3 rows)
+
+ tenant | id  | v
+--------+-----+---
+      2 | 586 | 0
+      2 | 589 | 0
+      2 | 592 | 0
+(3 rows)
+
+ distinct_keys
+---------------
+          1200
+(1 row)
+
