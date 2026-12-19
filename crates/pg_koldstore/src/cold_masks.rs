@@ -202,6 +202,49 @@ unsafe fn mark_with_latest_snapshot(ids: &[i64]) -> Result<(), String> {
     }
 }
 
+/// Renames primary-key columns inside the stored keys of `table_oid` after `ALTER TABLE ... RENAME
+/// COLUMN`, in the renaming transaction. Masks and re-inserted-key records store a key as a jsonb
+/// object by column name, which the readers resolve against the current key columns: a key still
+/// under the old name made every read of the table fail until a flush cleared the masks. `renamed`
+/// is `(old name, new name)` per renamed key column; all are applied at once, so swapped names work.
+pub(crate) fn rename_key_columns(
+    table_oid: pg_sys::Oid,
+    renamed: &[(String, String)],
+) -> Result<(), String> {
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    let old_names = renamed
+        .iter()
+        .map(|(old, _)| old.clone())
+        .collect::<Vec<_>>();
+    let new_names = renamed
+        .iter()
+        .map(|(_, new)| new.clone())
+        .collect::<Vec<_>>();
+    let mut tables = vec!["koldstore.reinserted_keys"];
+    if table_exists() {
+        tables.push("koldstore.pending_cold_masks");
+    }
+    for table in tables {
+        let sql = format!(
+            "UPDATE {table} SET key = ( \
+               SELECT jsonb_object_agg(coalesce(m.new_name, e.k), e.v) \
+               FROM jsonb_each(key) AS e(k, v) \
+               LEFT JOIN unnest($2::text[], $3::text[]) AS m(old_name, new_name) ON m.old_name = e.k) \
+             WHERE table_oid = $1 AND key ?| $2::text[]"
+        );
+        let args = [
+            DatumWithOid::from(table_oid),
+            DatumWithOid::from(old_names.clone()),
+            DatumWithOid::from(new_names.clone()),
+        ];
+        crate::catalog::owner::with_extension_owner(|| pgrx::Spi::run_with_args(&sql, &args))?
+            .map_err(|error| format!("rename key columns in {table}: {error}"))?;
+    }
+    Ok(())
+}
+
 /// Deletes every mask of `table_oid` (its cold data or the table itself is going away).
 pub(crate) fn forget_table(table_oid: pg_sys::Oid) -> Result<(), String> {
     if !table_exists() {

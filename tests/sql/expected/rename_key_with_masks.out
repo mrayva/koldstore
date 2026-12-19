@@ -1,0 +1,111 @@
+CREATE TABLE
+INSERT 0 50
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+UPDATE 1
+ deleted_7
+-----------
+ true
+(1 row)
+
+ updated_8
+-----------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+INSERT 0 1
+    key
+-----------
+ {"id": 7}
+ {"id": 8}
+(2 rows)
+
+    key
+-----------
+ {"id": 7}
+(1 row)
+
+BEGIN
+ALTER TABLE
+ROLLBACK
+    key
+-----------
+ {"id": 7}
+ {"id": 8}
+(2 rows)
+
+ALTER TABLE
+     key
+--------------
+ {"ident": 7}
+ {"ident": 8}
+(2 rows)
+
+     key
+--------------
+ {"ident": 7}
+(1 row)
+
+ rows | total
+------+-------
+   50 |  2760
+(1 row)
+
+ ident |  v
+-------+-----
+     6 |   6
+     7 | 700
+     8 | 800
+     9 |   9
+(4 rows)
+
+UPDATE 1
+CREATE TABLE
+INSERT 0 30
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ deleted_3
+-----------
+ true
+(1 row)
+
+BEGIN
+ALTER TABLE
+ALTER TABLE
+COMMIT
+        key
+-------------------
+ {"x": 3, "y": 30}
+(1 row)
+
+ rows | row_3
+------+-------
+   29 |     0
+(1 row)
+

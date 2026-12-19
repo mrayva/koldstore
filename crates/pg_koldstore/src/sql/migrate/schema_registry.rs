@@ -167,6 +167,20 @@ fn refresh_active_schema_if_changed_as_owner(
     unsafe {
         pgrx::pg_sys::CommandCounterIncrement();
     }
+    // Stored keys (cold masks, re-inserted keys) name their columns: follow a key-column rename.
+    let renamed_key_columns = active
+        .primary_key
+        .iter()
+        .filter_map(|old| {
+            catalog
+                .primary_key
+                .columns
+                .iter()
+                .find(|current| current.column_id == old.column_id && current.name != old.name)
+                .map(|current| (old.name.clone(), current.name.clone()))
+        })
+        .collect::<Vec<_>>();
+    crate::cold_masks::rename_key_columns(table_oid, &renamed_key_columns)?;
     sync_runtime_artifacts_after_schema_refresh(table_oid, &active, &catalog, &primary_key_shape)?;
     crate::catalog::cache::invalidate_table_globally(table_oid);
     crate::spi::invalidate_all_prepared_plans();
