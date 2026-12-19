@@ -1,0 +1,45 @@
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+INSERT 0 20000
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+ANALYZE
+                           query                           | estimate | actual
+-----------------------------------------------------------+----------+--------
+ SELECT * FROM sqlreg.est                                  |    20001 |  20000
+ SELECT * FROM sqlreg.est WHERE id < 2000                  |     2000 |   1999
+ SELECT * FROM sqlreg.est WHERE n > 15000                  |     5001 |   5000
+ SELECT * FROM sqlreg.est WHERE n BETWEEN 100 AND 199      |      100 |    100
+ SELECT * FROM sqlreg.est WHERE n > 50000                  |        1 |      0
+ SELECT * FROM sqlreg.est WHERE ts < '<TS>' |     4320 |   4319
+ SELECT * FROM sqlreg.est WHERE cat = 7                    |      101 |    400
+ SELECT * FROM sqlreg.est WHERE cat > 7                    |     6668 |  16800
+ SELECT * FROM sqlreg.est WHERE id = 5                     |        1 |      1
+(9 rows)
+
+INSERT 0 2000
+ANALYZE
+                           query                           | actual | estimate_close
+-----------------------------------------------------------+--------+----------------
+ SELECT * FROM sqlreg.est WHERE ts < '<TS>' |   4319 | t
+ SELECT * FROM sqlreg.est WHERE n > 21000                  |   1000 | t
+ SELECT * FROM sqlreg.est WHERE n BETWEEN 5000 AND 5099    |    100 | t
+ SELECT * FROM sqlreg.est                                  |  22000 | t
+(4 rows)
+

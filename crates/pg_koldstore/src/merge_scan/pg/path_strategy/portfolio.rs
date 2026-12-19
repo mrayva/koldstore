@@ -51,8 +51,9 @@ pub(crate) struct PortfolioInstallArgs {
     pub exact_full_primary_key_equality: bool,
     /// Published cold segment count for costing.
     pub segment_count: usize,
-    /// Sum of `row_count` across active cold segments, for the row estimate
-    /// (upstream #124). `0.0` when there is no cold data yet.
+    /// Cold rows the scan's `WHERE` clauses may match, for the row estimate
+    /// (upstream #124): the active cold row total scaled by the clauses' selectivity
+    /// without column statistics. `0.0` when there is no cold data yet.
     pub cold_row_count: f64,
     /// Single-scope key; default `""`.
     pub scope_key: String,
@@ -278,13 +279,10 @@ unsafe fn add_custom_wrapper(args: CustomWrapperArgs<'_>) {
     // against a unique/PK column, already ~1) is correct as-is -- adding cold_row_count
     // here would wrongly inflate a point lookup by however much cold data exists.
     // Every other strategy is a broader scan that can genuinely return cold matches
-    // too, so fold the active cold row count in -- unscaled by selectivity, matching
-    // this scan's own cost model, which already charges a flat per-segment cost
-    // rather than a selectivity-reduced one (see `general_merge_total_cost`): both
-    // assume "may need to touch every active segment," not "will see only a filtered
-    // slice of it." Flagged, not solved, by upstream #124: without per-column cold
-    // statistics (Parquet-side histograms, not just row totals) there is no principled
-    // way to do better than this worst-case-sized estimate yet.
+    // too, so fold in the cold rows the `WHERE` clauses may match (the cold total
+    // scaled by a statistics-free selectivity, see `cold_selectivity`). The cost model
+    // still charges a flat per-segment cost (`general_merge_total_cost`): reading a
+    // segment costs the same however few of its rows match.
     let row_estimate = match strategy {
         KoldPathStrategy::ExactPrimaryKey => (*hot_child).rows,
         _ => pg_sys::clamp_row_est((*hot_child).rows + cold_row_count),

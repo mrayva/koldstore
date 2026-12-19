@@ -20,6 +20,7 @@ use pgrx::pg_sys;
 mod cold;
 pub(crate) use cold::read_clean_rows_of_segments;
 mod cold_frontier;
+mod cold_selectivity;
 mod emit;
 mod execute;
 mod hot;
@@ -329,6 +330,7 @@ pub fn register_custom_scan_hooks() {
         pg_sys::RegisterCustomScanMethods(&raw const SCAN_METHODS);
         PREVIOUS_SET_REL_PATHLIST_HOOK = pg_sys::set_rel_pathlist_hook;
         pg_sys::set_rel_pathlist_hook = Some(set_rel_pathlist);
+        cold_selectivity::install_stats_hooks();
         pg_sys::RegisterXactCallback(Some(merge_scan_xact_callback), std::ptr::null_mut());
         pg_sys::RegisterSubXactCallback(Some(merge_scan_subxact_callback), std::ptr::null_mut());
     }
@@ -563,6 +565,15 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
     let actual_clauses = pg_sys::extract_actual_clauses((*rel).baserestrictinfo, false);
     let exact_full_primary_key_equality =
         qual::quals_cover_primary_key(rti, actual_clauses, &primary_key_attnums);
+    // The cold rows the `WHERE` clauses may match (`cold_selectivity`): open ranges against
+    // the cold min/max bounds, other clauses without the hot heap's column statistics.
+    let cold_row_count = cold_selectivity::estimated_cold_matches(
+        root,
+        rel,
+        table_oid,
+        known_manifest.map(|(_, generation)| generation),
+        cold_row_count,
+    );
 
     // Strategy selection and CustomPath portfolio live in `path_strategy`.
     install_path_portfolio(

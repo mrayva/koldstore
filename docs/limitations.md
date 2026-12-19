@@ -303,19 +303,25 @@ API privilege hardening is tracked in
 [#120](https://github.com/kalamdb/koldstore/issues/120).
 
 Planner cardinality and cost estimates are also a preview limitation, mostly
-addressed. `KoldMergeScan`'s own row estimate adds the active cold row total
+addressed. `KoldMergeScan`'s own row estimate adds the cold rows the filter may match
 to the hot child's estimate for broad scans (the strategies other than an
 exact primary-key equality lookup, which correctly stays a ~1-row point
 estimate regardless of how much cold data exists) -- `EXPLAIN`, anything
 costed directly on top of the scan (a `LIMIT`, a non-join aggregate, a
 `Sort`), **and join-order sizing** (a managed table's `RelOptInfo.rows`,
 which `calc_joinrel_size_estimate` reads when it takes part in a join) now
-all see a realistic total instead of hot-only. Not yet addressed: the
-addition is not reduced by `WHERE`-clause selectivity (koldstore has no
-cold-side column statistics to estimate that with, only row totals), so a
-highly selective filter over a broad-scan strategy still estimates as if it
-might match everything cold. Tracked in
-[#124](https://github.com/kalamdb/koldstore/issues/124).
+all see a realistic total instead of hot-only. The cold addition is scaled
+by the `WHERE` clause's selectivity: an open range (`<`, `<=`, `>`, `>=`,
+`BETWEEN` against a constant) on an integer, date, timestamp or numeric column
+that has cold min/max bounds (the primary key and indexed columns) is
+interpolated between those bounds, assuming evenly spread values; every other
+clause gets PostgreSQL's no-statistics default (an equality 0.5%, an open range
+a third). The hot heap's statistics are deliberately not used for the cold
+side, since hot rows are usually the recent ones. Still estimated roughly:
+equality and `IN` on cold data (no cold distinct counts), skewed cold
+distributions, non-indexed columns, and generic plans whose bounds are
+parameters
+([#124](https://github.com/kalamdb/koldstore/issues/124)).
 
 ## Exporting with `pg_duckdb`
 
