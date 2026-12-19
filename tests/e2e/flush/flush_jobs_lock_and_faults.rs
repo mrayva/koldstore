@@ -276,30 +276,6 @@ fn max_interval_overlap(intervals: &[FlushJobInterval]) -> usize {
     max_active
 }
 
-async fn count_advisory_waiters(client: &Client, key: i64) -> Result<i64> {
-    // Single-bigint advisory keys split into (classid, objid) = (hi32, lo32).
-    // Filter by database: pg_locks is cluster-wide and table OIDs collide across
-    // pooled worker DBs.
-    let classid = ((key as u64) >> 32) as i64;
-    let objid = (key as u32) as i64;
-    Ok(client
-        .query_one(
-            r#"
-            SELECT count(*)::bigint
-            FROM pg_catalog.pg_locks
-            WHERE locktype = 'advisory'
-              AND database = (SELECT oid FROM pg_catalog.pg_database
-                              WHERE datname = current_database())
-              AND classid::bigint = $1
-              AND objid::bigint = $2
-              AND granted = false
-            "#,
-            &[&classid, &objid],
-        )
-        .await?
-        .get(0))
-}
-
 async fn count_advisory_holders(client: &Client, key: i64) -> Result<i64> {
     let classid = ((key as u64) >> 32) as i64;
     let objid = (key as u32) as i64;
@@ -445,11 +421,13 @@ async fn drop_table_during_flush_after_manifest_publish() -> Result<()> {
             Ok(())
         });
 
-        // DROP should block on the table-job lock until flush exits.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // DROP waits for the table-job lock until flush exits. It polls (a blocking wait could be
+        // picked by the deadlock detector inside an FFI call and abort the server), so it does not
+        // show as a lock waiter: the flush is held at the barrier, so DROP must still be running.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
-            count_advisory_waiters(&db.client, lock_key).await? >= 1 || drop_handle.is_finished(),
-            "DROP should wait on the table-job lock (or finish if flush already exited)"
+            !drop_handle.is_finished(),
+            "DROP should wait for the flush to release the table-job lock"
         );
 
         barrier_unlock(&coordinator).await?;

@@ -81,17 +81,19 @@ pub(super) fn drop_captured_mirrors(mirrors: &[QualifiedTableName]) {
 fn cleanup_one_managed_table_before_drop(
     table_oid: pg_sys::Oid,
 ) -> Result<Option<QualifiedTableName>, String> {
-    // Cancel first so a concurrent flush can stop at its next pass check, then
-    // wait for the same advisory lock flush holds for the whole statement. That
-    // serializes DROP cleanup after flush releases relation locks — no deadlock
-    // between DROP AccessExclusive and flush AccessShare on heap/mirror.
+    // Wait for the advisory lock a flush holds for its whole run, which serializes DROP cleanup
+    // after the flush releases its relation locks (no deadlock between DROP's AccessExclusive and
+    // the flush's AccessShare on heap/mirror). Only then cancel the table's jobs: the cancel
+    // updates the running job's row, which the flush updates as it finishes, so cancelling first
+    // left DROP waiting for the flush while the flush waited for DROP (the cancel is not
+    // committed, so the flush could not see it anyway).
+    let _table_lock = crate::sql::job_lock::TableJobLockGuard::lock(table_oid)?;
     let cancelled = crate::sql::flush::jobs::cancel_jobs_for_drop(table_oid)?;
     pgrx::log!(
         "koldstore drop: oid={} cancelled_or_signalled_jobs={}",
         table_oid.to_u32(),
         cancelled
     );
-    let _table_lock = crate::sql::job_lock::TableJobLockGuard::lock(table_oid)?;
 
     let relation = crate::catalog::resolve::relation_context(table_oid)?;
     let storage = crate::catalog::resolve::active_flush_storage_context(table_oid)?;

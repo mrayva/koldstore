@@ -46,17 +46,32 @@ pub struct TableJobLockGuard {
 }
 
 impl TableJobLockGuard {
-    /// Blocks until the session lock is acquired.
+    /// Waits until the session lock is acquired, polling (see [`Self::lock_bounded`]) for at most
+    /// the longest a flush attempt may run (`koldstore.flush_job_max_runtime_seconds`) plus a
+    /// minute; without that limit, until the statement is cancelled.
+    ///
+    /// Never a blocking advisory-lock call: when the deadlock detector chose the waiter (DROP TABLE
+    /// waited here while a flush needed the job row DROP had just updated), the error was raised
+    /// inside `DirectFunctionCall` and aborted the server.
     ///
     /// # Errors
     ///
-    /// Returns an error when PostgreSQL cannot evaluate the advisory lock query.
+    /// Returns an error when the lock is still held elsewhere after the limit, or when PostgreSQL
+    /// cannot evaluate the advisory lock query.
     pub fn lock(table_oid: pgrx::pg_sys::Oid) -> Result<Self, String> {
-        lock_table_job(table_oid)?;
-        Ok(Self {
-            table_oid,
-            held: true,
-        })
+        let limit = crate::guc::flush_job_max_runtime_seconds();
+        if limit > 0 {
+            let limit = std::time::Duration::from_secs(u64::from(limit.unsigned_abs()) + 60);
+            return Self::lock_bounded(table_oid, limit);
+        }
+        loop {
+            if let Some(guard) = Self::try_lock(table_oid)? {
+                return Ok(guard);
+            }
+            // SAFETY: plain sleep; then honour cancel/terminate requests while waiting.
+            unsafe { pgrx::pg_sys::pg_usleep(5_000) };
+            pgrx::check_for_interrupts();
+        }
     }
 
     /// Acquires the lock, waiting at most `timeout`, polling instead of blocking.
@@ -131,12 +146,6 @@ impl Drop for TableJobLockGuard {
     fn drop(&mut self) {
         self.release();
     }
-}
-
-unsafe extern "C-unwind" fn advisory_lock_int8(
-    call_info: pgrx::pg_sys::FunctionCallInfo,
-) -> pgrx::pg_sys::Datum {
-    unsafe { pgrx::pg_sys::pg_advisory_lock_int8(call_info) }
 }
 
 unsafe extern "C-unwind" fn advisory_try_lock_int8(
@@ -217,29 +226,6 @@ pub(crate) fn try_lock_table_job_enqueue(table_oid: pgrx::pg_sys::Oid) -> Result
         )
     };
     Ok(datum.value() != 0)
-}
-
-/// Takes a session-scoped lock for flush/migration work on one table.
-///
-/// Blocks until the lock is available. Used by `manage_table` / DROP cleanup
-/// and by flush after a successful try-lock (re-entrant). Manual `flush_table`
-/// fail-fasts via [`try_lock_table_job`] instead of waiting here.
-///
-/// Prefer [`TableJobLockGuard`] so unlock cannot be skipped on error paths.
-///
-/// # Errors
-///
-/// Returns an error when PostgreSQL cannot evaluate the advisory lock query.
-pub fn lock_table_job(table_oid: pgrx::pg_sys::Oid) -> Result<(), String> {
-    let key = table_job_advisory_lock_key(table_oid.to_u32());
-    unsafe {
-        pgrx::pg_sys::DirectFunctionCall1Coll(
-            Some(advisory_lock_int8),
-            pgrx::pg_sys::InvalidOid,
-            pgrx::pg_sys::Datum::from(key),
-        );
-    }
-    Ok(())
 }
 
 /// Attempts a non-blocking session table job lock.
