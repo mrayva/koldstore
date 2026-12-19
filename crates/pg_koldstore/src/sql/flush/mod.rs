@@ -94,6 +94,16 @@ fn recover_segments_pg_impl(table_oid: pgrx::pg_sys::Oid, dry_run: bool) -> Resu
     };
     use pgrx::datum::DatumWithOid;
 
+    // A flush or compaction uploads its segment objects before their catalog rows commit, so an
+    // object listed here mid-flush is not yet referenced by any visible row and would be planned for
+    // quarantine -- a live segment, once that flush activates it. Those jobs hold the table's job
+    // lock for their whole attempt; holding it here makes recovery wait for them to finish.
+    let _lock = crate::sql::job_lock::TableJobLockGuard::lock_bounded(
+        table_oid,
+        std::time::Duration::from_secs(60),
+    )
+    .map_err(|error| format!("a flush or compaction is still running for this table: {error}"))?;
+
     let relation = crate::catalog::resolve::relation_context(table_oid)?;
     let storage = crate::catalog::resolve::active_flush_storage_context(table_oid)?;
     let client = crate::object_store::open_managed_object_store_client(

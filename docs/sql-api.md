@@ -785,6 +785,11 @@ rows, plans recovery actions for them, and applies the plan unless
 are preserved so crash-before-manifest-publish recovery does not delete Parquet
 that merge scan still needs.
 
+It first takes the table's job lock, waiting up to 60 seconds for a running
+flush or compaction to finish (and failing if one is still running): those
+upload segment objects before their catalog rows commit, so mid-flush objects
+would otherwise look orphaned and be quarantined.
+
 **Returns:** `bigint` — number of recovery actions planned (orphan objects
 found). With `dry_run => true`, the count is still returned and no objects are
 changed.
