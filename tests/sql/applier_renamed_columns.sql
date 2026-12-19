@@ -55,3 +55,20 @@ COMMIT;
 SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS composite_rename_applied;
 SELECT a, bb, op FROM koldstore.sqlreg_arc2__cl ORDER BY a;
 SELECT count(*) AS rows FROM sqlreg.arc;
+
+-- Two key columns swap names after an insert in the same transaction: every old name still exists,
+-- on the other column, so names must be compared by position.
+CREATE TABLE sqlreg.arc3 (a int, b int, v int, PRIMARY KEY (a, b));
+SELECT koldstore.manage_table(
+  table_name => 'sqlreg.arc3'::regclass, storage => 'sqlreg_fs', hot_row_limit => 5,
+  min_flush_rows => 1, max_rows_per_file => 1000, migration_order_by => 'a', auto_flush => false
+) IS NOT NULL AS managed;
+BEGIN;
+INSERT INTO sqlreg.arc3 VALUES (1, 10, 1);
+ALTER TABLE sqlreg.arc3 RENAME COLUMN a TO tmp;
+ALTER TABLE sqlreg.arc3 RENAME COLUMN b TO a;
+ALTER TABLE sqlreg.arc3 RENAME COLUMN tmp TO b;
+INSERT INTO sqlreg.arc3 (b, a, v) VALUES (2, 20, 2);
+COMMIT;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS swap_applied;
+SELECT b, a, op FROM koldstore.sqlreg_arc3__cl ORDER BY b;

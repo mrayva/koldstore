@@ -74,3 +74,27 @@ COMMIT
     4
 (1 row)
 
+CREATE TABLE
+ managed
+---------
+ t
+(1 row)
+
+BEGIN
+INSERT 0 1
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+INSERT 0 1
+COMMIT
+ swap_applied
+--------------
+ t
+(1 row)
+
+ b | a  | op
+---+----+----
+ 1 | 10 |  1
+ 2 | 20 |  1
+(2 rows)
+

@@ -45,7 +45,9 @@ const SQL_PHYSICAL_NAMES_ALL: &str = r#"COALESCE((
           AND historical_schema.version = cs.schema_version
     ), '{}'::jsonb)"#;
 
-/// Like [`SQL_PHYSICAL_NAMES_ALL`] but filtered to requested column ids in `$2`.
+/// Like [`SQL_PHYSICAL_NAMES_ALL`] but filtered to requested column ids in `$2`. An empty request
+/// means every column: callers that read whole segments (`changes_since`, peer pruning) pass none,
+/// and without the names a segment written before a key-column rename could not be read.
 const SQL_PHYSICAL_NAMES_REQUESTED: &str = r#"COALESCE((
                   SELECT jsonb_object_agg(
                       (column_value->>'column_id'),
@@ -55,10 +57,11 @@ const SQL_PHYSICAL_NAMES_REQUESTED: &str = r#"COALESCE((
                   CROSS JOIN LATERAL jsonb_array_elements(historical_schema.columns) column_value
                   WHERE historical_schema.table_oid = cs.table_oid
                     AND historical_schema.version = cs.schema_version
-                    AND (column_value->>'column_id')::smallint IN (
+                    AND (pg_catalog.jsonb_array_length($2::jsonb) = 0
+                         OR (column_value->>'column_id')::smallint IN (
                         SELECT value::smallint
                         FROM pg_catalog.jsonb_array_elements_text($2::jsonb) AS requested(value)
-                    )
+                    ))
               ), '{}'::jsonb)"#;
 
 /// Builds a relation name lookup by PostgreSQL OID.

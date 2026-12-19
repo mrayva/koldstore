@@ -79,15 +79,6 @@ struct ManagedRelation {
 }
 
 impl ManagedRelation {
-    fn invalidate_plans(&mut self) {
-        self.pk_type_names = None;
-        self.pk_indexes = None;
-        self.pk_type_oids = None;
-        self.upsert_sql = None;
-        self.update_sql = None;
-        self.delete_sql = None;
-    }
-
     fn include_order_key(&self) -> bool {
         self.order_column.is_some()
     }
@@ -241,6 +232,7 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
     let mut relations = HashMap::<u32, PgOutputRelation>::new();
     let mut managed = HashMap::<u32, Option<ManagedRelation>>::new();
     let mut type_names = HashMap::<(u32, i32), String>::new();
+    let mut names_read = HashMap::<u32, Option<Vec<(String, u32)>>>::new();
     let mut transaction_lsn = None::<u64>;
     let mut skipping_transaction = false;
     let mut skipping_flush_origin = false;
@@ -314,12 +306,13 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                         }
                     }
                     PgOutputMessage::Relation(mut relation) => {
-                        align_renamed_columns(&mut relation)?;
+                        // Rows already batched were decoded with the relation this replaces.
+                        flush_batch(&mut batch, &relations, &mut managed, &mut type_names)?;
                         let id = relation.id;
+                        // Reloaded on the next change, with the names as they stand now.
+                        managed.remove(&id);
+                        names_read.insert(id, align_renamed_columns(&mut relation)?);
                         relations.insert(id, relation);
-                        if let Some(Some(config)) = managed.get_mut(&id) {
-                            config.invalidate_plans();
-                        }
                     }
                     PgOutputMessage::Insert { relation_id, new } => {
                         if skipping_transaction || skipping_flush_origin {
@@ -407,6 +400,7 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
         if transaction_lsn.is_some() {
             return Err("pgoutput stream ended before COMMIT".to_string());
         }
+        verify_names_unchanged(&names_read)?;
         crate::cold_masks::mark_applied(&committed_xids)?;
         if request.acknowledge_durable_checkpoint {
             if let Some(end_lsn) = applied_end_lsn {
@@ -662,12 +656,40 @@ fn read_durable_seq_high_watermark() -> Result<i64, String> {
 /// catalog and the mirror follow a rename at once). A change written before a rename but applied
 /// after it -- the rename in the same transaction, or committed before the applier caught up --
 /// then named a column the catalog no longer knew, and the applier failed on it again on every run,
-/// stopping mirror capture for the whole database. When every name still exists nothing changes.
-/// Otherwise, if the message has exactly the table's published columns (live, not generated, in the
+/// stopping mirror capture for the whole database. When the names match position by position
+/// nothing changes. Otherwise, if the message has exactly the table's published columns (live, not generated, in the
 /// publication's column list, in attnum order) with the same type in each position, only renames happened and the current names
 /// are taken; any other difference (a column added, dropped or retyped since) is left for the
 /// usual error.
-fn align_renamed_columns(relation: &mut PgOutputRelation) -> Result<(), String> {
+fn align_renamed_columns(
+    relation: &mut PgOutputRelation,
+) -> Result<Option<Vec<(String, u32)>>, String> {
+    let Some(current) = published_columns(relation.id)? else {
+        return Ok(None);
+    };
+    // Compared position by position: after two columns swap names every old name still exists, on
+    // the other column.
+    let unchanged = current.len() == relation.columns.len()
+        && current
+            .iter()
+            .zip(&relation.columns)
+            .all(|((name, _), column)| *name == column.name);
+    let renames_only = current.len() == relation.columns.len()
+        && current
+            .iter()
+            .zip(&relation.columns)
+            .all(|((_, type_oid), column)| *type_oid == column.type_oid);
+    if !unchanged && renames_only {
+        for ((name, _), column) in current.iter().zip(relation.columns.iter_mut()) {
+            column.name = name.clone();
+        }
+    }
+    Ok(Some(current))
+}
+
+/// The table's published columns (live, not generated, in the publication's column list) as
+/// (name, type oid) in attnum order; `None` when the table no longer exists.
+fn published_columns(relation_id: u32) -> Result<Option<Vec<(String, u32)>>, String> {
     // The publication names a column list per table (the key and order columns); without one every
     // column is published.
     let current = crate::spi::select_one_sql::<String>(
@@ -679,31 +701,33 @@ fn align_renamed_columns(relation: &mut PgOutputRelation) -> Result<(), String> 
          WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
            AND (pr.prattrs IS NULL OR a.attnum = ANY (pr.prattrs::int2[]))",
         &[
-            DatumWithOid::from(pgrx::pg_sys::Oid::from(relation.id)),
+            DatumWithOid::from(pgrx::pg_sys::Oid::from(relation_id)),
             DatumWithOid::from(PUBLICATION_NAME),
         ],
     )
     .map_err(|error| error.to_string())?;
-    let Some(current) = current else {
-        return Ok(());
-    };
-    let current: Vec<(String, u32)> =
-        serde_json::from_str(&current).map_err(|error| error.to_string())?;
-    if relation
-        .columns
-        .iter()
-        .all(|column| current.iter().any(|(name, _)| *name == column.name))
-    {
-        return Ok(());
-    }
-    let renames_only = current.len() == relation.columns.len()
-        && current
-            .iter()
-            .zip(&relation.columns)
-            .all(|((_, type_oid), column)| *type_oid == column.type_oid);
-    if renames_only {
-        for ((name, _), column) in current.into_iter().zip(relation.columns.iter_mut()) {
-            column.name = name;
+    current
+        .map(|current| serde_json::from_str(&current).map_err(|error| error.to_string()))
+        .transpose()
+}
+
+/// Fails the apply when a column of a table it read names for was renamed since: the rename was
+/// still open when the names were read, and the mirror statements, planned by name after it
+/// committed, may have put values in the column that took the name (after two key columns swapped
+/// names, a delete reached the mirror with its two values exchanged). Taking a lock up front instead
+/// deadlocks with the rename, which also rewrites rows the applier writes (pending masks). The
+/// mirror writes hold the mirror's lock to the end of the apply, so a rename cannot land after this
+/// check; the retry reads the new names.
+fn verify_names_unchanged(read: &HashMap<u32, Option<Vec<(String, u32)>>>) -> Result<(), String> {
+    for (relation_id, names) in read {
+        let Some(names) = names else {
+            continue;
+        };
+        if published_columns(*relation_id)?.is_some_and(|current| current != *names) {
+            return Err(format!(
+                "columns of relation {relation_id} were renamed while the applier was writing its \
+                 mirror; the apply is retried with the new names"
+            ));
         }
     }
     Ok(())

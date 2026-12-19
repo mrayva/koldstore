@@ -1959,6 +1959,9 @@ fn physical_name_for_segment(
     .map(str::to_string))
 }
 
+// Both remaps take every renamed value out before putting any back: renaming one column at a time
+// let a rename onto a name another column still had in the segment (two key columns swapping names,
+// `a` -> `b` and `b` -> `a`) overwrite that column's value, and the second rename then found nothing.
 fn remap_json_to_logical_names(
     value: &mut serde_json::Value,
     physical_names: &[(ColumnRef, String)],
@@ -1966,14 +1969,16 @@ fn remap_json_to_logical_names(
     let Some(object) = value.as_object_mut() else {
         return;
     };
-    for (column, physical_name) in physical_names {
-        if physical_name == &column.name {
-            continue;
-        }
-        if let Some(value) = object.remove(physical_name) {
-            object.insert(column.name.clone(), value);
-        }
-    }
+    let moved = physical_names
+        .iter()
+        .filter(|(column, physical_name)| *physical_name != column.name)
+        .filter_map(|(column, physical_name)| {
+            object
+                .remove(physical_name)
+                .map(|value| (column.name.clone(), value))
+        })
+        .collect::<Vec<_>>();
+    object.extend(moved);
 }
 
 fn remap_row_to_logical_names(
@@ -1981,14 +1986,16 @@ fn remap_row_to_logical_names(
     physical_names: &[(ColumnRef, String)],
 ) {
     let cells = image.cells_mut();
-    for (column, physical_name) in physical_names {
-        if physical_name == &column.name {
-            continue;
-        }
-        if let Some(value) = cells.remove(physical_name) {
-            cells.insert(column.name.clone(), value);
-        }
-    }
+    let moved = physical_names
+        .iter()
+        .filter(|(column, physical_name)| *physical_name != column.name)
+        .filter_map(|(column, physical_name)| {
+            cells
+                .remove(physical_name)
+                .map(|value| (column.name.clone(), value))
+        })
+        .collect::<Vec<_>>();
+    cells.extend(moved);
 }
 
 fn fill_missing_logical_values(
@@ -2073,5 +2080,32 @@ mod tests {
         );
         let added = ColumnRef::new(ColumnId::from_attnum(9), "note");
         assert_eq!(physical_name_for_segment(&added, &hint, 2).unwrap(), None);
+    }
+
+    #[test]
+    fn remap_handles_columns_that_swapped_names() {
+        // Written as (a = 1, b = 2, v = 3); then `a` and `b` swapped names.
+        let column = |attnum, name: &str, physical: &str| {
+            let id = ColumnId::from_attnum(attnum);
+            (ColumnRef::new(id, name), physical.to_string())
+        };
+        let physical_names = vec![
+            column(1, "b", "a"),
+            column(2, "a", "b"),
+            column(3, "v", "v"),
+        ];
+        let mut pk = serde_json::json!({"a": 1, "b": 2});
+        super::remap_json_to_logical_names(&mut pk, &physical_names);
+        assert_eq!(pk, serde_json::json!({"b": 1, "a": 2}));
+
+        use koldstore_common::CellValue::Int64;
+        let mut image = koldstore_common::RowImage::default();
+        for (name, value) in [("a", 1), ("b", 2), ("v", 3)] {
+            image.cells_mut().insert(name.to_string(), Int64(value));
+        }
+        super::remap_row_to_logical_names(&mut image, &physical_names);
+        for (name, value) in [("b", 1), ("a", 2), ("v", 3)] {
+            assert_eq!(image.cells_mut().get(name), Some(&Int64(value)));
+        }
     }
 }
