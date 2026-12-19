@@ -119,7 +119,9 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   and every cold segment is retired like a compacted one (the reaper deletes the
   objects after the retention period and follower acks), so a rollback keeps
   everything. It waits up to 10 s for a running flush or compaction of the table,
-  and is refused on a follower. `SERIALIZABLE` reading cold
+  and is refused on a follower. `koldstore.changes_since` reports no delete events for the removed rows; instead
+  (since 2026-12-19) it refuses every cursor from before the `TRUNCATE` with the "predates compaction or
+  TRUNCATE" error, so a consumer resyncs with `since_seq => 0` rather than keep rows that are gone. `SERIALIZABLE` reading cold
   data is not a PostgreSQL-equivalent guarantee (no predicate locks on cold
   rows), so it is refused by default (2026-09-27, matching #121's
   same-transaction guard); `koldstore.reject_serializable_cold_reads = off`

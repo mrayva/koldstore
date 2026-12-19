@@ -395,7 +395,7 @@ pub fn apply_bounded_locked(request: BoundedApplyRequest) -> Result<BoundedApply
                         flush_batch(&mut batch, &relations, &mut managed, &mut type_names)?;
                         for relation_id in relation_ids {
                             if let Some(config) = managed_relation(&mut managed, relation_id)? {
-                                truncate_mirror(config.table_oid, &config.mirror)?;
+                                truncate_mirror(config.table_oid, &config.mirror, seq_watermark)?;
                             }
                         }
                     }
@@ -691,16 +691,26 @@ fn record_applied_lsn(applied_lsn: u64, seq_high_watermark: i64) -> Result<(), S
 /// (`sql::flush::truncate`); this drops what the truncating transaction itself wrote before it,
 /// which could only be decoded after its commit. Changes after it in the stream apply normally.
 /// At this point of the (serial) stream the table has no hot or mirror rows, so the counters are
-/// set outright.
-fn truncate_mirror(table_oid: pgrx::pg_sys::Oid, mirror: &str) -> Result<(), String> {
+/// set outright. Every change of the table so far has a seq at or below `seq_watermark`, so the
+/// CDC floor goes just above it: `changes_since` then refuses every cursor from before the TRUNCATE,
+/// a fully caught-up one included, instead of silently not reporting the removed rows.
+fn truncate_mirror(
+    table_oid: pgrx::pg_sys::Oid,
+    mirror: &str,
+    seq_watermark: i64,
+) -> Result<(), String> {
     pgrx::Spi::run(&format!("DELETE FROM {mirror}"))
         .map_err(|error| format!("async mirror TRUNCATE of {mirror}: {error}"))?;
     crate::cold_masks::forget_table(table_oid)?;
     crate::row_counter_cache::discard_pending_deltas(table_oid);
     pgrx::Spi::run_with_args(
-        "UPDATE koldstore.manifest SET hot_row_count = 0, mirror_row_count = 0, updated_at = now() \
+        "UPDATE koldstore.manifest SET hot_row_count = 0, mirror_row_count = 0, \
+         history_floor_seq = GREATEST(history_floor_seq, $2::bigint), updated_at = now() \
          WHERE table_oid = $1",
-        &[DatumWithOid::from(table_oid)],
+        &[
+            DatumWithOid::from(table_oid),
+            DatumWithOid::from(seq_watermark.saturating_add(1)),
+        ],
     )
     .map_err(|error| format!("async mirror TRUNCATE counters: {error}"))
 }

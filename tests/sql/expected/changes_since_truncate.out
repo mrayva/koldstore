@@ -1,0 +1,98 @@
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 20
+ managed
+---------
+ t
+(1 row)
+
+INSERT 0 5
+ fenced
+--------
+ t
+(1 row)
+
+ before_truncate
+-----------------
+ accepted
+(1 row)
+
+TRUNCATE TABLE
+ caught_up_cursor | older_cursor |  resync
+------------------+--------------+----------
+ refused          | refused      | accepted
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+ caught_up_after_apply
+-----------------------
+ refused
+(1 row)
+
+INSERT 0 1
+ fenced
+--------
+ t
+(1 row)
+
+ resynced_key | resumed_cursor
+--------------+----------------
+ {"id": 100}  | accepted
+(1 row)
+
+BEGIN
+TRUNCATE TABLE
+INSERT 0 1
+COMMIT
+ fenced
+--------
+ t
+(1 row)
+
+ cursor_before_second_truncate
+-------------------------------
+ refused
+(1 row)
+
+     pk      | deleted
+-------------+---------
+ {"id": 200} | f
+(1 row)
+
+CREATE TABLE
+INSERT 0 50
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ fenced
+--------
+ t
+(1 row)
+
+ cold_before_truncate
+----------------------
+ accepted
+(1 row)
+
+TRUNCATE TABLE
+ cold_caught_up_cursor
+-----------------------
+ refused
+(1 row)
+
+ cold_resync_rows
+------------------
+                0
+(1 row)
+

@@ -111,8 +111,9 @@ fn changes_since_pg_impl(
     }
 
     if since_seq > 0 {
-        // Compaction collapses a key's cold history to its newest version; a cursor older than what
-        // it dropped would silently miss those versions, so fail closed instead.
+        // Compaction collapses a key's cold history to its newest version, and TRUNCATE removes rows
+        // without delete events; a cursor older than either would silently miss changes, so fail
+        // closed instead.
         let floor = pgrx::Spi::get_one_with_args::<i64>(
             "SELECT history_floor_seq FROM koldstore.manifest WHERE table_oid = $1 AND scope_key = ''",
             &[pgrx::datum::DatumWithOid::from(table_oid)],
@@ -121,9 +122,9 @@ fn changes_since_pg_impl(
         .unwrap_or(0);
         if since_seq < floor {
             return Err(format!(
-                "since_seq {since_seq} predates compaction: cold history up to seq {floor} was collapsed to the \
-                 newest version of each key, so intermediate versions and deletes can no longer be replayed; \
-                 resync from the current state (since_seq => 0) and resume from the last returned seq"
+                "since_seq {since_seq} predates compaction or TRUNCATE: changes below seq {floor} were collapsed to \
+                 the newest version of each key or removed, so intermediate versions and deletes can no longer be \
+                 replayed; resync from the current state (since_seq => 0) and resume from the last returned seq"
             ));
         }
     }

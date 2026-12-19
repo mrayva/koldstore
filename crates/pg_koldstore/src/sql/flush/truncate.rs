@@ -103,11 +103,24 @@ pub(crate) fn clear_cold_state(table_oid: pgrx::pg_sys::Oid) -> Result<(), Strin
     let mirror = crate::catalog::resolve::mirror_relation_by_table_oid(table_oid)?;
     crate::catalog::owner::with_extension_owner(|| -> Result<(), String> {
         let args = [DatumWithOid::from(table_oid)];
+        // `changes_since` must refuse every cursor from before the TRUNCATE, a caught-up one included,
+        // since the removed rows produce no delete events: the floor goes above every seq the table
+        // has so far, cold (`max_seq`) or still in the mirror. The applier raises it again when it
+        // reaches the TRUNCATE in the stream, past changes it had not applied yet.
+        let mirror_max_seq = match &mirror {
+            Some(mirror) => pgrx::Spi::get_one::<i64>(&format!(
+                "SELECT COALESCE(max(seq), 0) FROM {}",
+                mirror.quoted()
+            ))
+            .map_err(|error| error.to_string())?
+            .unwrap_or(0),
+            None => 0,
+        };
         pgrx::Spi::run_with_args(
             "WITH m AS ( \
                UPDATE koldstore.manifest \
                SET generation = generation + 1, sync_state = 'in_sync', segment_count = 0, \
-                   history_floor_seq = GREATEST(history_floor_seq, max_seq), \
+                   history_floor_seq = GREATEST(history_floor_seq, max_seq + 1, $2::bigint + 1), \
                    hot_row_count = 0, mirror_row_count = 0, cold_row_count = 0, \
                    last_error = NULL, updated_at = now() \
                WHERE table_oid = $1 \
@@ -115,7 +128,7 @@ pub(crate) fn clear_cold_state(table_oid: pgrx::pg_sys::Oid) -> Result<(), Strin
              UPDATE koldstore.cold_segments \
              SET status = 'compacted', retired_generation = (SELECT max(generation) FROM m), created_at = now() \
              WHERE table_oid = $1 AND status IN ('active', 'history')",
-            &args,
+            &[DatumWithOid::from(table_oid), DatumWithOid::from(mirror_max_seq)],
         )
         .map_err(|error| error.to_string())?;
         pgrx::Spi::run_with_args(
