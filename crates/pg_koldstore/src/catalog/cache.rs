@@ -321,6 +321,7 @@ unsafe extern "C-unwind" fn relcache_invalidation_callback(
 #[cfg(feature = "pg")]
 pub fn invalidate_table(table_oid: pgrx::pg_sys::Oid) {
     let key = table_oid.to_u32();
+    crate::sql::cold_dml::invalidate_locate_meta(Some(table_oid));
     MANAGED_TABLE_CACHE.with(|cache| {
         cache.borrow_mut().invalidate(key);
     });
@@ -360,6 +361,7 @@ pub fn invalidate_table(table_oid: pgrx::pg_sys::Oid) {
 /// Invalidates all managed-table snapshots and segment-stats entries in this backend.
 #[cfg(feature = "pg")]
 pub fn invalidate_all() {
+    crate::sql::cold_dml::invalidate_locate_meta(None);
     MANAGED_TABLE_CACHE.with(|cache| {
         cache.borrow_mut().clear();
     });

@@ -232,6 +232,38 @@ fn reinserted_join(parts: &MirrorParts) -> String {
     )
 }
 
+/// Whether `table_oid` is a tombstone-sync leader, read once per statement. `record_reinsert` runs
+/// for every newly inserted key (the INSERT guard calls it per row), and only a leader records
+/// anything; on every other table the check used to cost a planned `INSERT ... SELECT` per row.
+/// The flag lives in `koldstore.schemas.options` and changes without a relcache invalidation, so it
+/// is cached for the current statement only (transaction and statement start time).
+fn is_leader_this_statement(table_oid: pgrx::pg_sys::Oid) -> Result<bool, String> {
+    thread_local! {
+        static LEADER: std::cell::Cell<Option<(u32, i64, i64, bool)>> = const { std::cell::Cell::new(None) };
+    }
+    let (xact_start, statement_start) = unsafe {
+        (
+            pgrx::pg_sys::GetCurrentTransactionStartTimestamp(),
+            pgrx::pg_sys::GetCurrentStatementStartTimestamp(),
+        )
+    };
+    let key = table_oid.to_u32();
+    if let Some((oid, xact, statement, leader)) = LEADER.with(std::cell::Cell::get) {
+        if oid == key && xact == xact_start && statement == statement_start {
+            return Ok(leader);
+        }
+    }
+    let leader = pgrx::Spi::get_one_with_args::<bool>(
+        "SELECT coalesce((SELECT (options->>'leader')::boolean FROM koldstore.schemas \
+                          WHERE table_oid = $1 AND active), false)",
+        &[pgrx::datum::DatumWithOid::from(table_oid)],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or(false);
+    LEADER.with(|cell| cell.set(Some((key, xact_start, statement_start, leader))));
+    Ok(leader)
+}
+
 /// Called by the insert guard on a leader: an INSERT of a key the mirror holds a delete marker for
 /// is a re-insert of a deleted key, and the cold row it deleted is still in the segments. The
 /// delete marker is about to be overwritten by the insert's mirror row, so the key is recorded
@@ -242,7 +274,7 @@ pub(crate) fn record_reinsert(table_oid: pgrx::pg_sys::Oid, row: &Value) -> Resu
     let scoped = crate::catalog::cache::managed_table_snapshot(table_oid)
         .map_err(|error| error.to_string())?
         .is_some_and(|snapshot| snapshot.scope_column.is_some());
-    if scoped {
+    if scoped || !is_leader_this_statement(table_oid)? {
         return Ok(());
     }
     let parts = mirror_parts(table_oid)?;

@@ -155,29 +155,10 @@ struct PkLookup {
 /// planner will not fold, so those keys are evaluated by PostgreSQL in a first query and bound as
 /// typed parameters (`$2`, `$3`, ...) of the second, where bound values do become constants.
 #[cfg(feature = "pg")]
-fn pk_lookup(table_oid: pgrx::pg_sys::Oid, pk_json: &serde_json::Value) -> Result<PkLookup, String> {
-    let sql = "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), a.atttypid::oid \
-               FROM pg_catalog.pg_index i \
-               JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::int2[]) \
-               WHERE i.indrelid = $1 AND i.indisprimary \
-               ORDER BY array_position(i.indkey::int2[], a.attnum)";
-    let columns = pgrx::Spi::connect(
-        |client| -> Result<Vec<(String, String, pgrx::pg_sys::Oid)>, pgrx::spi::Error> {
-            let mut out = Vec::new();
-            for row in client.select(sql, None, &[DatumWithOid::from(table_oid)])? {
-                let name = row.get::<String>(1)?.unwrap_or_default();
-                let type_name = row.get::<String>(2)?.unwrap_or_default();
-                let type_oid = row.get::<pgrx::pg_sys::Oid>(3)?.unwrap_or(pgrx::pg_sys::InvalidOid);
-                out.push((name, type_name, type_oid));
-            }
-            Ok(out)
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    if columns.is_empty() {
-        return Err("managed table has no primary-key columns".to_string());
-    }
-
+fn pk_lookup(
+    columns: &[(String, String, pgrx::pg_sys::Oid)],
+    pk_json: &serde_json::Value,
+) -> Result<PkLookup, String> {
     let is_temporal = |oid: pgrx::pg_sys::Oid| {
         oid == pgrx::pg_sys::DATEOID || oid == pgrx::pg_sys::TIMESTAMPOID || oid == pgrx::pg_sys::TIMESTAMPTZOID
     };
@@ -247,6 +228,74 @@ fn pk_lookup(table_oid: pgrx::pg_sys::Oid, pk_json: &serde_json::Value) -> Resul
     })
 }
 
+/// Per-table text of [`locate_row_json`]'s lookup: the relation, its primary-key columns (name, SQL
+/// type, type OID) and the row-to-jsonb expression. Each piece costs a catalog query, and the INSERT
+/// guard locates once per inserted row, so they are kept until a relcache invalidation of the table
+/// (any DDL on it, see [`invalidate_locate_meta`]) instead of being read again for every row.
+#[cfg(feature = "pg")]
+struct LocateMeta {
+    quoted: String,
+    pk_columns: Vec<(String, String, pgrx::pg_sys::Oid)>,
+    row_json: String,
+}
+
+#[cfg(feature = "pg")]
+thread_local! {
+    static LOCATE_META: std::cell::RefCell<std::collections::HashMap<u32, std::rc::Rc<LocateMeta>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Drops cached [`LocateMeta`] for one table (`Some`) or every table (`None`); called from the
+/// backend's relcache invalidation callback.
+#[cfg(feature = "pg")]
+pub(crate) fn invalidate_locate_meta(table_oid: Option<pgrx::pg_sys::Oid>) {
+    LOCATE_META.with(|cache| match table_oid {
+        Some(oid) => {
+            cache.borrow_mut().remove(&oid.to_u32());
+        }
+        None => cache.borrow_mut().clear(),
+    });
+}
+
+#[cfg(feature = "pg")]
+fn locate_meta(table_oid: pgrx::pg_sys::Oid) -> Result<std::rc::Rc<LocateMeta>, String> {
+    if let Some(meta) = LOCATE_META.with(|cache| cache.borrow().get(&table_oid.to_u32()).cloned()) {
+        return Ok(meta);
+    }
+    let sql = "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), a.atttypid::oid \
+               FROM pg_catalog.pg_index i \
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::int2[]) \
+               WHERE i.indrelid = $1 AND i.indisprimary \
+               ORDER BY array_position(i.indkey::int2[], a.attnum)";
+    let pk_columns = pgrx::Spi::connect(
+        |client| -> Result<Vec<(String, String, pgrx::pg_sys::Oid)>, pgrx::spi::Error> {
+            let mut out = Vec::new();
+            for row in client.select(sql, None, &[DatumWithOid::from(table_oid)])? {
+                let name = row.get::<String>(1)?.unwrap_or_default();
+                let type_name = row.get::<String>(2)?.unwrap_or_default();
+                let type_oid = row.get::<pgrx::pg_sys::Oid>(3)?.unwrap_or(pgrx::pg_sys::InvalidOid);
+                out.push((name, type_name, type_oid));
+            }
+            Ok(out)
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    if pk_columns.is_empty() {
+        return Err("managed table has no primary-key columns".to_string());
+    }
+    let meta = std::rc::Rc::new(LocateMeta {
+        quoted: qualified_relation(table_oid)?.quoted(),
+        pk_columns,
+        row_json: row_json_sql(table_oid, "t")?,
+    });
+    LOCATE_META.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(table_oid.to_u32(), std::rc::Rc::clone(&meta))
+    });
+    Ok(meta)
+}
+
 /// Locates `pk` (hot or cold) as a full-row jsonb value via a *standalone*
 /// `SELECT`, so `KoldMergeScan` actually fires on the source scan -- see the
 /// module doc comment for why this must never be combined with a write
@@ -261,23 +310,21 @@ fn locate_row_json(
     table_oid: pgrx::pg_sys::Oid,
     pk_json: &serde_json::Value,
 ) -> Result<Option<pgrx::JsonB>, String> {
-    let relation = qualified_relation(table_oid)?;
-    let quoted = relation.quoted();
+    let meta = locate_meta(table_oid)?;
     // The key must reach the scan as a constant equality (`t.id = <const>`), which is what lets the
     // merge scan prune cold segments by min/max, bloom filter and value summary. A join against a
     // `jsonb_populate_record` CTE hides the value from the planner, so every probe -- including the
     // INSERT guard's, which runs once per inserted row -- read the whole cold tier (seconds per row
     // at 3M cold rows). Extracting each key with a typed cast of `$1 ->> 'col'` folds to a constant at
     // plan time because the value is bound.
-    let lookup = pk_lookup(table_oid, pk_json)?;
+    let lookup = pk_lookup(&meta.pk_columns, pk_json)?;
     if !lookup.complete {
         return Ok(None);
     }
 
     let locate_sql = format!(
-        "SELECT {} FROM {quoted} AS t WHERE {}",
-        row_json_sql(table_oid, "t")?,
-        lookup.predicate
+        "SELECT {} FROM {} AS t WHERE {}",
+        meta.row_json, meta.quoted, lookup.predicate
     );
     let mut locate_args = vec![DatumWithOid::from(pgrx::JsonB(pk_json.clone()))];
     locate_args.extend(lookup.temporal.iter().map(TemporalKeyBind::datum));
