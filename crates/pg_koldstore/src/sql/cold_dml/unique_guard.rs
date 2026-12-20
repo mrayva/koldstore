@@ -98,9 +98,14 @@ pub(crate) fn unique_specs(table_oid: pgrx::pg_sys::Oid) -> Result<Vec<UniqueSpe
     Ok(specs)
 }
 
-/// Value of `column` in the row object, `None` for SQL NULL / absent.
+/// Value of `column` in the row object, `None` for SQL NULL / absent. A `json` / `jsonb` column
+/// holding the JSON `null` literal is a JSON null in the object too; the exact text the trigger
+/// passes alongside tells the two apart (see `super::record_json_sql`).
 fn column_value<'a>(row: &'a serde_json::Value, column: &str) -> Option<&'a serde_json::Value> {
-    row.get(column).filter(|value| !value.is_null())
+    if super::row_column_is_null(row, column) {
+        return None;
+    }
+    super::row_json_text(row, column).or_else(|| row.get(column))
 }
 
 /// True when the new row could conflict on `spec`: it has all-non-NULL values (or the
@@ -111,7 +116,10 @@ fn needs_check(spec: &UniqueSpec, new: &serde_json::Value, old: Option<&serde_js
         return false;
     }
     match old {
-        Some(old) => spec.cols.iter().any(|col| new.get(col) != old.get(col)),
+        Some(old) => spec.cols.iter().any(|col| {
+            new.get(col) != old.get(col)
+                || super::row_json_text(new, col) != super::row_json_text(old, col)
+        }),
         None => true,
     }
 }
@@ -145,9 +153,10 @@ fn conflict_exists(
         .collect::<Vec<_>>()
         .join(" AND ");
     let pk_object = pk_object(pk_columns, |col| format!("t.{}", quote(col)));
+    let new_row = super::populated_row_sql(table_oid, "$1")?;
     let sql = format!(
         "SELECT coalesce(jsonb_agg({pk_object}), '[]') FROM {relation} AS t, \
-         jsonb_populate_record(NULL::{relation}, $1) AS n WHERE ({same}) AND NOT ({other_row})"
+         {new_row} AS n WHERE ({same}) AND NOT ({other_row})"
     );
     let args = [DatumWithOid::from(pgrx::JsonB(new.clone()))];
     conflicting_keys(&sql, &args)
@@ -206,7 +215,8 @@ fn expression_conflict_exists(
         .map(|i| format!("t.p{i} IS NOT DISTINCT FROM n.p{i}"))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let new_side = format!("SELECT {select} FROM jsonb_populate_record(NULL::{relation}, $1) WHERE {pred}");
+    let new_row = super::populated_row_sql(table_oid, "$1")?;
+    let new_side = format!("SELECT {select} FROM {new_row} AS r WHERE {pred}");
     let args = [DatumWithOid::from(pgrx::JsonB(new.clone()))];
     if lock {
         let key_row = (0..keys.len()).map(|i| format!("n.k{i}")).collect::<Vec<_>>().join(", ");
@@ -309,7 +319,9 @@ pub fn cold_unique_guard_check_pg(
             spec.cols.join(","),
             spec.cols
                 .iter()
-                .map(|col| new_row.0.get(col).map_or_else(String::new, ToString::to_string))
+                .map(|col| {
+                    column_value(&new_row.0, col).map_or_else(String::new, ToString::to_string)
+                })
                 .collect::<Vec<_>>()
                 .join("\u{1f}")
         );

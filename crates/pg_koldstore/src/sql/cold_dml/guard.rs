@@ -498,9 +498,19 @@ pub(crate) fn plan_insert_guard_with_scope(
             ));
         }
         if !specs.is_empty() {
+            // NEW / OLD carry each json / jsonb column's exact text too, so a JSON null literal is
+            // not taken for SQL NULL (which never conflicts).
+            let (new_row, old_row) = table_oid_of(source)
+                .and_then(|oid| {
+                    Some((
+                        super::record_json_sql(oid, "NEW").ok()?,
+                        super::record_json_sql(oid, "OLD").ok()?,
+                    ))
+                })
+                .unwrap_or_else(|| ("to_jsonb(NEW)".to_string(), "to_jsonb(OLD)".to_string()));
             body.push_str(&format!(
-                "\n    PERFORM koldstore._cold_unique_guard_check(TG_RELID, to_jsonb(NEW), \
-                 CASE WHEN TG_OP = 'UPDATE' THEN to_jsonb(OLD) END, {specs}::jsonb, {table});",
+                "\n    PERFORM koldstore._cold_unique_guard_check(TG_RELID, {new_row}, \
+                 CASE WHEN TG_OP = 'UPDATE' THEN {old_row} END, {specs}::jsonb, {table});",
                 table = quote_sql_literal(&table_display),
                 specs = quote_sql_literal(&serde_json::to_string(&specs).unwrap_or_else(|_| "[]".to_string())),
             ));
@@ -538,11 +548,17 @@ $$
 
 /// The non-PK unique constraints of `source` the guard enforces (empty when it cannot be resolved).
 #[cfg(feature = "pg")]
-fn unique_specs_for(source: &koldstore_common::QualifiedTableName) -> Vec<super::unique_guard::UniqueSpec> {
-    let oid = pgrx::Spi::get_one::<pgrx::pg_sys::Oid>(&format!("SELECT {}::regclass::oid", quote_sql_literal(&source.quoted())))
+fn table_oid_of(source: &koldstore_common::QualifiedTableName) -> Option<pgrx::pg_sys::Oid> {
+    pgrx::Spi::get_one::<pgrx::pg_sys::Oid>(&format!("SELECT {}::regclass::oid", quote_sql_literal(&source.quoted())))
         .ok()
-        .flatten();
-    let Some(oid) = oid else { return Vec::new() };
+        .flatten()
+}
+
+#[cfg(feature = "pg")]
+fn unique_specs_for(source: &koldstore_common::QualifiedTableName) -> Vec<super::unique_guard::UniqueSpec> {
+    let Some(oid) = table_oid_of(source) else {
+        return Vec::new();
+    };
     super::unique_guard::unique_specs(oid)
         .unwrap_or_else(|error| pgrx::error!("koldstore: could not read unique constraints of {}: {error}", source.quoted()))
 }

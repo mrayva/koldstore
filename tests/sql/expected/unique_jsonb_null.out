@@ -1,0 +1,30 @@
+CREATE TABLE
+CREATE INDEX
+INSERT 0 60
+ uj_managed
+------------
+ t
+(1 row)
+
+ uj_flushed
+------------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  duplicate key value violates unique constraint on managed table "sqlreg"."uj" (columns: u); a row with these values already exists (hot or cold)
+psql:<PATH>: ERROR:  duplicate key value violates unique constraint on managed table "sqlreg"."uj" (columns: u); a row with these values already exists (hot or cold)
+INSERT 0 1
+INSERT 0 1
+psql:<PATH>: ERROR:  duplicate key value violates unique constraint on managed table "sqlreg"."uj" (columns: u); a row with these values already exists (hot or cold)
+psql:<PATH>: ERROR:  duplicate key value violates unique index uj_p_partial on managed table "sqlreg"."uj"; a row with the same key already exists (hot or cold)
+INSERT 0 1
+INSERT 0 1
+ id  |   u    |   p    | n
+-----+--------+--------+----
+   1 | null   | null   |  0
+ 102 |        |        |  0
+ 103 |        |        |  0
+ 105 | 7778   | null   | -1
+ 106 | "null" | "null" |  0
+(5 rows)
+

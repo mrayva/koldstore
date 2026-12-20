@@ -415,13 +415,75 @@ pub(crate) fn row_json_sql(table_oid: pgrx::pg_sys::Oid, alias: &str) -> Result<
     })
 }
 
+/// SQL for "the record variable `var` (`NEW`, `OLD`) as a jsonb object", `to_jsonb(var)` plus the
+/// exact text of each `json` / `jsonb` column under [`JSON_TEXT_KEY_SQL`], as [`row_json_sql`] adds
+/// it: in `to_jsonb` alone, SQL NULL and the JSON `null` literal are both a JSON null. Used by the
+/// write-guard trigger, whose checks then rebuild the row with [`populated_row_sql`].
+#[cfg(feature = "pg")]
+pub(crate) fn record_json_sql(table_oid: pgrx::pg_sys::Oid, var: &str) -> Result<String, String> {
+    let args = [
+        DatumWithOid::from(table_oid),
+        DatumWithOid::from(var.to_string()),
+    ];
+    let sql = format!(
+        "SELECT string_agg(format('%L, %s.%I::text', a.attname, $2, a.attname), ', ' ORDER BY a.attnum) \
+         FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND {JSON_TYPE_SQL}"
+    );
+    let json_texts = crate::txn_writes::with_check_suppressed(|| {
+        pgrx::Spi::get_one_with_args::<String>(&sql, &args)
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(match json_texts {
+        Some(json_texts) => format!(
+            "(to_jsonb({var}) || jsonb_build_object({JSON_TEXT_KEY_SQL}, jsonb_build_object({json_texts})))"
+        ),
+        None => format!("to_jsonb({var})"),
+    })
+}
+
+/// The row whose jsonb is the parameter `param`, as a sub-query with one column per table column
+/// (generated ones included): `jsonb_populate_record`, with each `json` / `jsonb` column taken from
+/// its exact text when the jsonb carries it (see [`record_json_sql`]).
+#[cfg(feature = "pg")]
+pub(crate) fn populated_row_sql(
+    table_oid: pgrx::pg_sys::Oid,
+    param: &str,
+) -> Result<String, String> {
+    let relation = qualified_relation(table_oid)?.quoted();
+    let select_list = hydration_select_list(table_oid, param, None, true)?;
+    Ok(format!(
+        "(SELECT {select_list} FROM jsonb_populate_record(NULL::{relation}, {param}) AS r)"
+    ))
+}
+
+/// Whether `column` is SQL NULL in `row` (built by [`record_json_sql`] or [`row_json_sql`]):
+/// decided by the exact text when the row carries it, otherwise by the plain value.
+pub(crate) fn row_column_is_null(row: &serde_json::Value, column: &str) -> bool {
+    match row.get(JSON_TEXT_KEY).and_then(|texts| texts.get(column)) {
+        Some(text) => text.is_null(),
+        None => row.get(column).map_or(true, serde_json::Value::is_null),
+    }
+}
+
+/// The exact text of a `json` / `jsonb` `column` in `row`, when the row carries it.
+pub(crate) fn row_json_text<'a>(
+    row: &'a serde_json::Value,
+    column: &str,
+) -> Option<&'a serde_json::Value> {
+    row.get(JSON_TEXT_KEY).and_then(|texts| texts.get(column))
+}
+
+/// [`JSON_TEXT_KEY_SQL`] as the key itself.
+const JSON_TEXT_KEY: &str = "\u{1}koldstore_json_text";
+
 /// Select list over `jsonb_populate_record(...) AS r`, whose source row jsonb is `row` (built by
 /// [`row_json_sql`]): each column as `r.col`, except that a `json` / `jsonb` column is read from its
 /// exact text when the row carries it. With `patch` (a jsonb expression merged into `row`), a
 /// column the patch names takes the patch's value instead. Generated columns are left out
-/// unless `with_generated`; the order is the columns' own.
+/// unless `with_generated`; the order is the columns' own, each item named after its column.
 #[cfg(feature = "pg")]
-fn hydration_select_list(
+pub(crate) fn hydration_select_list(
     table_oid: pgrx::pg_sys::Oid,
     row: &str,
     patch: Option<&str>,
@@ -435,10 +497,10 @@ fn hydration_select_list(
     ];
     let sql = format!(
         "SELECT string_agg(CASE WHEN {JSON_TYPE_SQL} \
-                  THEN format('CASE WHEN %1$s ? (%2$s)%6$s THEN (%1$s -> (%2$s) ->> %3$L)::%4$s ELSE r.%5$I END', \
+                  THEN format('CASE WHEN %1$s ? (%2$s)%6$s THEN (%1$s -> (%2$s) ->> %3$L)::%4$s ELSE r.%5$I END AS %5$I', \
                               $2, $${JSON_TEXT_KEY_SQL}$$, a.attname, format_type(a.atttypid, a.atttypmod), a.attname, \
                               CASE WHEN $3 IS NULL THEN '' ELSE format(' AND NOT %s ? %L', $3, a.attname) END) \
-                  ELSE format('r.%I', a.attname) END, ', ' ORDER BY a.attnum) \
+                  ELSE format('r.%1$I AS %1$I', a.attname) END, ', ' ORDER BY a.attnum) \
          FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
          WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND ($4 OR a.attgenerated = '')"
     );

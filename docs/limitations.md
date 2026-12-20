@@ -407,6 +407,11 @@ min/max statistics and reads only the surviving row groups.
   the merged hot+cold view; a new row the predicate excludes is not checked. Expression keys
   cannot be pushed into the cold read, so each such check reads every cold segment the
   predicate's plain-column conditions do not rule out: costly on a large cold tier.
+- In a `json` / `jsonb` key column the JSON `null` literal is a value like any other, not SQL
+  NULL: a second one is refused against a cold row holding it (fixed 2026-12-20; before, the
+  guard took it for SQL NULL and let the duplicate in). Tables managed before then get the fixed
+  guard from `koldstore.internal_attach_insert_guards()` (or any later constraint change)
+  (`tests/sql/unique_jsonb_null.sql`).
 - Only key columns count. A unique index with `INCLUDE` columns used to be compared on the
   included columns too, so a duplicate whose included value differed was accepted (fixed
   2026-12-17).
