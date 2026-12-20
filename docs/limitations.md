@@ -501,15 +501,17 @@ the columns you filter on in `pruning_columns` / `bloom_filter_columns` to narro
 `smallint[]`, `int[]`, `bigint[]`, `real[]`, `double precision[]`, `numeric[]`, `uuid[]`, `bool[]`, `date[]`, `timestamp[]`, `timestamptz[]` and `interval[]` are supported, including
 NULL elements, `NaN`/`Infinity`, explicit lower bounds (`[0:2]={x,y,z}`) and multi-dimensional values (scalar
 arrays: `tests/sql/scalar_array_types.sql`; the temporal ones are stored as ISO text, so values are exact whatever `DateStyle`, `TimeZone` and `IntervalStyle` the flush ran under: `tests/sql/temporal_array_types.sql`); other array types are rejected at `manage_table`. A multi-dimensional `text[]` is stored as its `array_out` text, so shape and bounds survive (`cold_array_jsonb_fidelity`), but a segment holding one gets no term filter for that column, so `@>`/`&&` predicates read that segment in full. Cold reads keep every `jsonb` value, bare JSON strings included
-(`cold_array_jsonb_fidelity`). Hydrate-on-write goes through row JSON, with array columns carried as their text
-literal so bounds survive; a JSON `null` in a `jsonb` column still becomes SQL `NULL`.
+(`cold_array_jsonb_fidelity`). Hydrate-on-write goes through row JSON, with array and composite columns carried
+as their text literal so bounds survive, and `json` / `jsonb` columns as their exact text, so a JSON `null` stays
+distinct from SQL `NULL` and `json` keeps its whitespace and key order (since 2026-12-20; before, a JSON `null`
+became SQL `NULL`; `tests/sql/jsonb_null_hydration.sql`).
 
 `json`, `inet`, `cidr`, `macaddr`, `char(n)`, `time`, `timetz` and `interval` are managed the same way, as their text
 form, so a cold read returns exactly what was stored (`json` keeps its whitespace and key order; `char(n)` keeps its
 padding; an `interval` is stored as ISO 8601, so `1 day`, `24 hours` and `30 days` stay distinct whatever `IntervalStyle` the flush ran under (`tests/sql/interval_type.sql`; the others: `tests/sql/text_form_types.sql`). They carry no min/max statistics and cannot be a migration-order column.
 A user-defined enum column is stored as its label and read back as the column's own enum type, so comparisons and `ORDER BY` follow the declaration order; labels added later with `ALTER TYPE ... ADD VALUE` work on new and old rows (`tests/sql/enum_types.sql`). Enum predicates are evaluated after the cold read rather than pushed into it, and an enum cannot be the primary key or the migration-order column; enum arrays are refused.
 `money` is stored as its raw 64-bit integer, so a cold row reads the same whatever `lc_monetary` is set to (`tests/sql/money_type.sql`); it carries no min/max statistics and is not pushed into the cold read.
-`xml` is managed as its text form, content fragments and documents alike (`tests/sql/xml_type.sql`). It is stored the way `xml`'s own output renders it, so a leading `<?xml version="1.0"?>` declaration is not kept (`doc::text` on a cold row differs from the raw heap bytes only there); reading a content fragment under `xmloption = document` fails, as it does for the heap.
+`xml` is managed as its text form, content fragments and documents alike (`tests/sql/xml_type.sql`). It is stored as written, a leading `<?xml version="1.0"?>` declaration included, through flush, merged reads, hydration and `unmanage_table` (since 2026-12-20; before, the declaration was dropped); reading a content fragment under `xmloption = document` fails, as it does for the heap.
 `bit(n)`, `bit varying(n)`, `macaddr8`, `name` and `oid` are managed in text form too (`tests/sql/bit_name_oid_types.sql`).
 A domain over a supported type (nested domains included) is stored as its base type, as a column, a key or the
 migration-order column; the domain's constraints keep applying to the heap, hydrate-on-write included
@@ -525,9 +527,9 @@ statistics.
 User-defined composite types (nested composites, array and `jsonb` fields included, and domains over them) are
 stored as their `record_out` text and read back through `record_in` (`tests/sql/composite_types.sql`); the text is
 rendered with ISO date and interval styles and `extra_float_digits` forced, so it does not depend on the flushing
-session. Field access and predicates are evaluated by the executor. A composite cannot be a primary key. One
-caveat: hydrate-on-write rewrites a cold row through `to_jsonb`, which turns a `jsonb` field holding the JSON `null`
-literal inside a composite into SQL NULL.
+session. Field access and predicates are evaluated by the executor. A composite cannot be a primary key. A `jsonb`
+field holding the JSON `null` literal keeps it through hydrate-on-write (since 2026-12-20; before, it became SQL
+NULL).
 Still unsupported, and refused by `manage_table`:
 multiranges, user-defined range types, composite and geometric arrays, and arrays of other element types (`money[]`, enum arrays, …).
 

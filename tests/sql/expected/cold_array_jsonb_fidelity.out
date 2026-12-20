@@ -139,6 +139,6 @@ RESET
 
  id | sql_null | json_type
 ----+----------+-----------
-  5 | t        |
+  5 | f        | null
 (1 row)
 

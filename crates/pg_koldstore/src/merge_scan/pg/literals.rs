@@ -290,7 +290,9 @@ unsafe fn datum_cell_value(
     use koldstore_common::CellValue;
 
     match column.pg_type {
-        PgType::Text => {
+        // `xml` is a text varlena; its output function would drop a leading `<?xml ...?>`
+        // declaration, so read the stored text as `xml::text` does.
+        PgType::Text | PgType::Xml => {
             let text = datum.cast_mut_ptr::<pg_sys::text>();
             if text.is_null() {
                 return None;

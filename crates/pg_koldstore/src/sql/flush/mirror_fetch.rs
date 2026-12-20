@@ -549,6 +549,21 @@ pub(crate) fn read_column(
             }
             None => CellValue::Null,
         },
+        // An `xml` datum holds the text as written. Its output function drops a plain
+        // `<?xml version="1.0"?>` declaration, so store the datum's own text, as `xml::text` does;
+        // `xml_in` accepts it back unchanged.
+        PgType::Xml => match tuple.get::<pgrx::AnyElement>(ordinal)? {
+            // SAFETY: `xml` is a varlena binary-compatible with `text`; `text_to_cstring` detoasts it.
+            Some(element) => CellValue::Utf8(unsafe {
+                let text = pgrx::pg_sys::text_to_cstring(element.datum().cast_mut_ptr());
+                let owned = std::ffi::CStr::from_ptr(text)
+                    .to_string_lossy()
+                    .into_owned();
+                pgrx::pg_sys::pfree(text.cast());
+                owned
+            }),
+            None => CellValue::Null,
+        },
         // These datums are not text datums either: render each with its type's own output function.
         PgType::Tsvector
         | PgType::Json
@@ -575,7 +590,7 @@ pub(crate) fn read_column(
         | PgType::Varbit
         | PgType::Macaddr8
         | PgType::Name
-        | PgType::Oid | PgType::Xml | PgType::Int4Range | PgType::Int8Range | PgType::NumRange | PgType::TsRange | PgType::TstzRange | PgType::DateRange | PgType::Point | PgType::Lseg | PgType::Path | PgType::Box | PgType::Polygon | PgType::Line | PgType::Circle
+        | PgType::Oid | PgType::Int4Range | PgType::Int8Range | PgType::NumRange | PgType::TsRange | PgType::TstzRange | PgType::DateRange | PgType::Point | PgType::Lseg | PgType::Path | PgType::Box | PgType::Polygon | PgType::Line | PgType::Circle
         | PgType::Enum | PgType::Composite => match tuple.get::<pgrx::AnyElement>(ordinal)? {
             Some(element) => {
                 let datum = element.datum();

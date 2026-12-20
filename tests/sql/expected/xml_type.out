@@ -20,13 +20,12 @@ SELECT 60
 
  id
 ----
-  2
-(1 row)
+(0 rows)
 
- id |              doc
-----+-------------------------------
+ id |                        doc
+----+----------------------------------------------------
   1 | <a x="1">hi</a>
-  2 | <root><k>v &amp; w</k></root>
+  2 | <?xml version="1.0"?><root><k>v &amp; w</k></root>
   3 | text <b/> more <c>d</c>
   4 |
   5 | <e>é ü 日本</e>
@@ -71,6 +70,15 @@ RESET
  t
 (1 row)
 
+ raw_differs_after_reflush
+---------------------------
+(0 rows)
+
+                hydrated_declaration
+----------------------------------------------------
+ <?xml version="1.0"?><root><k>v &amp; w</k></root>
+(1 row)
+
  xm_unmanaged
 --------------
  t
@@ -80,4 +88,8 @@ RESET
 ---------------------------
  t
 (1 row)
+
+ raw_differs_after_unmanage
+----------------------------
+(0 rows)
 

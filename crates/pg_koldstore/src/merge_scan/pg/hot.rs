@@ -141,7 +141,10 @@ impl HotMergeBatchReader {
         // `to_jsonb` turns an array into a JSON array and a composite into a JSON object, which the
         // emit path would hand to the type's input function as `[1,2]` / `{"a":1}`. Carry those
         // columns as their text literal instead, as cold rows store them (never a key column: the
-        // key object below is built from the projection's own values).
+        // key object below is built from the projection's own values). `xml`, `json` and `jsonb`
+        // travel as text too: `to_jsonb` renders `xml` through its output function, which drops a
+        // leading `<?xml version="1.0"?>` declaration, turns the JSON `null` literal into the same
+        // JSON null as SQL NULL, and reformats `json`.
         let as_text = |name: &str| {
             !snapshot
                 .primary_key_columns
@@ -150,7 +153,13 @@ impl HotMergeBatchReader {
                 && projected_columns.iter().any(|column| {
                     column.name == name
                         && (column.pg_type.catalog_type_name().ends_with("[]")
-                            || matches!(column.pg_type, koldstore_schema::PgType::Composite))
+                            || matches!(
+                                column.pg_type,
+                                koldstore_schema::PgType::Composite
+                                    | koldstore_schema::PgType::Xml
+                                    | koldstore_schema::PgType::Json
+                                    | koldstore_schema::PgType::Jsonb
+                            ))
                 })
         };
         let select_list = select_names

@@ -364,25 +364,89 @@ fn insertable_columns(table_oid: pgrx::pg_sys::Oid) -> Result<String, String> {
     columns.ok_or_else(|| "hydrate: table has no insertable columns".to_string())
 }
 
-/// SQL for "the row aliased `alias` as a jsonb object", with each array column carried as its text
-/// literal. `to_jsonb` would turn an array into a JSON array, which loses a custom lower bound
-/// (`[0:2]={..}`) when `jsonb_populate_record` rebuilds it; the literal round-trips exactly.
+/// Key of the side object in a hydration row's jsonb that holds each `json` / `jsonb` column's exact
+/// text (see [`row_json_sql`]). It starts with a control character, so it cannot collide with a real
+/// column name in practice, and `jsonb_populate_record` ignores it as an unknown key.
+const JSON_TEXT_KEY_SQL: &str = "chr(1) || 'koldstore_json_text'";
+
+/// The `json` / `jsonb` test for `pg_type t`: the type itself or a domain directly over it.
+const JSON_TYPE_SQL: &str = "(t.oid IN ('pg_catalog.json'::regtype, 'pg_catalog.jsonb'::regtype) \
+     OR t.typbasetype IN ('pg_catalog.json'::regtype, 'pg_catalog.jsonb'::regtype))";
+
+/// SQL for "the row aliased `alias` as a jsonb object", for hydration to rebuild exactly.
+///
+/// `to_jsonb` alone loses detail, so some columns travel differently:
+/// - array and composite columns (and domains over them) as their text literal, which
+///   `jsonb_populate_record` parses back: a JSON array loses a custom lower bound (`[0:2]={..}`),
+///   and a JSON object turns a `jsonb` field holding the JSON `null` literal into SQL NULL;
+/// - `xml` columns as their stored text: `to_jsonb` uses `xml`'s output function, which drops a
+///   leading `<?xml version="1.0"?>` declaration;
+/// - `json` and `jsonb` columns additionally as their exact text under [`JSON_TEXT_KEY_SQL`]: in the
+///   object itself both SQL NULL and the JSON `null` literal are a JSON null, and a `json` value
+///   loses its whitespace and key order. [`hydration_select_list`] reads them from there.
 #[cfg(feature = "pg")]
 pub(crate) fn row_json_sql(table_oid: pgrx::pg_sys::Oid, alias: &str) -> Result<String, String> {
     let args = [DatumWithOid::from(table_oid), DatumWithOid::from(alias.to_string())];
-    let overrides = crate::txn_writes::with_check_suppressed(|| {
-        pgrx::Spi::get_one_with_args::<String>(
-            "SELECT string_agg(format('%L, %I.%I::text', a.attname, $2, a.attname), ', ' ORDER BY a.attnum) \
-             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
-             WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND t.typcategory = 'A'",
-            &args,
-        )
+    let sql = format!(
+        "SELECT string_agg(format('%L, %I.%I::text', a.attname, $2, a.attname), ', ' ORDER BY a.attnum) \
+                  FILTER (WHERE t.typcategory IN ('A', 'C') OR 'pg_catalog.xml'::regtype IN (t.oid, t.typbasetype)), \
+                string_agg(format('%L, %I.%I::text', a.attname, $2, a.attname), ', ' ORDER BY a.attnum) \
+                  FILTER (WHERE {JSON_TYPE_SQL}) \
+         FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped"
+    );
+    let (overrides, json_texts) = crate::txn_writes::with_check_suppressed(|| {
+        pgrx::Spi::get_two_with_args::<String, String>(&sql, &args)
     })
     .map_err(|error| error.to_string())?;
-    Ok(match overrides {
-        Some(pairs) => format!("(to_jsonb({alias}.*) || jsonb_build_object({pairs}))"),
-        None => format!("to_jsonb({alias}.*)"),
+    let mut pairs: Vec<String> = overrides.into_iter().collect();
+    if let Some(json_texts) = json_texts {
+        pairs.push(format!(
+            "{JSON_TEXT_KEY_SQL}, jsonb_build_object({json_texts})"
+        ));
+    }
+    Ok(if pairs.is_empty() {
+        format!("to_jsonb({alias}.*)")
+    } else {
+        format!(
+            "(to_jsonb({alias}.*) || jsonb_build_object({}))",
+            pairs.join(", ")
+        )
     })
+}
+
+/// Select list over `jsonb_populate_record(...) AS r`, whose source row jsonb is `row` (built by
+/// [`row_json_sql`]): each column as `r.col`, except that a `json` / `jsonb` column is read from its
+/// exact text when the row carries it. With `patch` (a jsonb expression merged into `row`), a
+/// column the patch names takes the patch's value instead. Generated columns are left out
+/// unless `with_generated`; the order is the columns' own.
+#[cfg(feature = "pg")]
+fn hydration_select_list(
+    table_oid: pgrx::pg_sys::Oid,
+    row: &str,
+    patch: Option<&str>,
+    with_generated: bool,
+) -> Result<String, String> {
+    let args = [
+        DatumWithOid::from(table_oid),
+        DatumWithOid::from(row.to_string()),
+        DatumWithOid::from(patch.map(str::to_string)),
+        DatumWithOid::from(with_generated),
+    ];
+    let sql = format!(
+        "SELECT string_agg(CASE WHEN {JSON_TYPE_SQL} \
+                  THEN format('CASE WHEN %1$s ? (%2$s)%6$s THEN (%1$s -> (%2$s) ->> %3$L)::%4$s ELSE r.%5$I END', \
+                              $2, $${JSON_TEXT_KEY_SQL}$$, a.attname, format_type(a.atttypid, a.atttypmod), a.attname, \
+                              CASE WHEN $3 IS NULL THEN '' ELSE format(' AND NOT %s ? %L', $3, a.attname) END) \
+                  ELSE format('r.%I', a.attname) END, ', ' ORDER BY a.attnum) \
+         FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+         WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND ($4 OR a.attgenerated = '')"
+    );
+    let list = crate::txn_writes::with_check_suppressed(|| {
+        pgrx::Spi::get_one_with_args::<String>(&sql, &args)
+    })
+    .map_err(|error| error.to_string())?;
+    list.ok_or_else(|| "hydrate: table has no insertable columns".to_string())
 }
 
 /// Materializes `pk` into the heap from cold storage if it is not already a
@@ -414,9 +478,10 @@ fn hydrate_pk_impl(
     // step cannot hit the same planner blind spot as step 1 would if
     // combined. ON CONFLICT DO NOTHING absorbs a hot-race between steps.
     let columns = insertable_columns(table_oid)?;
+    let select_list = hydration_select_list(table_oid, "$1", None, false)?;
     let insert_sql = format!(
         "INSERT INTO {quoted} ({columns}) OVERRIDING SYSTEM VALUE \
-         SELECT {columns} FROM jsonb_populate_record(NULL::{quoted}, $1) \
+         SELECT {select_list} FROM jsonb_populate_record(NULL::{quoted}, $1) AS r \
          ON CONFLICT DO NOTHING"
     );
     let statement = koldstore_common::SqlStatement::write("koldstore hydrate_pk", &insert_sql)
@@ -483,9 +548,11 @@ pub(crate) fn hydrate_rows(table_oid: pgrx::pg_sys::Oid, rows: &[serde_json::Val
     }
     let quoted = qualified_relation(table_oid)?.quoted();
     let columns = insertable_columns(table_oid)?;
+    let select_list = hydration_select_list(table_oid, "e.value", None, false)?;
     let insert_sql = format!(
         "INSERT INTO {quoted} ({columns}) OVERRIDING SYSTEM VALUE \
-         SELECT {columns} FROM jsonb_populate_recordset(NULL::{quoted}, $1) \
+         SELECT {select_list} FROM jsonb_array_elements($1) AS e, \
+              LATERAL jsonb_populate_record(NULL::{quoted}, e.value) AS r \
          ON CONFLICT DO NOTHING"
     );
     let statement =
@@ -598,11 +665,15 @@ fn update_row_impl(
         .join(", ");
 
     let row_json = row_json_sql(table_oid, "t")?;
+    // The row's own json / jsonb text survives unless the patch names the column (see
+    // `hydration_select_list`); `src.value` is the row merged with the patch.
+    let select_list = hydration_select_list(table_oid, "src.value", Some("$2::jsonb"), true)?;
     let update_sql = format!(
         "WITH pk AS (SELECT * FROM jsonb_populate_record(NULL::{quoted}, $1)) \
          UPDATE {quoted} AS t \
          SET ({col_list}) = ( \
-           SELECT {col_list} FROM jsonb_populate_record(NULL::{quoted}, {row_json} || $2::jsonb) \
+           SELECT {select_list} FROM (SELECT {row_json} || $2::jsonb AS value) AS src, \
+                LATERAL jsonb_populate_record(NULL::{quoted}, src.value) AS r \
          ) \
          FROM pk \
          WHERE {predicate}"

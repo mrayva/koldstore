@@ -1,0 +1,65 @@
+CREATE TYPE
+CREATE TABLE
+INSERT 0 60
+SELECT 60
+ jn_managed
+------------
+ t
+(1 row)
+
+ jn_flushed
+------------
+ t
+(1 row)
+
+ id | v_sql_null |      v      | cj_sql_null |   j    |               js
+----+------------+-------------+-------------+--------+---------------------------------
+  1 | t          |             | t           |        |
+  2 | f          | {"k": null} | f           | [null] | { "b" : 1,  "a":[ 2 ], "b": 3 }
+  3 | f          | null        | f           | null   |  null
+(3 rows)
+
+ cold_differs
+--------------
+            0
+(1 row)
+
+SET
+UPDATE 30
+UPDATE 30
+RESET
+ hydrated_differs
+------------------
+                0
+(1 row)
+
+ mirror_caught_up
+------------------
+ t
+(1 row)
+
+ jn_reflushed
+--------------
+ t
+(1 row)
+
+ reflushed_differs
+-------------------
+                 0
+(1 row)
+
+ json_nulls | sql_nulls
+------------+-----------
+         20 |        20
+(1 row)
+
+ jn_unmanaged
+--------------
+ t
+(1 row)
+
+ unmanaged_differs
+-------------------
+                 0
+(1 row)
+

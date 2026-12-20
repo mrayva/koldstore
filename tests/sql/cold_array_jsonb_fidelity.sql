@@ -153,9 +153,9 @@ SELECT (SELECT array_agg(id ORDER BY id) FROM sqlreg.jsfid WHERE data ? 'k')
 SET koldstore.hydrate_on_write = on;
 UPDATE sqlreg.jsfid SET n = n;
 RESET koldstore.hydrate_on_write;
--- A JSON null in a jsonb column hydrates as SQL NULL (row JSON cannot tell the two apart); every other
--- value, including bare JSON strings, must be unchanged.
+-- Every value, including bare JSON strings and the JSON null literal (which stays distinct from SQL
+-- NULL since 2026-12-20), must be unchanged.
 SELECT r AS hydrated_probe_mismatch FROM (
-  SELECT r FROM sqlreg.js_probe('sqlreg.jsfid') WHERE r NOT LIKE '5 | %'
+  SELECT r FROM sqlreg.js_probe('sqlreg.jsfid')
   EXCEPT SELECT r FROM sqlreg.js_probe('sqlreg.jsfid_ctl')) d ORDER BY 1;
 SELECT id, data IS NULL AS sql_null, jsonb_typeof(data) AS json_type FROM sqlreg.jsfid WHERE id = 5;

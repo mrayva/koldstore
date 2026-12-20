@@ -1,4 +1,5 @@
--- xml is stored as its text and read back exactly, content fragments and documents alike.
+-- xml is stored as its text and read back exactly, content fragments and documents alike, a leading
+-- <?xml ...?> declaration included.
 
 \set VERBOSITY terse
 \set ON_ERROR_STOP off
@@ -47,5 +48,9 @@ SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS mirror_caught_up;
 SELECT sqlreg.fingerprint('sqlreg.xm', 'id') = sqlreg.fingerprint('sqlreg.xm_ctl', 'id') AS rows_match_after_dml;
 SELECT sqlreg.flush_table('sqlreg.xm'::regclass, true) IS NOT NULL AS xm_reflushed;
 SELECT sqlreg.fingerprint('sqlreg.xm', 'id') = sqlreg.fingerprint('sqlreg.xm_ctl', 'id') AS rows_match_after_reflush;
+-- raw text, declaration included, survives hydration and a second flush
+SELECT a.id AS raw_differs_after_reflush FROM sqlreg.xm a JOIN sqlreg.xm_ctl b USING (id) WHERE a.doc::text IS DISTINCT FROM b.doc::text ORDER BY a.id;
+SELECT doc::text AS hydrated_declaration FROM sqlreg.xm WHERE id = 2;
 SELECT koldstore.unmanage_table('sqlreg.xm'::regclass, true, true) IS NOT NULL AS xm_unmanaged;
 SELECT sqlreg.fingerprint('sqlreg.xm', 'id') = sqlreg.fingerprint('sqlreg.xm_ctl', 'id') AS rows_match_after_unmanage;
+SELECT a.id AS raw_differs_after_unmanage FROM sqlreg.xm a JOIN sqlreg.xm_ctl b USING (id) WHERE a.doc::text IS DISTINCT FROM b.doc::text ORDER BY a.id;
