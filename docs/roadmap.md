@@ -6,7 +6,7 @@ until after that baseline is stable.
 
 ## Priority near-term
 
-1. **Scoped storage** — place each `scope_column` value in its own cold folder
+1. **Scoped storage** — done: each `scope_column` value has its own cold folder (see below)
 2. **Change API** — done: `changes_since` / change-cursor SQL for real-time catch-up
 3. **Compaction** — done: `compact_table` merges overlapping and small cold segments (see below)
 4. **Backup / export** — KoldStore-aware dump, restore, and table/scope archives
@@ -14,31 +14,17 @@ until after that baseline is stable.
 
 ## Scoped storage
 
-Today cold segments use a **table-wide** layout (no per-scope object prefixes):
-
-```text
-{namespace}/{table}/{folder:03}/segment-….parquet
-```
-
-User-scoped tables already enforce scope in hot DML/reads via RLS and
-`koldstore.user_id`, but flushed objects are not yet partitioned by scope value.
-
-**Goal:** for `table_type => 'user'`, write and read cold data under one folder
-per scope value:
+Done ([ADR-010](decisions/010-scoped-cold-storage.md)). For `table_type => 'user'`, cold data
+is written and read under one folder per scope value:
 
 ```text
 {namespace}/{table}/{scopeId}/{folder:03}/segment-….parquet
 ```
 
-Why this matters:
-
-- Physically separates tenant/user data in object storage
-- Makes per-user prune, backup, export, and deletion straightforward
-- Lets merge scan open only the folders for the active session scope
-
-Registration already accepts a `scoped_path_tmpl` default of
-`{namespace}/{tableName}/{scopeId}/`; flush, manifest, and scan need to honor
-it end-to-end.
+Each scope has its own segment group; delete markers follow their row into its scope, and a
+read with a resolvable scope (RLS role, or equality / `IN` on the scope column) opens only
+that scope's segments plus table-wide ones (`tests/sql/scoped_cold_layout.sql`). Changing a
+row's scope is refused: a key has one scope for life.
 
 ## Change API (`changes_since`)
 
@@ -117,8 +103,12 @@ must be **KoldStore-aware** and keep both tiers consistent.
 
 Shipped: `koldstore.backup_manifest` and `koldstore.validate_cold_storage`, plus a documented and
 scripted (`scripts/backup-restore-drill.sh`) physical-backup / PITR procedure, and a retention guard (`koldstore.cold_object_retention_seconds` +
-`purge_deferred_cold_objects`) that defers cold-object deletion so older backups stay restorable. `koldstore.export_table` writes a merged hot+cold snapshot as plain Parquet plus a manifest. `koldstore.import_table` loads an archive into a new empty table. Still open: merging into existing data, a logical-dump story (`pg_dump` is refused for tables with cold data, and the koldstore
-catalog tables are not registered with `pg_extension_config_dump`). The remaining operator
+`purge_deferred_cold_objects`) that defers cold-object deletion so older backups stay restorable. `koldstore.export_table` writes a merged hot+cold snapshot as plain Parquet plus a manifest. `koldstore.import_table` loads an archive into a new empty table. A plain `pg_dump` exports hot and cold rows (the table's `COPY ... TO` is rewritten to the merged view), but the
+restored table is an ordinary table; `koldstore.dump_cold_as_metadata = on` with
+`export_table_metadata` / `import_table_metadata` carries the cold tier instead (see
+[limitations](limitations.md)). Still open: merging an import into existing data, and dumping the
+cold-tier metadata itself (the koldstore catalog tables are not registered with
+`pg_extension_config_dump`). The remaining operator
 surface is tracked in [#103](https://github.com/kalamdb/koldstore/issues/103). `export_table` is
 the archive boundary; merging an import into existing data remains rejected until ownership,
 conflict, and schema rules land.
@@ -168,12 +158,14 @@ Age-based flushing is available as `koldstore_move_after` (`OlderThan` policy; s
 
 ## Query execution
 
-- Parallel custom-scan execution once scoped cold folders land.
+- Parallel custom-scan execution (scoped cold folders, its prerequisite, have landed).
+- Per-column statistics for cold rows (distinct counts, common values) fed to the planner;
+  today `ANALYZE` sees the hot heap only, so `GROUP BY`, `DISTINCT` and join sizing on mostly-cold
+  tables are underestimated (see [limitations](limitations.md)).
 - Additional predicate, projection, and ordering pushdown.
 
 ## Other post-0.1 work
 
 - Segment lifecycle tooling, validation, and repair automation.
-- Explicit cold-row DML APIs (`hydrate_pk`, `update_row`, `delete_row`).
 - In-place primary-key change and key-column type change on tables with cold data (today: `rebuild_table`, which rewrites the table).
 - Production hardening, observability, and performance tuning.

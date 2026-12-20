@@ -294,7 +294,7 @@ any row or object is changed.
 | Renaming/moving-schema a managed table (or its schema) with cold data | supported; the object-store prefix is pinned so cold objects stay where they are | `unsupported_constructs` |
 | `COPY <table> TO ...` (plain table form) on a managed table with cold data | exports hot+cold rows (rewritten to a merged-view query) | `unsupported_constructs` |
 | Any valid identifier (spaces, quotes, dots, slashes, non-ASCII, leading digit, blanks, long names) in schema, table or column | supported | `odd_identifiers` |
-| `DROP TABLE` / `DROP SCHEMA` of managed tables | supported; helper objects removed | `drop_cleanup_objects` |
+| `DROP TABLE` / `DROP SCHEMA` of managed tables | supported; helper objects removed. A drop waits for a running flush of the table to finish (up to `koldstore.flush_job_max_runtime_seconds` plus a minute, or until cancelled when that is 0) and then cancels its queued jobs; since 2026-12-19 (before, a drop during a flush could abort the server) | `drop_cleanup_objects` |
 
 The generated user-scope policy is application-context filtering, not an
 authentication boundary. `koldstore.user_id` is a user-settable GUC, and the
@@ -324,6 +324,17 @@ equality and `IN` on cold data (no cold distinct counts), skewed cold
 distributions, non-indexed columns, and generic plans whose bounds are
 parameters
 ([#124](https://github.com/kalamdb/koldstore/issues/124)).
+
+koldstore keeps no per-column statistics for cold rows (distinct counts, most common
+values, histograms), and `ANALYZE` samples only the hot heap: a table whose rows are
+all cold analyzes as empty. Wherever PostgreSQL reads column statistics directly
+rather than through the scan's row estimate, it therefore sees the hot rows only.
+The visible effect is on group and join sizing: `GROUP BY` / `DISTINCT` result
+sizes, and join selectivity on a column of a mostly-cold table, can be badly
+underestimated (on a 20-row all-cold table, `SELECT DISTINCT` on a text column was
+estimated at 1 group for 20). On large mostly-cold tables that can steer the planner
+into nested loops or undersized hash tables. Building and storing per-segment column
+statistics and feeding them to the planner is not done.
 
 ## Exporting with `pg_duckdb`
 
@@ -690,12 +701,13 @@ and a small-host checklist.
 | Feature | Hot rows | Cold rows |
 |---------|----------|-----------|
 | Supported `SELECT` shapes | Yes | Yes, through `KoldMergeScan` |
-| Primary key enforcement | Yes | No global enforcement; winner resolution only |
+| Planner column statistics (`ANALYZE`) | Yes | No (row counts and cold min/max only) |
+| Primary key enforcement | Yes | Yes (the insert guard refuses a key that exists hot or cold; reads return the newest version) |
 | `UNIQUE` (non-PK) | Yes | Yes (write guard, including partial and expression indexes) |
 | Foreign keys | Yes | Yes (outbound, inbound, managed or not; onto the PK or a non-PK unique key) |
 | PostgreSQL custom indexes | Yes | No |
 | pgvector index search | Yes | No |
 | ParadeDB/BM25 index search | Yes | No, unless separately indexed |
-| Vector column value | Yes | Planned with explicit type support |
-| Exact vector scan | Yes | Possible for narrow scans, slower |
+| Vector column value | Yes | Yes (`vector(n)` flushes and hydrates losslessly) |
+| Exact vector scan | Yes | Yes; slower, narrow scans recommended (segment skipping for plain `ORDER BY ... LIMIT k`) |
 | Approximate vector search | Yes, through pgvector | Future Kalam sidecar index |
