@@ -40,7 +40,6 @@ RESET
 (1 row)
 
 UPDATE 21
-You are now connected to database "koldstore_sql_regression" as user "mrayva".
 SET
 psql:<PATH>: ERROR:  KoldMergeScan stream failed: KoldMergeScan retained too many exact primary-key identities (seen=50, limit=50). Raise koldstore.max_merge_seen_keys for large intentional scans, set it to 0 to disable the cap, or add filters to reduce distinct keys.
 RESET
@@ -59,7 +58,6 @@ RESET
             0
 (1 row)
 
-You are now connected to database "koldstore_sql_regression" as user "mrayva".
 SET
  ex_count_after_rebuild
 ------------------------
@@ -110,7 +108,6 @@ RESET
  t
 (1 row)
 
-You are now connected to database "koldstore_sql_regression" as user "mrayva".
 SET
  ex_count_after_compaction_under_cap
 -------------------------------------

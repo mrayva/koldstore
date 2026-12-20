@@ -41,7 +41,9 @@ SELECT sqlreg.same_content('sqlreg.ex', 'sqlreg.ex_ctl', 'tenant, id') AS ex_con
 
 -- without tuple bounds (segments written before they existed) the box test applies: it cannot tell
 UPDATE koldstore.cold_segment_index SET key_min = NULL, key_max = NULL WHERE table_oid = 'sqlreg.ex'::regclass::oid;
+\set QUIET on
 \c
+\set QUIET off
 SET koldstore.max_merge_seen_keys = 50;
 SELECT count(*) AS ex_count_without_tuple_bounds FROM sqlreg.ex;
 RESET koldstore.max_merge_seen_keys;
@@ -50,7 +52,9 @@ RESET koldstore.max_merge_seen_keys;
 SELECT (koldstore.rebuild_segment_summaries('sqlreg.ex'::regclass, dry_run => true) -> 'tables' -> 0 -> 'key_bounds' ->> 'segments_without_key_bounds')::int > 0 AS ex_dry_run_sees_missing;
 SELECT (koldstore.rebuild_segment_summaries('sqlreg.ex'::regclass) -> 'tables' -> 0 -> 'key_bounds' ->> 'rebuilt')::int > 0 AS ex_rebuilt;
 SELECT (koldstore.rebuild_segment_summaries('sqlreg.ex'::regclass) -> 'tables' -> 0 -> 'key_bounds' ->> 'remaining')::int AS ex_remaining;
+\set QUIET on
 \c
+\set QUIET off
 SET koldstore.max_merge_seen_keys = 50;
 SELECT count(*) AS ex_count_after_rebuild FROM sqlreg.ex;
 RESET koldstore.max_merge_seen_keys;
@@ -74,7 +78,9 @@ SELECT sqlreg.same_content('sqlreg.ex', 'sqlreg.ex_ctl', 'tenant, id') AS ex_con
 -- repeat has nothing to do
 SELECT (koldstore.compact_table('sqlreg.ex'::regclass, grace_seconds => 3600) ->> 'compacted')::boolean AS ex_compacted;
 SELECT sqlreg.same_content('sqlreg.ex', 'sqlreg.ex_ctl', 'tenant, id') AS ex_content_after_compaction;
+\set QUIET on
 \c
+\set QUIET off
 SET koldstore.max_merge_seen_keys = 50;
 SELECT count(*) AS ex_count_after_compaction_under_cap FROM sqlreg.ex;
 RESET koldstore.max_merge_seen_keys;
