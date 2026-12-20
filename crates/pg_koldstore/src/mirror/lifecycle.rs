@@ -70,10 +70,9 @@ pub(crate) fn prepare_capture() -> Result<(), String> {
     // Native advisory locking and slot discovery avoid SPI assigning the
     // parent transaction an XID before the autonomous worker finds its
     // consistent point.
-    native_slot_provision_lock(database_oid, true)?;
-    let prepared = prepare_slot_locked(database_oid, &slot);
-    native_slot_provision_lock(database_oid, false)?;
-    prepared?;
+    let provision_lock = SlotProvisionLock::acquire(database_oid)?;
+    prepare_slot_locked(database_oid, &slot)?;
+    drop(provision_lock);
     // Held until manage_table commits. Cleanup takes the same lock, preventing
     // it from removing infrastructure between slot preparation and catalog
     // activation.
@@ -166,6 +165,26 @@ unsafe extern "C-unwind" fn advisory_unlock_int4(
 
 type AdvisoryFunction =
     unsafe extern "C-unwind" fn(pgrx::pg_sys::FunctionCallInfo) -> pgrx::pg_sys::Datum;
+
+/// The slot provision lock, released when dropped. It is a session lock, so an
+/// aborted transaction does not release it: a cancel or a timeout while the
+/// provisioner creates the slot unwinds through this guard, and without it the
+/// session would keep the lock and block every later manage_table in the
+/// database until it disconnected.
+struct SlotProvisionLock(u32);
+
+impl SlotProvisionLock {
+    fn acquire(database_oid: u32) -> Result<Self, String> {
+        native_slot_provision_lock(database_oid, true)?;
+        Ok(Self(database_oid))
+    }
+}
+
+impl Drop for SlotProvisionLock {
+    fn drop(&mut self) {
+        let _ = native_slot_provision_lock(self.0, false);
+    }
+}
 
 /// Takes (`acquire`) or releases the session lock that serializes slot provisioning in a
 /// database. Taking it polls the non-blocking variant (see [`crate::sql::job_lock::poll_lock`]):
