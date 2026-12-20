@@ -40,9 +40,11 @@ SELECT koldstore.manage_table(table_name => 'sqlreg.acd'::regclass, storage => '
 -- Two small segments written before the change.
 INSERT INTO sqlreg.acd SELECT i, 'v' || i FROM generate_series(1, 10) i;
 INSERT INTO sqlreg.acd_plain SELECT i, 'v' || i FROM generate_series(1, 10) i;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS caught_up_1;
 SELECT sqlreg.flush_table('sqlreg.acd'::regclass) IS NOT NULL AS flushed_1;
 INSERT INTO sqlreg.acd SELECT i, 'v' || i FROM generate_series(11, 20) i;
 INSERT INTO sqlreg.acd_plain SELECT i, 'v' || i FROM generate_series(11, 20) i;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS caught_up_2;
 SELECT sqlreg.flush_table('sqlreg.acd'::regclass) IS NOT NULL AS flushed_2;
 -- Changes still in the mirror when the column is added.
 INSERT INTO sqlreg.acd SELECT i, 'v' || i FROM generate_series(21, 25) i;

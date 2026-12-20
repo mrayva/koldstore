@@ -10,6 +10,11 @@ CREATE TABLE
 
 INSERT 0 10
 INSERT 0 10
+ caught_up_1
+-------------
+ t
+(1 row)
+
  flushed_1
 -----------
  t
@@ -17,6 +22,11 @@ INSERT 0 10
 
 INSERT 0 10
 INSERT 0 10
+ caught_up_2
+-------------
+ t
+(1 row)
+
  flushed_2
 -----------
  t
