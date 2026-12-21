@@ -124,10 +124,14 @@ pub(crate) fn plan_fk_child_guards(source: &koldstore_common::QualifiedTableName
         let function = format!("koldstore.{}", quote(&name));
         let json = |cols: &[String]| quote_sql_literal(&serde_json::to_string(cols).unwrap_or_default());
         let update_of = fk.fk_cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
+        // NEW carries each json / jsonb column's exact text too, so a JSON null key is not taken
+        // for SQL NULL (which references nothing).
+        let new_row = super::record_json_sql(pgrx::pg_sys::Oid::from(fk.child_oid), "NEW")
+            .unwrap_or_else(|_| "to_jsonb(NEW)".to_string());
         statements.push(format!(
             "CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER \
              SET search_path = pg_catalog, koldstore AS $$ BEGIN \
-             PERFORM koldstore._cold_fk_child_hydrate({}::oid, {}::jsonb, {}::jsonb, to_jsonb(NEW)); RETURN NEW; END; $$",
+             PERFORM koldstore._cold_fk_child_hydrate({}::oid, {}::jsonb, {}::jsonb, {new_row}); RETURN NEW; END; $$",
             parent_oid.to_u32(),
             json(&fk.fk_cols),
             json(&fk.ref_cols),
@@ -150,14 +154,20 @@ pub fn cold_fk_child_hydrate_pg(parent_oid: pgrx::pg_sys::Oid, fk_cols: pgrx::Js
     let fk_cols: Vec<String> = serde_json::from_value(fk_cols.0).unwrap_or_else(|e| pgrx::error!("cold-DML FK guard failed: {e}"));
     let ref_cols: Vec<String> = serde_json::from_value(ref_cols.0).unwrap_or_else(|e| pgrx::error!("cold-DML FK guard failed: {e}"));
     let mut pk = serde_json::Map::new();
+    let mut json_texts = serde_json::Map::new();
     for (fk, reference) in fk_cols.iter().zip(&ref_cols) {
-        match new_row.0.get(fk).filter(|value| !value.is_null()) {
-            // MATCH SIMPLE: any NULL column disables the check.
-            None => return,
-            Some(value) => {
-                pk.insert(reference.clone(), value.clone());
-            }
+        // MATCH SIMPLE: any NULL column disables the check. A json / jsonb column holding the JSON
+        // null literal is not NULL: its exact text, carried alongside, tells the two apart.
+        if super::row_column_is_null(&new_row.0, fk) {
+            return;
         }
+        pk.insert(reference.clone(), new_row.0.get(fk).cloned().unwrap_or(serde_json::Value::Null));
+        if let Some(text) = super::row_json_text(&new_row.0, fk) {
+            json_texts.insert(reference.clone(), text.clone());
+        }
+    }
+    if !json_texts.is_empty() {
+        pk.insert(super::JSON_TEXT_KEY.to_string(), serde_json::Value::Object(json_texts));
     }
     let pk = serde_json::Value::Object(pk);
     let fail = |e: String| -> ! { pgrx::error!("cold-DML FK guard failed: {e}") };
@@ -170,22 +180,19 @@ pub fn cold_fk_child_hydrate_pg(parent_oid: pgrx::pg_sys::Oid, fk_cols: pgrx::Js
         return;
     }
     // The key references a non-PK unique key: find the cold parent by those columns.
-    let quoted = super::qualified_relation(parent_oid).unwrap_or_else(|e| fail(e)).quoted();
     let quote = koldstore_common::sql::ident::quote_ident;
     let on = ref_cols.iter().map(|c| format!("t.{0} = p.{0}", quote(c))).collect::<Vec<_>>().join(" AND ");
-    let where_sql = format!(
-        "EXISTS (SELECT 1 FROM jsonb_populate_record(NULL::{quoted}, {}::jsonb) AS p WHERE {on})",
-        quote_sql_literal(&pk.to_string())
-    );
+    let parent_row_sql = super::populated_row_sql(parent_oid, &format!("{}::jsonb", quote_sql_literal(&pk.to_string())))
+        .unwrap_or_else(|e| fail(e));
+    let where_sql = format!("EXISTS (SELECT 1 FROM {parent_row_sql} AS p WHERE {on})");
     super::fk_guard::hydrate_cold_parent_matching(parent_oid, &where_sql).unwrap_or_else(|e| fail(e));
 }
 
 fn hot_exists(table_oid: pgrx::pg_sys::Oid, pk: &serde_json::Value, ref_cols: &[String]) -> Result<bool, String> {
     let quoted = super::qualified_relation(table_oid)?.quoted();
     let predicate = super::pk_join_predicate(ref_cols);
-    let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM {quoted} AS t, jsonb_populate_record(NULL::{quoted}, $1) AS pk WHERE {predicate})"
-    );
+    let key_row_sql = super::populated_row_sql(table_oid, "$1")?;
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {quoted} AS t, {key_row_sql} AS pk WHERE {predicate})");
     let args = [DatumWithOid::from(pgrx::JsonB(pk.clone()))];
     let _hot_only = crate::merge_scan::pg::HotOnlyRelation::new(table_oid);
     crate::txn_writes::with_check_suppressed(|| pgrx::Spi::get_one_with_args::<bool>(&sql, &args))

@@ -112,9 +112,21 @@ pub(crate) fn plan_fk_parent_guards(source: &koldstore_common::QualifiedTableNam
         let trigger = koldstore_common::sql::ident::quote_ident(&name);
         let json = |cols: &[String]| quote_sql_literal(&serde_json::to_string(cols).unwrap_or_default());
         let update_of = fk.ref_cols.iter().map(|c| koldstore_common::sql::ident::quote_ident(c)).collect::<Vec<_>>().join(", ");
+        // OLD / NEW carry each json / jsonb column's exact text too, so a JSON null key is not taken
+        // for SQL NULL (which references nothing).
+        let parent_oid = pgrx::Spi::get_one::<pgrx::pg_sys::Oid>(&format!("SELECT {}::regclass::oid", quote_sql_literal(&fk.parent)))
+            .ok()
+            .flatten();
+        let record = |var: &str| {
+            parent_oid
+                .and_then(|oid| super::record_json_sql(oid, var).ok())
+                .unwrap_or_else(|| format!("to_jsonb({var})"))
+        };
+        let old_row = record("OLD");
+        let new_row = record("NEW");
         let check = |new: &str| {
             format!(
-                "PERFORM koldstore._cold_fk_parent_guard_check({}::oid, TG_RELID, {}::jsonb, {}::jsonb, to_jsonb(OLD), {new}, {});",
+                "PERFORM koldstore._cold_fk_parent_guard_check({}::oid, TG_RELID, {}::jsonb, {}::jsonb, {old_row}, {new}, {});",
                 child_oid.to_u32(),
                 json(&fk.fk_cols),
                 json(&fk.ref_cols),
@@ -126,7 +138,7 @@ pub(crate) fn plan_fk_parent_guards(source: &koldstore_common::QualifiedTableNam
              SET search_path = pg_catalog, koldstore AS $$ BEGIN \
              IF TG_OP = 'DELETE' THEN {} RETURN OLD; END IF; {} RETURN NEW; END; $$",
             check("NULL"),
-            check("to_jsonb(NEW)")
+            check(&new_row)
         ));
         statements.push(format!(
             "CREATE TRIGGER {trigger} BEFORE DELETE OR UPDATE OF {update_of} ON {} \
@@ -145,7 +157,6 @@ fn cold_children(
     parent_row: &serde_json::Value,
 ) -> Result<i64, String> {
     let child = super::qualified_relation(child_oid)?.quoted();
-    let parent = super::qualified_relation(parent_oid)?.quoted();
     let quote = koldstore_common::sql::ident::quote_ident;
     let join = fk_cols
         .iter()
@@ -153,7 +164,8 @@ fn cold_children(
         .map(|(f, r)| format!("t.{} = p.{}", quote(f), quote(r)))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let sql = format!("SELECT count(*) FROM {child} AS t, jsonb_populate_record(NULL::{parent}, $1) AS p WHERE {join}");
+    let parent_row_sql = super::populated_row_sql(parent_oid, "$1")?;
+    let sql = format!("SELECT count(*) FROM {child} AS t, {parent_row_sql} AS p WHERE {join}");
     let args = [DatumWithOid::from(pgrx::JsonB(parent_row.clone()))];
     let run = || -> Result<i64, String> {
         crate::txn_writes::with_check_suppressed(|| pgrx::Spi::get_one_with_args::<i64>(&sql, &args))
@@ -186,11 +198,14 @@ pub fn cold_fk_parent_guard_check_pg(
     // `update_row`): those run ordinary DELETE/UPDATE statements whose cold children still count.
     let fk_cols: Vec<String> = serde_json::from_value(fk_cols.0).unwrap_or_else(|e| pgrx::error!("cold-DML FK guard failed: {e}"));
     let ref_cols: Vec<String> = serde_json::from_value(ref_cols.0).unwrap_or_else(|e| pgrx::error!("cold-DML FK guard failed: {e}"));
-    if ref_cols.iter().any(|col| old_row.0.get(col).is_none_or(serde_json::Value::is_null)) {
+    if ref_cols.iter().any(|col| super::row_column_is_null(&old_row.0, col)) {
         return;
     }
     if let Some(new) = &new_row {
-        if ref_cols.iter().all(|col| new.0.get(col) == old_row.0.get(col)) {
+        if ref_cols.iter().all(|col| {
+            new.0.get(col) == old_row.0.get(col)
+                && super::row_json_text(&new.0, col) == super::row_json_text(&old_row.0, col)
+        }) {
             return;
         }
     }
@@ -237,7 +252,6 @@ fn hydrate_cold_children(
     ref_cols: &[String],
     parent_row: &serde_json::Value,
 ) -> Result<(), String> {
-    let parent = super::qualified_relation(parent_oid)?.quoted();
     let quote = koldstore_common::sql::ident::quote_ident;
     let join = fk_cols
         .iter()
@@ -245,10 +259,9 @@ fn hydrate_cold_children(
         .map(|(f, r)| format!("t.{} = p.{}", quote(f), quote(r)))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let where_sql = format!(
-        "EXISTS (SELECT 1 FROM jsonb_populate_record(NULL::{parent}, {}::jsonb) AS p WHERE {join})",
-        quote_sql_literal(&parent_row.to_string())
-    );
+    let parent_row_sql =
+        super::populated_row_sql(parent_oid, &format!("{}::jsonb", quote_sql_literal(&parent_row.to_string())))?;
+    let where_sql = format!("EXISTS (SELECT 1 FROM {parent_row_sql} AS p WHERE {join})");
     hydrate_cold_matching(child_oid, &where_sql)
 }
 

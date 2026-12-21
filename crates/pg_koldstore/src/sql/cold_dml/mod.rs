@@ -475,7 +475,7 @@ pub(crate) fn row_json_text<'a>(
 }
 
 /// [`JSON_TEXT_KEY_SQL`] as the key itself.
-const JSON_TEXT_KEY: &str = "\u{1}koldstore_json_text";
+pub(crate) const JSON_TEXT_KEY: &str = "\u{1}koldstore_json_text";
 
 /// Select list over `jsonb_populate_record(...) AS r`, whose source row jsonb is `row` (built by
 /// [`row_json_sql`]): each column as `r.col`, except that a `json` / `jsonb` column is read from its

@@ -1,0 +1,66 @@
+CREATE TABLE
+INSERT 0 4
+CREATE TABLE
+INSERT 0 60
+ fjc_managed
+-------------
+ t
+(1 row)
+
+ fjc_flushed
+-------------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  update or delete on table violates foreign key constraint "fjc_pk_fkey": 1 archived (cold) row(s) of a koldstore-managed table still reference this key
+psql:<PATH>: ERROR:  update or delete on table violates foreign key constraint "fjc_pk_fkey": 1 archived (cold) row(s) of a koldstore-managed table still reference this key
+psql:<PATH>: ERROR:  update or delete on table violates foreign key constraint "fjc_pk_fkey": 1 archived (cold) row(s) of a koldstore-managed table still reference this key
+DELETE 1
+UPDATE 1
+ parents_left
+--------------
+ 1,4,null
+(1 row)
+
+CREATE TABLE
+INSERT 0 2
+CREATE TABLE
+INSERT 0 60
+ fcc_managed
+-------------
+ t
+(1 row)
+
+ fcc_flushed
+-------------
+ t
+(1 row)
+
+DELETE 1
+ null_children_left | other_children_left
+--------------------+---------------------
+                  0 |                   1
+(1 row)
+
+CREATE TABLE
+INSERT 0 60
+ fip_managed
+-------------
+ t
+(1 row)
+
+ fip_flushed
+-------------
+ t
+(1 row)
+
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+psql:<PATH>: ERROR:  insert or update on table "fic" violates foreign key constraint "fic_pk_fkey"
+    children
+-----------------
+ 5,null,SQL NULL
+(1 row)
+
