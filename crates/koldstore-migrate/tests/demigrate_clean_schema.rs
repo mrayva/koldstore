@@ -23,7 +23,7 @@ fn clean_schema_demigration_rehydrates_from_logical_reader_without_system_column
         .collect::<Vec<_>>()
         .join("\n");
 
-    assert!(sql.contains("CREATE TEMP TABLE pg_koldstore_demigrate_42 AS SELECT * FROM koldstore.logical_items_current"));
+    assert!(sql.contains("CREATE TEMP TABLE pg_koldstore_demigrate_42 ON COMMIT DROP AS SELECT * FROM koldstore.logical_items_current"));
     assert!(sql.contains("TRUNCATE TABLE ONLY \"app\".\"items\""));
     assert!(sql.contains("SELECT %1$s FROM pg_koldstore_demigrate_42"));
     assert!(sql.contains("DROP TABLE IF EXISTS \"koldstore\".\"items__cl\""));

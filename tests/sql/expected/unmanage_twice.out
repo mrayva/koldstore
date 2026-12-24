@@ -1,0 +1,44 @@
+SET
+CREATE TABLE
+INSERT 0 5
+ managed_1
+-----------
+ t
+(1 row)
+
+ flushed_1
+-----------
+ t
+(1 row)
+
+ unmanaged_1
+-------------
+ t
+(1 row)
+
+ temp_copies
+-------------
+           0
+(1 row)
+
+ managed_2
+-----------
+ t
+(1 row)
+
+ flushed_2
+-----------
+ t
+(1 row)
+
+ unmanaged_2
+-------------
+ t
+(1 row)
+
+ n |       vs
+---+----------------
+ 5 | v1,v2,v3,v4,v5
+(1 row)
+
+DROP TABLE

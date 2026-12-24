@@ -217,7 +217,10 @@ pub fn plan_rehydrate_heap(
     let create_temp = SqlStatement::write(
         "demigrate rehydrate current rows",
         &format!(
-            "CREATE TEMP TABLE {temp_table} AS SELECT * FROM {}",
+            // ON COMMIT DROP: the copy is only needed until the heap is refilled below, in this same
+            // transaction; kept for the session it held every row and made a second unmanage of the
+            // table in the session fail ("relation already exists").
+            "CREATE TEMP TABLE {temp_table} ON COMMIT DROP AS SELECT * FROM {}",
             context.logical_reader_name
         ),
     )
