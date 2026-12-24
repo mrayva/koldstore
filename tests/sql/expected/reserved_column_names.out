@@ -1,0 +1,80 @@
+SET
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+psql:<PATH>: ERROR:  migrate table failed: column name "seq" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+psql:<PATH>: ERROR:  migrate table failed: column name "op" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+psql:<PATH>: ERROR:  migrate table failed: column name "seq" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+psql:<PATH>: ERROR:  migrate table failed: column name "_schema_version" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+ managed_count
+---------------
+             0
+(1 row)
+
+DROP TABLE
+CREATE TABLE
+INSERT 0 40
+SELECT 40
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ has_cold
+----------
+ t
+(1 row)
+
+ same_rows
+-----------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: "sqlreg.rc" is managed by koldstore, and column name "op" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+psql:<PATH>: ERROR:  koldstore: "sqlreg.rc" is managed by koldstore, and column name "deleted" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+psql:<PATH>: ERROR:  koldstore: "sqlreg.rc" is managed by koldstore, and column name "seq" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+psql:<PATH>: ERROR:  koldstore: "sqlreg.rc" is managed by koldstore, and column name "_op" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+psql:<PATH>: ERROR:  koldstore: "sqlreg.rc" is managed by koldstore, and column name "schema_version" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+    columns_after_refusals
+-------------------------------
+ id, Seq, OP, deleted_at, note
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+ same_rows_after_rename
+------------------------
+ t
+(1 row)
+
+CREATE TABLE
+CREATE TABLE
+INSERT 0 20
+ managed_partition
+-------------------
+ t
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: "sqlreg.rcp_1" is managed by koldstore, and column name "seq" is reserved by koldstore for its own cold-file fields (seq, op, deleted, schema_version, _seq, _op, _deleted, _schema_version); rename the column
+ parent_has_seq
+----------------
+              0
+(1 row)
+
+ unmanaged_partition
+---------------------
+ t
+(1 row)
+
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE

@@ -220,6 +220,14 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   percent-encoded in object-store prefixes, so a name like `../x` cannot leave
   its own prefix. Names that were plain ASCII keep exactly the names and paths
   they had before. PostgreSQL's own 63-byte identifier limit still applies.
+  Eight column names are reserved: `seq`, `op`, `deleted`, `schema_version` and
+  `_seq`, `_op`, `_deleted`, `_schema_version`. Every cold file carries koldstore's own
+  per-row fields under these names (and the change-log mirror keeps `seq` and `op` beside
+  the key), so `manage_table` refuses a table with such a column, and an `ALTER TABLE`
+  that adds or renames a column to one on a managed table is rolled back. Names match
+  exactly, so `"Seq"` or `"OP"` are fine. Before 2026-12-24 such a column was accepted,
+  and after its first flush the table could not be read (with `op`, not even
+  `count(*)`), although the values were written to its cold files.
 
 - `ALTER TABLE ... RENAME TO`, `ALTER TABLE ... SET SCHEMA` and
   `ALTER SCHEMA ... RENAME TO` work on managed tables. Object-store paths are

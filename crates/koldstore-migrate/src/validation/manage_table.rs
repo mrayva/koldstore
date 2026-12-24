@@ -159,6 +159,15 @@ pub fn validate_manage_table(
         return Err(MigrationConstraintError::MissingStorage);
     }
 
+    if let Some(column) = context
+        .migration
+        .columns
+        .iter()
+        .find(|column| koldstore_schema::is_reserved_column_name(&column.name))
+    {
+        return Err(MigrationConstraintError::ReservedColumnName(column.name.clone()));
+    }
+
     let mut options = ManageTableOptions::default();
     let compression = parse_compression(context.compression)?;
     options = options.with_compression(compression);

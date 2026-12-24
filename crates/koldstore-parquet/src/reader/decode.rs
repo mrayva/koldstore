@@ -136,17 +136,7 @@ pub(super) fn projection_mask(
 }
 
 fn is_clean_metadata_column(name: &str) -> bool {
-    matches!(
-        name,
-        "seq"
-            | "op"
-            | "deleted"
-            | "schema_version"
-            | "_seq"
-            | "_op"
-            | "_deleted"
-            | "_schema_version"
-    )
+    koldstore_schema::is_reserved_column_name(name)
 }
 
 pub(super) fn clean_rows_from_batch(

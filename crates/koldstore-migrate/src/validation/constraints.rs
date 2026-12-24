@@ -89,6 +89,9 @@ pub enum MigrationConstraintError {
     /// Explicit migration ordering names a column absent from the table.
     #[error("migration order column `{0}` does not exist")]
     MissingOrderColumn(String),
+    /// A column is named like one of koldstore's own cold-file fields.
+    #[error("{}", koldstore_schema::reserved_column_message(.0))]
+    ReservedColumnName(String),
     /// Enum primary keys cannot be paged by the flush keyset.
     #[error("primary key column `{0}` is an enum, which is not supported as a key")]
     EnumPrimaryKey(String),

@@ -340,6 +340,9 @@ SELECT koldstore.manage_table(
 ```
 
 Registers a heap table for KoldStore management with structured flush settings.
+A table with a column named `seq`, `op`, `deleted`, `schema_version` or one of their
+`_`-prefixed forms is refused: those names belong to koldstore's own cold-file fields (see
+[Limitations](limitations.md)).
 `hot_row_limit` is required in the call (pass `NULL` for hot-only tables).
 `table_type` defaults to `shared`; optional `scope_column`,
 `migration_order_by`, `compression`, and `target_file_size_mb` arguments are

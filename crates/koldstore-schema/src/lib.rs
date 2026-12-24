@@ -9,6 +9,7 @@
 pub mod catalog_column;
 pub mod evolution;
 pub mod pg_type;
+pub mod reserved;
 pub mod schema_registry;
 pub mod state;
 pub mod type_matrix;
@@ -19,6 +20,7 @@ pub use evolution::{
     SchemaEvolutionInput,
 };
 pub use pg_type::{PgIntegerArrayOid, PgType, SchemaError};
+pub use reserved::{is_reserved_column_name, reserved_column_message, RESERVED_COLUMN_NAMES};
 pub use schema_registry::{SchemaColumn, SchemaRegistryEntry};
 pub use state::MirrorInitializationState;
 pub use type_matrix::{normalize_type_name, TypeMatrix};

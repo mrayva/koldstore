@@ -111,6 +111,15 @@ fn refresh_active_schema_if_changed_as_owner(
     // Always re-introspect: the merge-scan migration catalog cache can still
     // hold the pre-ALTER shape, which would hide unsupported type additions.
     let catalog = load_migration_catalog(table_oid_u32)?;
+    // A column added or renamed to a name of koldstore's own cold-file fields would sit beside that
+    // field in every file flushed from now on; the ALTER TABLE hook rolls such a change back.
+    if let Some(column) = catalog
+        .columns
+        .iter()
+        .find(|column| koldstore_schema::is_reserved_column_name(&column.name))
+    {
+        return Err(koldstore_schema::reserved_column_message(&column.name));
+    }
     let current_columns = catalog
         .columns
         .iter()

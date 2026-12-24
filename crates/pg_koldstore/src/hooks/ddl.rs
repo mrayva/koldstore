@@ -325,6 +325,16 @@ mod process_utility {
                                     crate::txn_writes::relation_display_name(target)
                                 );
                             }
+                            // A column named like a koldstore cold-file field (`seq`, `op`, ...)
+                            // would make the table unreadable after its next flush.
+                            if reserved_column_name(&error)
+                                && crate::catalog::cache::is_managed_relation(target)
+                            {
+                                pgrx::error!(
+                                    "koldstore: \"{}\" is managed by koldstore, and {error}",
+                                    crate::txn_writes::relation_display_name(target)
+                                );
+                            }
                             // A change the cold segments cannot be read under is refused outright
                             // (rolling the ALTER back); otherwise queries would start failing.
                             if unsafe_for_cold_data(&error) && managed_with_cold_data(target) {
@@ -616,6 +626,10 @@ mod process_utility {
             .min()
             .unwrap_or(rest.len());
         &rest[..end]
+    }
+
+    fn reserved_column_name(error: &str) -> bool {
+        error.contains("reserved by koldstore")
     }
 
     fn unsafe_for_cold_data(error: &str) -> bool {
