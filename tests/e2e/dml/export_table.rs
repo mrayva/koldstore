@@ -5,6 +5,7 @@ use crate::common;
 use anyhow::Result;
 use arrow_array::{cast::AsArray, Array, Int64Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use tokio_postgres::error::SqlState;
 
 #[tokio::test]
 async fn export_table_writes_merged_snapshot() -> Result<()> {
@@ -249,15 +250,15 @@ async fn export_table_writes_merged_snapshot() -> Result<()> {
             .get(0);
         assert_eq!(none, 0);
 
-        for target in [imp.as_str(), rel.as_str()] {
-            let again = db
-                .client
-                .simple_query(&format!(
-                    "SELECT koldstore.import_table('{target}'::regclass, '{storage}', 'exp/run1')"
-                ))
-                .await;
-            assert!(again.is_err(), "import into {target} must be refused");
-        }
+        // The source itself already holds every archived key, hot or cold: the default refuses.
+        let again = db
+            .client
+            .simple_query(&format!(
+                "SELECT koldstore.import_table('{rel}'::regclass, '{storage}', 'exp/run1')"
+            ))
+            .await;
+        let code = again.as_ref().err().and_then(|e| e.code().cloned());
+        assert_eq!(code, Some(SqlState::UNIQUE_VIOLATION), "{again:?}");
         db.client
             .batch_execute(&format!("CREATE TABLE {imp}2 (id bigint PRIMARY KEY)"))
             .await?;
@@ -268,6 +269,127 @@ async fn export_table_writes_merged_snapshot() -> Result<()> {
             ))
             .await;
         assert!(narrow.is_err(), "a target missing archive columns must be refused");
+    }
+    Ok(())
+}
+
+/// Rows of `relation` as `id:title`, in key order.
+async fn id_titles(db: &common::TestDb, relation: &str) -> Result<Vec<String>> {
+    Ok(db
+        .client
+        .query(&format!("SELECT id::text || ':' || title FROM {relation} ORDER BY id"), &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect())
+}
+
+/// Expected `id:title` rows after merging the archive (ids 1..=50, `item-…` titles) into a target
+/// holding ids 41..=70 titled `target`: `archive_wins` decides the overlap 41..=50.
+fn merged(archive_wins: bool) -> Vec<String> {
+    (1..=70)
+        .map(|id| {
+            if id <= 40 || (id <= 50 && archive_wins) {
+                format!("{id}:item-{id:06}")
+            } else {
+                format!("{id}:target")
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn import_table_merges_into_existing_rows() -> Result<()> {
+    for target in common::scenario_pg_matrix() {
+        let db = common::TestDb::start(target, "import_merge").await?;
+        let source = db.create_indexed_items_table("merge_src", 50).await?;
+        let src = &source.relation;
+        db.manage_shared(src, "id").await?;
+        db.flush_table_with_force(src, true).await?;
+        let storage = &db.storage_name;
+        db.client
+            .query_one(
+                &format!("SELECT koldstore.export_table('{src}'::regclass, '{storage}', 'exp/m1')::text"),
+                &[],
+            )
+            .await?;
+        // Native conflict handling must not depend on the caller's session setting.
+        db.client
+            .batch_execute("SET koldstore.hydrate_on_write = off")
+            .await?;
+        let import = |table: String, mode: &'static str| {
+            let sql = format!(
+                "SELECT koldstore.import_table('{table}'::regclass, '{storage}', 'exp/m1', '{mode}')::text"
+            );
+            let client = &db.client;
+            async move {
+                client.query_one(&sql, &[]).await.map(|row| {
+                    serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(0)).unwrap()
+                })
+            }
+        };
+
+        for managed in [false, true] {
+            for mode in ["skip", "replace"] {
+                let table = db.relation(&format!("merge_{mode}_{}", if managed { "m" } else { "p" }));
+                db.client
+                    .batch_execute(&format!(
+                        "CREATE TABLE {table} (LIKE {src} INCLUDING ALL);
+                         INSERT INTO {table} (id, account_id, title, qty, category)
+                         SELECT g, 1, 'target', 1, 'odd' FROM generate_series(41, 70) g"
+                    ))
+                    .await?;
+                if managed {
+                    db.manage_shared(&table, "id").await?;
+                    db.flush_table_with_force(&table, true).await?;
+                    let hot: i64 = db
+                        .client
+                        .query_one(&format!("SELECT hot_row_count FROM koldstore.manifest WHERE table_oid = '{table}'::regclass"), &[])
+                        .await?
+                        .get(0);
+                    assert_eq!(hot, 0, "the managed target's rows must all be cold");
+                }
+
+                // The default stops at the first existing key and leaves the target as it was.
+                let refused = import(table.clone(), "error").await;
+                let code = refused.as_ref().err().and_then(|e| e.code().cloned());
+                assert_eq!(code, Some(SqlState::UNIQUE_VIOLATION), "{table}: {refused:?}");
+                assert_eq!(id_titles(&db, &table).await?, merged(false)[40..], "{table}");
+
+                let done = import(table.clone(), mode)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{table} {mode}: {:?}", e.as_db_error()))?;
+                assert_eq!(done["rows"], 50, "{done}");
+                assert_eq!(done["managed"], managed, "{done}");
+                let (written, skipped) = if mode == "skip" { (40, 10) } else { (50, 0) };
+                assert_eq!((done["written"].as_i64(), done["skipped"].as_i64()), (Some(written), Some(skipped)), "{done}");
+                assert_eq!(id_titles(&db, &table).await?, merged(mode == "replace"), "{table} {mode}");
+                let setting: String = db
+                    .client
+                    .query_one("SELECT current_setting('koldstore.hydrate_on_write')", &[])
+                    .await?
+                    .get(0);
+                assert_eq!(setting, "off", "the import must not leave hydrate_on_write on");
+
+                if managed {
+                    // Flushed again, every key is still there exactly once.
+                    db.flush_table_with_force(&table, true).await?;
+                    assert_eq!(id_titles(&db, &table).await?, merged(mode == "replace"), "{table} after flush");
+                }
+            }
+        }
+
+        // An empty target is still the plain case; `replace` needs a primary key; unknown modes fail.
+        let bare = db.relation("merge_bare");
+        db.client
+            .batch_execute(&format!("CREATE TABLE {bare} (LIKE {src} INCLUDING DEFAULTS)"))
+            .await?;
+        let refused = import(bare.clone(), "replace").await;
+        assert!(format!("{refused:?}").contains("needs a primary key"), "{refused:?}");
+        let refused = import(bare.clone(), "merge").await;
+        assert!(format!("{refused:?}").contains("on_conflict must be"), "{refused:?}");
+        let done = import(bare.clone(), "skip").await?;
+        assert_eq!(done["written"], 50, "{done}");
     }
     Ok(())
 }

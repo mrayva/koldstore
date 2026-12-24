@@ -629,7 +629,8 @@ AS 'MODULE_PATHNAME', 'export_table_pg_wrapper';
 CREATE FUNCTION koldstore."import_table"(
 	"table_name" regclass,
 	"storage" TEXT,
-	"prefix" TEXT
+	"prefix" TEXT,
+	"on_conflict" TEXT DEFAULT 'error'
 ) RETURNS jsonb
 STRICT SECURITY DEFINER
 LANGUAGE c

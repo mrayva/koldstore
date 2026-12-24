@@ -1,10 +1,19 @@
-//! `koldstore.import_table`: loads a `koldstore.export_table` archive into an empty plain table.
+//! `koldstore.import_table`: loads a `koldstore.export_table` archive into a table.
 //!
-//! The target is an ordinary, unmanaged table the caller created (for example from `pg_dump
-//! --schema-only`); the archive's rows are inserted into its heap in one transaction, so a failure
-//! leaves it empty. Management and flushing to cold storage are separate, later steps
-//! (`manage_table`). Keeping the target new and empty is what avoids any ownership, conflict or
-//! schema-merge rules.
+//! The target is an ordinary table: a new empty one (for example from `pg_dump --schema-only`),
+//! one that already holds rows, or a managed table. The archive's rows are inserted in one
+//! transaction, so a failure leaves the target as it was. Rows go into the heap; on a managed table
+//! they are hot rows that the next flush moves to cold storage like any other insert.
+//!
+//! A key that is already present is handled by `on_conflict`:
+//!
+//! - `error` (default): the import fails with PostgreSQL's unique violation. On a managed table the
+//!   insert guard raises the same error for a key that exists only in cold storage.
+//! - `skip`: `ON CONFLICT DO NOTHING`; the existing row wins.
+//! - `replace`: `ON CONFLICT (primary key) DO UPDATE`; the archive row wins. Needs a primary key.
+//!
+//! On a managed table `skip` and `replace` run with `koldstore.hydrate_on_write` on for the import's
+//! statements only, so a conflicting cold row is hydrated first and native conflict handling sees it.
 
 use koldstore_parquet::{read_export_file_rows, PgColumn, PgType};
 use pgrx::datum::DatumWithOid;
@@ -39,18 +48,91 @@ fn manifest_columns(manifest: &Value) -> Result<Vec<PgColumn>, String> {
         .collect()
 }
 
+/// What to do with an archive row whose key is already in the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnConflict {
+    Error,
+    Skip,
+    Replace,
+}
+
+impl OnConflict {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "error" => Ok(Self::Error),
+            "skip" => Ok(Self::Skip),
+            "replace" => Ok(Self::Replace),
+            other => Err(format!(
+                "on_conflict must be 'error', 'skip' or 'replace', not '{other}'"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Skip => "skip",
+            Self::Replace => "replace",
+        }
+    }
+}
+
+/// The `INSERT` statement for one batch of archive rows.
+fn insert_statement(
+    relation: &str,
+    columns: &[String],
+    primary_key: &[String],
+    on_conflict: OnConflict,
+) -> String {
+    let column_list = columns.join(", ");
+    let conflict = match on_conflict {
+        OnConflict::Error => String::new(),
+        OnConflict::Skip => " ON CONFLICT DO NOTHING".to_string(),
+        OnConflict::Replace => {
+            let set = columns
+                .iter()
+                .filter(|column| !primary_key.contains(column))
+                .map(|column| format!("{column} = EXCLUDED.{column}"))
+                .collect::<Vec<_>>();
+            if set.is_empty() {
+                // Every archive column is part of the key: the row is already exactly there.
+                format!(" ON CONFLICT ({}) DO NOTHING", primary_key.join(", "))
+            } else {
+                format!(" ON CONFLICT ({}) DO UPDATE SET {}", primary_key.join(", "), set.join(", "))
+            }
+        }
+    };
+    format!(
+        "INSERT INTO {relation} ({column_list}) OVERRIDING SYSTEM VALUE \
+         SELECT {column_list} FROM jsonb_populate_recordset(NULL::{relation}, $1){conflict}"
+    )
+}
+
+/// The target's primary-key columns, quoted like the archive columns, in key order.
+fn primary_key_columns(table_oid: pgrx::pg_sys::Oid) -> Result<Vec<String>, String> {
+    let names = pgrx::Spi::get_one_with_args::<Vec<String>>(
+        "SELECT array_agg(a.attname::text ORDER BY k.ord) \
+         FROM pg_index i CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
+         WHERE i.indrelid = $1 AND i.indisprimary",
+        &[DatumWithOid::from(table_oid)],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(names
+        .unwrap_or_default()
+        .iter()
+        .map(|name| koldstore_common::quote_ident(name))
+        .collect())
+}
+
 /// Imports the archive under `prefix` of `storage_name` into `table_oid`.
 pub(crate) fn import_table_value(
     table_oid: pgrx::pg_sys::Oid,
     storage_name: &str,
     prefix: &str,
+    on_conflict: OnConflict,
 ) -> Result<Value, String> {
-    if crate::catalog::cache::is_managed_relation(table_oid) {
-        return Err(
-            "the target is a managed table; import into a new plain table, then manage it"
-                .to_string(),
-        );
-    }
+    let managed = crate::catalog::cache::is_managed_relation(table_oid);
     let args = [DatumWithOid::from(table_oid)];
     let relkind = pgrx::Spi::get_one_with_args::<String>(
         "SELECT relkind::text FROM pg_class WHERE oid = $1",
@@ -68,15 +150,12 @@ pub(crate) fn import_table_value(
     )
     .map_err(|error| error.to_string())?
     .ok_or("target table not found")?;
-    // Held to commit: nothing else may write while the archive loads.
-    pgrx::Spi::run(&format!("LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE"))
+    // Held to commit: nothing else may write while the archive loads (reads go on).
+    pgrx::Spi::run(&format!("LOCK TABLE {relation} IN SHARE ROW EXCLUSIVE MODE"))
         .map_err(|error| error.to_string())?;
-    let empty =
-        pgrx::Spi::get_one::<bool>(&format!("SELECT NOT EXISTS (SELECT 1 FROM {relation})"))
-            .map_err(|error| error.to_string())?
-            .unwrap_or(false);
-    if !empty {
-        return Err("the target table must be empty".to_string());
+    let primary_key = primary_key_columns(table_oid)?;
+    if on_conflict == OnConflict::Replace && primary_key.is_empty() {
+        return Err("on_conflict => 'replace' needs a primary key on the target".to_string());
     }
 
     let client = load_storage_client(storage_name)?;
@@ -110,17 +189,65 @@ pub(crate) fn import_table_value(
             ));
         }
     }
-    let column_list = columns
+    let quoted = columns
         .iter()
         .map(|column| koldstore_common::quote_ident(&column.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let insert_sql = format!(
-        "INSERT INTO {relation} ({column_list}) OVERRIDING SYSTEM VALUE \
-         SELECT {column_list} FROM jsonb_populate_recordset(NULL::{relation}, $1)"
-    );
+        .collect::<Vec<_>>();
+    if on_conflict == OnConflict::Replace {
+        // A key column the archive does not carry would be filled from defaults, never matched.
+        if let Some(missing) = primary_key.iter().find(|column| !quoted.contains(column)) {
+            return Err(format!(
+                "on_conflict => 'replace': the archive has no primary-key column {missing}"
+            ));
+        }
+    }
+    let insert_sql = insert_statement(&relation, &quoted, &primary_key, on_conflict);
 
+    // A managed table's cold rows are invisible to native conflict handling until hydrated.
+    let nest = (managed && on_conflict != OnConflict::Error).then(|| {
+        let nest = unsafe { pgrx::pg_sys::NewGUCNestLevel() };
+        pgrx::Spi::run("SELECT pg_catalog.set_config('koldstore.hydrate_on_write', 'on', true)")
+            .map(|()| nest)
+            .map_err(|error| error.to_string())
+    });
+    let nest = nest.transpose()?;
+    let loaded = load_files(&client, &prefix, &manifest, &columns, &insert_sql);
+    // On error the transaction aborts, which restores the setting anyway.
+    if let Some(nest) = nest {
+        unsafe { pgrx::pg_sys::AtEOXact_GUC(true, nest) };
+    }
+    let (total, written, files) = loaded?;
+    if manifest["row_count"]
+        .as_u64()
+        .is_some_and(|rows| rows != total)
+    {
+        return Err(format!(
+            "imported {total} rows, the manifest says {}",
+            manifest["row_count"]
+        ));
+    }
+    Ok(json!({
+        "storage": storage_name,
+        "prefix": prefix,
+        "rows": total,
+        "written": written,
+        "skipped": total - written,
+        "on_conflict": on_conflict.as_str(),
+        "managed": managed,
+        "files": files,
+    }))
+}
+
+/// Reads every archive file and inserts its rows; returns (rows read, rows written, files).
+fn load_files(
+    client: &impl StorageClient,
+    prefix: &str,
+    manifest: &Value,
+    columns: &[PgColumn],
+    insert_sql: &str,
+) -> Result<(u64, u64, usize), String> {
     let mut total = 0_u64;
+    let mut written = 0_u64;
     let files = manifest["files"]
         .as_array()
         .ok_or("export manifest has no file list")?;
@@ -141,14 +268,12 @@ pub(crate) fn import_table_value(
         }
         let expected = file["rows"].as_u64();
         let mut file_rows = 0_u64;
-        read_export_file_rows(bytes, &columns, |rows| {
+        read_export_file_rows(bytes, columns, |rows| {
             for chunk in rows.chunks(INSERT_ROWS) {
-                pgrx::Spi::run_with_args(
-                    &insert_sql,
-                    &[DatumWithOid::from(pgrx::JsonB(Value::Array(
-                        chunk.to_vec(),
-                    )))],
-                )
+                let batch = [DatumWithOid::from(pgrx::JsonB(Value::Array(chunk.to_vec())))];
+                written += pgrx::Spi::connect_mut(|client| {
+                    client.update(insert_sql, None, &batch).map(|table| table.len() as u64)
+                })
                 .map_err(|error| error.to_string())?;
                 file_rows += chunk.len() as u64;
             }
@@ -162,28 +287,58 @@ pub(crate) fn import_table_value(
         }
         total += file_rows;
     }
-    if manifest["row_count"]
-        .as_u64()
-        .is_some_and(|rows| rows != total)
-    {
-        return Err(format!(
-            "imported {total} rows, the manifest says {}",
-            manifest["row_count"]
-        ));
-    }
-    Ok(json!({ "storage": storage_name, "prefix": prefix, "rows": total, "files": files.len() }))
+    Ok((total, written, files.len()))
 }
 
-/// Loads a `koldstore.export_table` archive into an empty, unmanaged table.
+/// Loads a `koldstore.export_table` archive into a table, which may already hold rows or be managed.
 ///
-/// SQL contract: `koldstore.import_table(table_name regclass, storage text, prefix text) → jsonb`.
+/// SQL contract: `koldstore.import_table(table_name regclass, storage text, prefix text,
+/// on_conflict text DEFAULT 'error') → jsonb` (`{rows, written, skipped, ...}`).
 ///
 /// Superuser only, because it reads through a registered storage's credentials. The archive's
-/// columns must all exist in the target; the load is one transaction.
+/// columns must all exist in the target; the load is one transaction. `on_conflict` is `error`,
+/// `skip` (keep the existing row) or `replace` (take the archive row; needs a primary key).
 #[pgrx::pg_extern(name = "import_table", schema = "koldstore", security_definer)]
-pub fn import_table_pg(table_name: pgrx::PgRelation, storage: &str, prefix: &str) -> pgrx::JsonB {
+pub fn import_table_pg(
+    table_name: pgrx::PgRelation,
+    storage: &str,
+    prefix: &str,
+    on_conflict: pgrx::default!(&str, "'error'"),
+) -> pgrx::JsonB {
     crate::security::require_superuser("import a table archive");
-    import_table_value(table_name.oid(), storage, prefix)
+    OnConflict::parse(on_conflict)
+        .and_then(|mode| import_table_value(table_name.oid(), storage, prefix, mode))
         .map(pgrx::JsonB)
         .unwrap_or_else(|error| pgrx::error!("import_table failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cols(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn on_conflict_modes_parse_and_reject_unknown_values() {
+        assert_eq!(OnConflict::parse("error"), Ok(OnConflict::Error));
+        assert_eq!(OnConflict::parse(" Skip "), Ok(OnConflict::Skip));
+        assert_eq!(OnConflict::parse("REPLACE"), Ok(OnConflict::Replace));
+        assert!(OnConflict::parse("merge").is_err());
+    }
+
+    #[test]
+    fn insert_statements_carry_the_conflict_clause() {
+        let columns = cols(&["id", "body"]);
+        let key = cols(&["id"]);
+        let plain = insert_statement("s.t", &columns, &key, OnConflict::Error);
+        assert!(!plain.contains("ON CONFLICT"), "{plain}");
+        let skip = insert_statement("s.t", &columns, &key, OnConflict::Skip);
+        assert!(skip.ends_with(" ON CONFLICT DO NOTHING"), "{skip}");
+        let replace = insert_statement("s.t", &columns, &key, OnConflict::Replace);
+        assert!(replace.ends_with(" ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body"), "{replace}");
+        let key_only = insert_statement("s.t", &key, &key, OnConflict::Replace);
+        assert!(key_only.ends_with(" ON CONFLICT (id) DO NOTHING"), "{key_only}");
+    }
 }
