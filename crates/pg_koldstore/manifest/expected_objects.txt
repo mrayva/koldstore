@@ -59,6 +59,10 @@ column deferred_cold_deletes.object_key text not null
 column deferred_cold_deletes.staged_at timestamp with time zone not null
 column deferred_cold_deletes.storage_id text not null
 column deferred_cold_deletes.table_oid oid not null
+column dump_metadata.fingerprint text not null
+column dump_metadata.metadata jsonb not null
+column dump_metadata.prepared_at timestamp with time zone not null
+column dump_metadata.table_name text not null
 column jobs.attempt_token uuid
 column jobs.attempts integer not null
 column jobs.available_at timestamp with time zone not null
@@ -180,6 +184,7 @@ function leader_lease_status(table_name regclass) returns jsonb security definer
 function list_jobs(statuses jsonb DEFAULT NULL::jsonb, job_types jsonb DEFAULT NULL::jsonb, table_name regclass DEFAULT NULL::regclass) returns jsonb security definer [list_jobs_pg_wrapper]
 function manage_table(table_name regclass, storage text, hot_row_limit bigint, min_flush_rows bigint DEFAULT 1000, max_rows_per_file bigint DEFAULT 1000, table_type text DEFAULT 'shared'::text, scope_column text DEFAULT NULL::text, migration_order_by text DEFAULT NULL::text, compression text DEFAULT NULL::text, target_file_size_mb bigint DEFAULT NULL::bigint, auto_flush boolean DEFAULT true, segment_order_column text DEFAULT NULL::text, pruning_columns text[] DEFAULT NULL::text[], bloom_filter_columns text[] DEFAULT NULL::text[], parquet_row_group_size bigint DEFAULT NULL::bigint, parquet_data_page_row_count_limit bigint DEFAULT NULL::bigint, parquet_bloom_filter_fpp double precision DEFAULT NULL::double precision, allow_fk_hot_only boolean DEFAULT false) returns uuid security definer [manage_table_pg_wrapper]
 function preload_status() returns jsonb [preload_status_pg_wrapper]
+function prepare_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [prepare_dump_pg_wrapper]
 function prune_follower_hot(table_name regclass) returns jsonb security definer [prune_follower_hot_pg_wrapper]
 function publish_for_followers(table_name regclass) returns jsonb security definer [publish_for_followers_pg_wrapper]
 function publish_leader_catalog(table_name regclass) returns jsonb security definer [publish_leader_catalog_pg_wrapper]
@@ -200,6 +205,7 @@ function register_storage(name text, storage_type text, base_path text, credenti
 function register_storage(name text, storage_type text, base_path text, credentials jsonb, config jsonb, regular_path_tmpl text, scoped_path_tmpl text, "check" boolean DEFAULT true) returns text security definer [register_storage_pg_wrapper]
 function release_leader_lease(table_name regclass) returns boolean security definer [release_leader_lease_pg_wrapper]
 function renew_leader_lease(table_name regclass) returns jsonb security definer [renew_leader_lease_pg_wrapper]
+function restore_from_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [restore_from_dump_pg_wrapper]
 function set_partition_auto_manage(table_name regclass, enabled boolean) returns boolean security definer [set_partition_auto_manage_pg_wrapper]
 function set_table_auto_flush(table_name regclass, enabled boolean) returns boolean security definer [set_table_auto_flush_pg_wrapper]
 function set_table_follower(table_name regclass, enabled boolean) returns boolean security definer [set_table_follower_pg_wrapper]

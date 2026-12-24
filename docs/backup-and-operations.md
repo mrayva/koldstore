@@ -73,13 +73,12 @@ with `unsupported storage_type`. Use `PG_OPTS` to point the drill at a staged bu
 - A **logical** dump (`pg_dump` of the database) is a *data* export, not a backup of the managed
   setup. The plain-table `COPY ... TO` that `pg_dump` issues is rewritten to
   `COPY (SELECT ... FROM table) TO ...` for a table with cold data, so the dump carries hot **and**
-  cold rows (verified end to end: dump, restore into a fresh database, `manage_table` again). The
-  KoldStore catalog tables are not registered with `pg_extension_config_dump`, so the dump carries no
-  cold-tier metadata: the restored table is an ordinary table with every row in the heap (plus the
-  per-table guard triggers and change-log table, which are harmless), and is not managed until you
-  register a storage and run `manage_table` on it again (it reuses the leftover change-log table).
-  Use the physical procedure above to keep the cold tier and its history, or carry the cold tier
-  across a logical dump with the metadata export below.
+  cold rows (verified end to end: dump, restore into a fresh database, `manage_table` again). Such a
+  default dump carries no cold-tier metadata: the restored table is an ordinary table with every row
+  in the heap (plus the per-table guard triggers and change-log table, which are harmless), and is not
+  managed until you register a storage and run `manage_table` on it again (it reuses the leftover
+  change-log table). Use the physical procedure above to keep the cold tier and its history, or carry
+  the cold tier across a logical dump with `prepare_dump` below.
 - `koldstore.validate_cold_storage` does not report *unreferenced* objects (use
   `recover_segments(..., dry_run => true)`). The retention guard defers deletion by a fixed window; it
   does not know which backups still exist, so size the window to your backup retention. It does not
@@ -90,7 +89,51 @@ with `unsupported storage_type`. Use `PG_OPTS` to point the drill at a staged bu
 
 ## Logical dump that keeps the cold tier
 
-For a table whose cold rows should stay in object storage (instead of being copied into the dump):
+For tables whose cold rows should stay in object storage (instead of being copied into the dump),
+let the dump carry their cold-tier metadata:
+
+```sql
+-- source database, right before the dump
+SELECT koldstore.prepare_dump();          -- every managed table; or prepare_dump(ARRAY['chat.messages'])
+```
+
+```sh
+PGOPTIONS='-c koldstore.dump_cold_as_metadata=on' pg_dump -d app -f app.sql
+```
+
+```sql
+-- destination: restore the dump into a new database, register the same storage, then
+SELECT koldstore.register_storage('s3main', 's3', 's3://bucket/prefix', :'credentials', '{}', "check" => false);
+SELECT koldstore.restore_from_dump();     -- re-manages each table and adopts its segments
+SELECT koldstore.validate_cold_storage('chat.messages', deep => true);
+```
+
+`prepare_dump` stores each table's metadata (the same document `export_table_metadata` returns) in
+`koldstore.dump_metadata`. That table is registered with `pg_extension_config_dump` under the condition
+`current_setting('koldstore.dump_cold_as_metadata', true) = 'on'`, so a dump carries those rows exactly
+when it carries hot rows only. A default dump carries all rows and no metadata, and restores ordinary
+tables as before, so a restored database is never left with both. Only a dump that includes the
+extension carries configuration tables: `pg_dump -t table` does not, so use the manual export below for
+single tables.
+
+Between `prepare_dump` and the dump, a flush, compaction or `TRUNCATE` of a managed table, or a cold row
+changed and not yet flushed, would make the hot rows plus the stored metadata lose or resurrect rows.
+Each `COPY` of a managed table in a hot-only dump therefore checks, in the dump's own snapshot, that the
+table's stored metadata still matches its cold segments and that it has no pending cold changes or delete
+markers, and a managed table with no stored metadata is refused while other tables have some. On a
+mismatch `pg_dump` fails with `hot-only dump refused: ...`; run `prepare_dump()` and dump again. Hot
+inserts and updates of hot rows in between are fine. Restoring logs `publication
+"koldstore_async_mirror" already exists` (and possibly errors for the per-table guard triggers); both
+are harmless.
+
+`koldstore.sync_sql_objects(dry_run => false)` creates `koldstore.dump_metadata` in a database whose
+extension predates it, and the first `prepare_dump` registers it for `pg_dump`. Verified end to end
+with a real `pg_dump` / restore into a new database (rows identical, deep validation clean), the default
+dump of the same database (all rows, no metadata), and a flush after `prepare_dump` (dump refused).
+
+### Manual metadata export
+
+The same, by hand, for one table (the `jsonb` is saved and replayed by you):
 
 ```sql
 -- source database

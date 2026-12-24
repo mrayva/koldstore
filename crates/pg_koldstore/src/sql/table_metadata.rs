@@ -32,7 +32,7 @@ fn count(sql: &str, args: &[DatumWithOid<'_>]) -> Result<i64, String> {
 
 /// `for_dump` additionally refuses unflushed delete markers (a hot-only dump would resurrect the
 /// deleted cold rows); a leader catalog for followers has no such restriction.
-fn export_value(table_oid: pgrx::pg_sys::Oid, for_dump: bool) -> Result<Value, String> {
+pub(super) fn export_value(table_oid: pgrx::pg_sys::Oid, for_dump: bool) -> Result<Value, String> {
     super::backup::managed_table_oids(Some(table_oid))?;
     crate::mirror::apply::fence_for_read()?;
     let oid = || DatumWithOid::from(table_oid);
@@ -149,7 +149,7 @@ fn names_and_ids(columns: &Value) -> Vec<(String, i64)> {
     out
 }
 
-fn import_value(table_oid: pgrx::pg_sys::Oid, metadata: &Value) -> Result<i64, String> {
+pub(super) fn import_value(table_oid: pgrx::pg_sys::Oid, metadata: &Value) -> Result<i64, String> {
     use koldstore_common::{FlushPolicy, ManageTableOptions};
 
     if metadata["format"].as_i64() != Some(FORMAT) {

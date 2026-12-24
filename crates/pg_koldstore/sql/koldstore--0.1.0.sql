@@ -228,6 +228,21 @@ CREATE TABLE IF NOT EXISTS koldstore.pending_cold_masks (
 CREATE INDEX IF NOT EXISTS pending_cold_masks_table_idx ON koldstore.pending_cold_masks (table_oid);
 CREATE INDEX IF NOT EXISTS pending_cold_masks_xid_idx ON koldstore.pending_cold_masks (source_xid);
 
+-- Cold-tier metadata koldstore.prepare_dump() stores for the next hot-only pg_dump. Dumped (as
+-- extension configuration) only while koldstore.dump_cold_as_metadata is on, so a dump carries it
+-- exactly when it carries hot rows only; koldstore.restore_from_dump() replays it after a restore.
+CREATE TABLE IF NOT EXISTS koldstore.dump_metadata (
+  table_name text PRIMARY KEY,
+  metadata jsonb NOT NULL,
+  fingerprint text NOT NULL,
+  prepared_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON koldstore.dump_metadata FROM PUBLIC;
+SELECT pg_catalog.pg_extension_config_dump(
+  'koldstore.dump_metadata',
+  'WHERE pg_catalog.current_setting(''koldstore.dump_cold_as_metadata'', true) = ''on'''
+);
+
 CREATE TABLE IF NOT EXISTS koldstore.cold_segments (
   segment_id uuid PRIMARY KEY,
   table_oid oid NOT NULL,

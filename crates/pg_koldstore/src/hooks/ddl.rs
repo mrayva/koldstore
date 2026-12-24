@@ -532,14 +532,24 @@ mod process_utility {
     /// normally and exports the merged hot+cold rows. This is also what `pg_dump` issues for every
     /// table's data, so a logical dump carries the cold rows too (as ordinary rows: restore them,
     /// then `manage_table` again). A `COPY (query) TO` (`relation` null, `query` set) is unaffected.
+    /// With `koldstore.dump_cold_as_metadata` on the heap is exported as is (a hot-only dump), and a
+    /// managed table must then pass `dump_metadata::check_copy_for_dump`.
     unsafe fn rewrite_copy_table_to_with_cold_data(stmt: *mut pg_sys::CopyStmt) {
         unsafe {
-            if stmt.is_null() || !(*stmt).query.is_null() || crate::guc::dump_cold_as_metadata() {
+            if stmt.is_null() || !(*stmt).query.is_null() {
                 return;
             }
             let Some(table_oid) = relation_oid_from_range_var((*stmt).relation) else {
                 return;
             };
+            if crate::guc::dump_cold_as_metadata() {
+                // Hot-only dump: the heap is exported as is, so the cold tier must travel as the
+                // metadata koldstore.prepare_dump() stored, and that metadata must still be current.
+                if crate::catalog::cache::is_managed_relation(table_oid) {
+                    crate::sql::dump_metadata::check_copy_for_dump(table_oid);
+                }
+                return;
+            }
             if !managed_with_cold_data(table_oid) {
                 return;
             }

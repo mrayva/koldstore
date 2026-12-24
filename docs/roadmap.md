@@ -104,11 +104,11 @@ must be **KoldStore-aware** and keep both tiers consistent.
 Shipped: `koldstore.backup_manifest` and `koldstore.validate_cold_storage`, plus a documented and
 scripted (`scripts/backup-restore-drill.sh`) physical-backup / PITR procedure, and a retention guard (`koldstore.cold_object_retention_seconds` +
 `purge_deferred_cold_objects`) that defers cold-object deletion so older backups stay restorable. `koldstore.export_table` writes a merged hot+cold snapshot as plain Parquet plus a manifest. `koldstore.import_table` loads an archive into a new table or merges it into existing data, plain or managed, with `on_conflict => 'error' | 'skip' | 'replace'`. A plain `pg_dump` exports hot and cold rows (the table's `COPY ... TO` is rewritten to the merged view), but the
-restored table is an ordinary table; `koldstore.dump_cold_as_metadata = on` with
-`export_table_metadata` / `import_table_metadata` carries the cold tier instead (see
-[limitations](limitations.md)). Still open: dumping the
-cold-tier metadata itself (the koldstore catalog tables are not registered with
-`pg_extension_config_dump`). The remaining operator
+restored table is an ordinary table; `koldstore.prepare_dump()` plus a dump with
+`koldstore.dump_cold_as_metadata = on` carries the cold tier inside the dump instead
+(`koldstore.dump_metadata` is extension configuration, dumped only in that mode), and
+`koldstore.restore_from_dump()` re-manages the restored tables (by hand: `export_table_metadata` /
+`import_table_metadata`; see [backup and operations](backup-and-operations.md)). The remaining operator
 surface is tracked in [#103](https://github.com/kalamdb/koldstore/issues/103). `export_table` is
 the archive boundary. A merging import resolves key conflicts only (`error`, `skip`, `replace`); it
 does not reconcile schemas (every archive column must exist in the target) or row ownership.

@@ -484,6 +484,35 @@ CREATE INDEX IF NOT EXISTS pending_cold_masks_table_idx ON koldstore.pending_col
 CREATE INDEX IF NOT EXISTS pending_cold_masks_xid_idx ON koldstore.pending_cold_masks (source_xid);
 REVOKE ALL ON koldstore.pending_cold_masks FROM PUBLIC;
 
+-- Cold-tier metadata koldstore.prepare_dump() stores for the next hot-only pg_dump. Dumped (as
+-- extension configuration) only while koldstore.dump_cold_as_metadata is on, so a dump carries it
+-- exactly when it carries hot rows only; koldstore.restore_from_dump() replays it after a restore.
+CREATE TABLE IF NOT EXISTS koldstore.dump_metadata (
+  table_name text PRIMARY KEY,
+  metadata jsonb NOT NULL,
+  fingerprint text NOT NULL,
+  prepared_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON koldstore.dump_metadata FROM PUBLIC;
+SELECT pg_catalog.pg_extension_config_dump(
+  'koldstore.dump_metadata',
+  'WHERE pg_catalog.current_setting(''koldstore.dump_cold_as_metadata'', true) = ''on'''
+);
+
+CREATE FUNCTION koldstore."prepare_dump"(
+	"tables" TEXT[] DEFAULT NULL
+) RETURNS jsonb
+SECURITY DEFINER
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'prepare_dump_pg_wrapper';
+
+CREATE FUNCTION koldstore."restore_from_dump"(
+	"tables" TEXT[] DEFAULT NULL
+) RETURNS jsonb
+SECURITY DEFINER
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'restore_from_dump_pg_wrapper';
+
 CREATE FUNCTION koldstore."register_backup"(
 	"name" TEXT,
 	"taken_at" timestamptz DEFAULT now()

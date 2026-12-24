@@ -125,6 +125,16 @@
             "foreign_keys": [
             ]
         },
+        "dump_metadata": {
+            "create": "CREATE TABLE koldstore.dump_metadata (table_name text NOT NULL, metadata jsonb NOT NULL, fingerprint text NOT NULL, prepared_at timestamp with time zone DEFAULT now() NOT NULL)",
+            "indexes": [
+            ],
+            "constraints": [
+                "ALTER TABLE koldstore.dump_metadata ADD CONSTRAINT dump_metadata_pkey PRIMARY KEY (table_name)"
+            ],
+            "foreign_keys": [
+            ]
+        },
         "spock_reconciled": {
             "create": "CREATE TABLE koldstore.spock_reconciled (item_key text NOT NULL, status text NOT NULL, detail text, reconciled_at timestamp with time zone DEFAULT now() NOT NULL)",
             "indexes": [
@@ -627,6 +637,12 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column dump_metadata.metadata jsonb not null": {
+            "add": "ALTER TABLE koldstore.dump_metadata ADD COLUMN metadata jsonb",
+            "table": "dump_metadata",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column jobs.progress_current bigint not null": {
             "add": "ALTER TABLE koldstore.jobs ADD COLUMN progress_current bigint DEFAULT 0 NOT NULL",
             "table": "jobs",
@@ -648,6 +664,12 @@
         "column cold_segments.segment_id uuid not null": {
             "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN segment_id uuid",
             "table": "cold_segments",
+            "unsupported": false,
+            "needs_default": true
+        },
+        "column dump_metadata.table_name text not null": {
+            "add": "ALTER TABLE koldstore.dump_metadata ADD COLUMN table_name text",
+            "table": "dump_metadata",
             "unsupported": false,
             "needs_default": true
         },
@@ -692,6 +714,12 @@
             "table": "cold_segments",
             "unsupported": false,
             "needs_default": false
+        },
+        "column dump_metadata.fingerprint text not null": {
+            "add": "ALTER TABLE koldstore.dump_metadata ADD COLUMN fingerprint text",
+            "table": "dump_metadata",
+            "unsupported": false,
+            "needs_default": true
         },
         "column jobs.batches_completed integer not null": {
             "add": "ALTER TABLE koldstore.jobs ADD COLUMN batches_completed integer DEFAULT 0 NOT NULL",
@@ -1047,6 +1075,12 @@
             "unsupported": false,
             "needs_default": true
         },
+        "column dump_metadata.prepared_at timestamp with time zone not null": {
+            "add": "ALTER TABLE koldstore.dump_metadata ADD COLUMN prepared_at timestamp with time zone DEFAULT now() NOT NULL",
+            "table": "dump_metadata",
+            "unsupported": false,
+            "needs_default": false
+        },
         "column async_mirror_state.updated_at timestamp with time zone not null": {
             "add": "ALTER TABLE koldstore.async_mirror_state ADD COLUMN updated_at timestamp with time zone DEFAULT now() NOT NULL",
             "table": "async_mirror_state",
@@ -1241,6 +1275,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.spock_replay_operation(rel regclass, op text, new_obj jsonb, old_obj jsonb)\n RETURNS text\n LANGUAGE plpgsql\n SET search_path TO 'pg_catalog', 'koldstore'\nAS $function$\nDECLARE\n  managed boolean := EXISTS (SELECT 1 FROM koldstore.schemas s WHERE s.table_oid = rel::oid AND s.active);\n  key_obj jsonb := koldstore.spock_pk_object(rel, coalesce(old_obj, new_obj));\n  patch jsonb;\n  n bigint;\n  outcome jsonb;\nBEGIN\n  IF op = 'INSERT' THEN\n    EXECUTE format('INSERT INTO %s SELECT * FROM jsonb_populate_record(NULL::%s, $1) ON CONFLICT DO NOTHING', rel, rel)\n      USING new_obj;\n    GET DIAGNOSTICS n = ROW_COUNT;\n    RETURN CASE WHEN n > 0 THEN 'applied' ELSE 'skipped' END;\n  ELSIF op = 'UPDATE' THEN\n    patch := new_obj - ARRAY(SELECT jsonb_object_keys(koldstore.spock_pk_object(rel, new_obj)));\n    IF patch = '{}'::jsonb THEN RETURN 'skipped'; END IF;\n    IF managed THEN\n      outcome := koldstore.update_row(rel, key_obj, patch);\n      RETURN CASE WHEN (outcome ->> 'updated')::boolean THEN 'applied' ELSE 'skipped' END;\n    END IF;\n    EXECUTE format('UPDATE %s t SET %s FROM jsonb_populate_record(NULL::%s, $1) r WHERE %s', rel,\n      (SELECT string_agg(format('%I = r.%I', k, k), ', ') FROM jsonb_object_keys(patch) k), rel,\n      (SELECT string_agg(format('t.%I = r.%I', k, k), ' AND ') FROM jsonb_object_keys(key_obj) k))\n      USING new_obj;\n    GET DIAGNOSTICS n = ROW_COUNT;\n    RETURN CASE WHEN n > 0 THEN 'applied' ELSE 'skipped' END;\n  ELSIF op = 'DELETE' THEN\n    IF managed THEN\n      outcome := koldstore.delete_row(rel, key_obj);\n      RETURN CASE WHEN (outcome ->> 'deleted')::boolean THEN 'applied' ELSE 'skipped' END;\n    END IF;\n    EXECUTE format('DELETE FROM %s t USING jsonb_populate_record(NULL::%s, $1) r WHERE %s', rel, rel,\n      (SELECT string_agg(format('t.%I = r.%I', k, k), ' AND ') FROM jsonb_object_keys(key_obj) k))\n      USING key_obj;\n    GET DIAGNOSTICS n = ROW_COUNT;\n    RETURN CASE WHEN n > 0 THEN 'applied' ELSE 'skipped' END;\n  END IF;\n  RETURN 'skipped';\nEND\n$function$\n",
             "revoke_public": false
         },
+        "function restore_from_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [restore_from_dump_pg_wrapper]": {
+            "add": "koldstore.restore_from_dump(tables text[])",
+            "name": "restore_from_dump",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.restore_from_dump(tables text[] DEFAULT NULL::text[])\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$restore_from_dump_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function internal_ensure_async_mirror_worker() returns boolean security definer [request_async_mirror_maintenance_pg_wrapper]": {
             "add": "koldstore.internal_ensure_async_mirror_worker()",
             "name": "internal_ensure_async_mirror_worker",
@@ -1353,6 +1393,12 @@
             "add": "koldstore.leader_lease_status(table_name regclass)",
             "name": "leader_lease_status",
             "create": "CREATE OR REPLACE FUNCTION koldstore.leader_lease_status(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$leader_lease_status_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function prepare_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [prepare_dump_pg_wrapper]": {
+            "add": "koldstore.prepare_dump(tables text[])",
+            "name": "prepare_dump",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.prepare_dump(tables text[] DEFAULT NULL::text[])\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$prepare_dump_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function release_leader_lease(table_name regclass) returns boolean security definer [release_leader_lease_pg_wrapper]": {
