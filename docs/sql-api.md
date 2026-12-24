@@ -361,6 +361,12 @@ also available.
 | `parquet_data_page_row_count_limit` | `NULL` | Rows per Parquet data page on future flushes; smaller values enable finer page-index pruning |
 | `parquet_bloom_filter_fpp` | `NULL` | Bloom filter false-positive probability for future flushes; must be strictly between `0` and `1` |
 | `auto_flush` | `true` | When `true`, ephemeral maintenance may enqueue flush jobs for this table; set `false` to reserve flushes for cron / manual `flush_table` |
+| `pruning_columns` | `NULL` | Columns that get segment statistics (min/max, value summaries, term filters, vector sketches) on future flushes. It *replaces* the default list, the primary key plus every column with a regular index, so an indexed column left out gets none; the key and the segment-order column always get them. Must not be empty |
+| `bloom_filter_columns` | `NULL` | Columns that get Parquet Bloom filters on future flushes; like `pruning_columns`, it replaces the default (key plus indexed columns). Must not be empty |
+
+These options store column names. Renaming a listed column (or the `migration_order_by`
+column) updates them, also when two columns swap names, and dropping a listed column takes
+it out of the list; a list left empty is removed, so the default applies again.
 
 Existing tables can change the same settings for future segments with
 `ALTER TABLE ... SET (koldstore_parquet_row_group_size = 256,

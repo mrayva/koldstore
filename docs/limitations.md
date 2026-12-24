@@ -244,6 +244,12 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   violates, rolls everything back; rows return to cold storage on the next
   flush; it holds the table locked and rewrites it, so it suits tables that fit
   back in the heap).
+  The options that name columns (`pruning_columns`, `bloom_filter_columns` and
+  `migration_order_by`) follow a rename of a listed column, also when two columns swap
+  names, and a listed column that is dropped leaves the lists (a list left empty is removed,
+  so the default applies: the key and indexed columns) (since 2026-12-24; before,
+  such a rename left a name no column had, which postponed every schema refresh and made
+  every flush of the table fail until the table was managed again).
   Because PostgreSQL fills new columns and validates constraints for heap rows only,
   these are checked against cold rows too, and the statement is rolled back if it cannot
   hold. A new column with a constant default (also `NOT NULL DEFAULT <constant>`) is

@@ -67,8 +67,9 @@ pub fn registration_metadata_for_refresh(
     primary_key_shape: &PrimaryKeyShape,
 ) -> RegistrationMetadata {
     let columns = schema_columns_from_catalog(&catalog.columns);
-    let options: ManageTableOptions =
+    let mut options: ManageTableOptions =
         serde_json::from_value(active.options.clone()).unwrap_or_default();
+    follow_column_renames(&mut options, active, catalog);
     let scope_column = resolve_scope_column_name(active, catalog, &options);
     RegistrationMetadata {
         table_oid,
@@ -84,6 +85,67 @@ pub fn registration_metadata_for_refresh(
         columns,
         indexed_columns: catalog.indexed_columns.clone(),
         options,
+    }
+}
+
+/// What a column name stored in the options refers to now.
+#[derive(Debug, PartialEq, Eq)]
+enum StoredName {
+    /// The column, under its current name.
+    Current(String),
+    /// The column was dropped.
+    Dropped,
+    /// No column of the active schema or the live table has the name; left as it was.
+    Unknown,
+}
+
+/// Follows column renames and drops in the options that name columns -- `pruning_columns`,
+/// `bloom_filter_columns` and `migration_order_by` -- so the refreshed row still resolves (a stale
+/// name failed every refresh, leaving the table on its pre-`ALTER` schema). A name is matched to its
+/// stable column id through the active schema first, so two columns that swap names map correctly;
+/// a listed column that was dropped leaves the lists (a list left empty is removed, so the option's
+/// default applies).
+pub fn follow_column_renames(
+    options: &mut ManageTableOptions,
+    active: &ActiveSchemaRefreshContext,
+    catalog: &ExistingTableCatalog,
+) {
+    let resolve = |name: &str| -> StoredName {
+        if let Some(old) = active.columns.iter().find(|column| column.name == name) {
+            return catalog
+                .columns
+                .iter()
+                .find(|column| column.column_id == old.column_id)
+                .map_or(StoredName::Dropped, |column| StoredName::Current(column.name.clone()));
+        }
+        if catalog.columns.iter().any(|column| column.name == name) {
+            return StoredName::Current(name.to_string());
+        }
+        StoredName::Unknown
+    };
+    let follow_list = |names: &mut Option<Vec<String>>| {
+        if let Some(list) = names.as_mut() {
+            *list = list
+                .iter()
+                .filter_map(|name| match resolve(name) {
+                    StoredName::Current(current) => Some(current),
+                    StoredName::Dropped => None,
+                    StoredName::Unknown => Some(name.clone()),
+                })
+                .collect();
+            // An empty list is not a valid setting: with every listed column dropped, the
+            // option falls back to its default (the key and indexed columns).
+            if list.is_empty() {
+                *names = None;
+            }
+        }
+    };
+    follow_list(&mut options.pruning_columns);
+    follow_list(&mut options.bloom_filter_columns);
+    if let Some(order) = options.migration_order_by.as_deref() {
+        if let StoredName::Current(current) = resolve(order) {
+            options.migration_order_by = Some(current);
+        }
     }
 }
 
@@ -219,6 +281,56 @@ mod tests {
                 "segment_order_column_id": 3
             }),
         }
+    }
+
+    #[test]
+    fn follow_column_renames_maps_renamed_swapped_and_dropped_columns() {
+        let mut active = active_context();
+        active.columns = vec![
+            SchemaColumn::app(1, "id", "bigint", false),
+            SchemaColumn::app(2, "a", "text", false),
+            SchemaColumn::app(3, "b", "text", false),
+            SchemaColumn::app(4, "cat", "text", false),
+            SchemaColumn::app(5, "gone", "text", false),
+        ];
+        // a and b swap names, cat becomes category, gone is dropped.
+        let catalog = ExistingTableCatalog::new(
+            CatalogPrimaryKey::single(1, "id"),
+            vec![
+                CatalogColumn::bigint(1, "id"),
+                CatalogColumn::text(2, "b"),
+                CatalogColumn::text(3, "a"),
+                CatalogColumn::text(4, "category"),
+            ],
+            vec![],
+        );
+        let mut options = ManageTableOptions {
+            pruning_columns: Some(vec!["a".into(), "cat".into(), "gone".into(), "mystery".into()]),
+            bloom_filter_columns: Some(vec!["b".into()]),
+            migration_order_by: Some("cat".into()),
+            ..ManageTableOptions::default()
+        };
+        follow_column_renames(&mut options, &active, &catalog);
+        assert_eq!(
+            options.pruning_columns,
+            Some(vec!["b".to_string(), "category".to_string(), "mystery".to_string()])
+        );
+        assert_eq!(options.bloom_filter_columns, Some(vec!["a".to_string()]));
+        assert_eq!(options.migration_order_by.as_deref(), Some("category"));
+
+        // A list whose only column was dropped is removed.
+        let mut emptied = ManageTableOptions {
+            bloom_filter_columns: Some(vec!["gone".into()]),
+            ..ManageTableOptions::default()
+        };
+        follow_column_renames(&mut emptied, &active, &catalog);
+        assert_eq!(emptied.bloom_filter_columns, None);
+
+        // Unset lists stay unset.
+        let mut untouched = ManageTableOptions::default();
+        follow_column_renames(&mut untouched, &active, &catalog);
+        assert_eq!(untouched.pruning_columns, None);
+        assert_eq!(untouched.bloom_filter_columns, None);
     }
 
     fn catalog_with_renames() -> ExistingTableCatalog {

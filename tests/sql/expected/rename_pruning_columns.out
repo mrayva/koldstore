@@ -1,0 +1,120 @@
+SET
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 400
+SELECT 400
+CREATE FUNCTION
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+            pruning            |  bloom   | order_by
+-------------------------------+----------+----------
+ ["category", "code", "extra"] | ["code"] | pos
+(1 row)
+
+ category_hot | code_b
+--------------+--------
+            1 |      1
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+          pruning          |  bloom   | order_by
+---------------------------+----------+----------
+ ["kind", "code", "extra"] | ["code"] | pos
+(1 row)
+
+ kind_hot
+----------
+        1
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+          pruning          |   bloom   | order_by
+---------------------------+-----------+----------
+ ["kind", "extra", "code"] | ["extra"] | position
+(1 row)
+
+ extra_b | code_y
+---------+--------
+       1 |      1
+(1 row)
+
+INSERT 0 40
+INSERT 0 40
+ caught_up
+-----------
+ t
+(1 row)
+
+ flushed_after_renames
+-----------------------
+ t
+(1 row)
+
+ new_rows_cold
+---------------
+ t
+(1 row)
+
+ new_rows_prune
+----------------
+ t
+(1 row)
+
+ mismatches
+------------
+          0
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+     pruning      | bloom | order_by
+------------------+-------+----------
+ ["kind", "code"] |       | position
+(1 row)
+
+INSERT 0 20
+INSERT 0 20
+ caught_up
+-----------
+ t
+(1 row)
+
+ flushed_after_drop
+--------------------
+ t
+(1 row)
+
+ late_rows_cold
+----------------
+ t
+(1 row)
+
+ mismatches_after_drop
+-----------------------
+                     0
+(1 row)
+
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION
