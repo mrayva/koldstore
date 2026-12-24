@@ -101,7 +101,7 @@ RESET
 (1 row)
 
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: money[] at line 1 column 372
+psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: regclass[] at line 1 column 375
 CREATE TABLE
 INSERT 0 3
 SELECT 3

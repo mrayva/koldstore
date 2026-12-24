@@ -95,6 +95,20 @@ SELECT COALESCE(
             'type_name', CASE WHEN EXISTS (SELECT 1 FROM pg_type e WHERE e.oid = base.typid AND e.typtype = 'e')
                            THEN 'enum'
                            WHEN EXISTS (SELECT 1 FROM pg_type e WHERE e.oid = base.typid AND e.typtype = 'c')
+                           THEN 'composite'
+                           -- Other containers without a dedicated codec (multiranges, user-defined
+                           -- ranges, arrays of any other element type) take the composite path too:
+                           -- stored as their output text, read back through the column type's input.
+                           WHEN EXISTS (SELECT 1 FROM pg_type e WHERE e.oid = base.typid
+                                          AND (e.typtype = 'm'
+                                               OR (e.typtype = 'r' AND e.oid NOT IN (3904, 3926, 3906, 3908, 3910, 3912))
+                                               OR (e.typelem <> 0 AND e.typlen = -1 AND e.typsubscript <> 0
+                                                   AND e.oid NOT IN (1009, 1005, 1007, 1016, 1021, 1022, 1231, 2951,
+                                                                     1000, 1182, 1115, 1185, 1187)
+                                                   -- reg* elements print object names, which depend on
+                                                   -- search_path and renames: still refused
+                                                   AND e.typelem NOT IN
+                                                       (24, 2202, 2203, 2204, 2205, 2206, 4096, 4089, 3734, 3769, 4191))))
                            THEN 'composite' ELSE format_type(base.typid, base.typmod) END,
             'is_primary_key', pk.attnum IS NOT NULL,
             'nullable', NOT a.attnotnull,

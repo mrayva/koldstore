@@ -53,6 +53,14 @@ pub fn read_export_file_rows(
                         })?;
                     }
                 }
+                // money cells hold the raw int64 (hundredths); `money_in` would read a bare
+                // number as whole units, so hand it the exact decimal text, which the import
+                // parses under `lc_monetary = C`.
+                if column.pg_type == PgType::Money {
+                    if let Some(raw) = value.as_i64() {
+                        value = serde_json::Value::String(money_decimal_text(raw));
+                    }
+                }
                 object.insert(column.name.clone(), value);
             }
             rows.push(serde_json::Value::Object(object));
@@ -61,4 +69,28 @@ pub fn read_export_file_rows(
         sink(rows)?;
     }
     Ok(total)
+}
+
+/// `raw` hundredths as `[-]units.cc`, exact for every int64 (`money_in` under the C locale reads
+/// it back to the same value).
+fn money_decimal_text(raw: i64) -> String {
+    let wide = i128::from(raw);
+    let sign = if wide < 0 { "-" } else { "" };
+    let magnitude = wide.abs();
+    format!("{sign}{}.{:02}", magnitude / 100, magnitude % 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::money_decimal_text;
+
+    #[test]
+    fn money_text_is_exact() {
+        assert_eq!(money_decimal_text(0), "0.00");
+        assert_eq!(money_decimal_text(5), "0.05");
+        assert_eq!(money_decimal_text(-1), "-0.01");
+        assert_eq!(money_decimal_text(123_456), "1234.56");
+        assert_eq!(money_decimal_text(i64::MAX), "92233720368547758.07");
+        assert_eq!(money_decimal_text(i64::MIN), "-92233720368547758.08");
+    }
 }

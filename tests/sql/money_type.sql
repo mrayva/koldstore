@@ -51,5 +51,10 @@ SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS mirror_caught_up;
 SELECT sqlreg.fingerprint('sqlreg.mo', 'id') = sqlreg.fingerprint('sqlreg.mo_ctl', 'id') AS rows_match_after_dml;
 SELECT sqlreg.flush_table('sqlreg.mo'::regclass, true) IS NOT NULL AS mo_reflushed;
 SELECT sqlreg.fingerprint('sqlreg.mo', 'id') = sqlreg.fingerprint('sqlreg.mo_ctl', 'id') AS rows_match_after_reflush;
+-- export / import keeps the exact amounts (until 2026-12-23 they came back 100 times larger)
+SELECT (koldstore.export_table('sqlreg.mo'::regclass, 'sqlreg_fs', 'exports/mo'))->>'rows' AS exported;
+CREATE TABLE sqlreg.mo_imp (LIKE sqlreg.mo_ctl);
+SELECT (koldstore.import_table('sqlreg.mo_imp'::regclass, 'sqlreg_fs', 'exports/mo'))->>'rows' AS imported;
+SELECT sqlreg.fingerprint('sqlreg.mo_imp', 'id') = sqlreg.fingerprint('sqlreg.mo_ctl', 'id') AS import_matches;
 SELECT koldstore.unmanage_table('sqlreg.mo'::regclass, true, true) IS NOT NULL AS mo_unmanaged;
 SELECT sqlreg.fingerprint('sqlreg.mo', 'id') = sqlreg.fingerprint('sqlreg.mo_ctl', 'id') AS rows_match_after_unmanage;

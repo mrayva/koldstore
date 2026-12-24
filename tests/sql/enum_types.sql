@@ -69,7 +69,7 @@ SELECT koldstore.manage_table(
   max_rows_per_file => 20, migration_order_by => 'v', auto_flush => false
 ) IS NOT NULL AS pk_managed;
 
--- enum arrays are still refused
+-- enum arrays are managed too (more in container_types.sql)
 CREATE TABLE sqlreg.en_arr (id bigint PRIMARY KEY, ms sqlreg.level[]);
 SELECT koldstore.manage_table(
   table_name => 'sqlreg.en_arr'::regclass, storage => 'sqlreg_fs', hot_row_limit => 5, min_flush_rows => 1,

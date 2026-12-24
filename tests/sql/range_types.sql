@@ -70,7 +70,7 @@ SELECT sqlreg.fingerprint('sqlreg.rg', 'id') = sqlreg.fingerprint('sqlreg.rg_ctl
 SELECT koldstore.unmanage_table('sqlreg.rg'::regclass, true, true) IS NOT NULL AS rg_unmanaged;
 SELECT sqlreg.fingerprint('sqlreg.rg', 'id') = sqlreg.fingerprint('sqlreg.rg_ctl', 'id') AS rows_match_after_unmanage;
 
--- user-defined range types, multiranges and range arrays are still refused
+-- user-defined range types and multiranges are managed too (more in container_types.sql)
 CREATE TYPE sqlreg.floatrange AS RANGE (subtype = float8);
 CREATE TABLE sqlreg.rg_udt (id bigint PRIMARY KEY, r sqlreg.floatrange);
 SELECT koldstore.manage_table(table_name => 'sqlreg.rg_udt'::regclass, storage => 'sqlreg_fs', hot_row_limit => 5,

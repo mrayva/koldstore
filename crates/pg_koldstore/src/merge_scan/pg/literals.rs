@@ -403,15 +403,18 @@ pub(crate) unsafe fn datum_output_text(datum: pg_sys::Datum, oid: pg_sys::Oid) -
     // composite output call the element/field output functions, so the same styles apply to them.
     // Geometric coordinates and float4[]/float8[] elements are floats, whose digits follow extra_float_digits; > 0 is the shortest
     // text that parses back to the same bits.
-    let composite = pg_sys::get_typtype(oid) as u8 == b'c';
+    // A container type (composite, range, multirange or array, also behind a domain) may hold any of
+    // these, so it gets all three; one holding `money` is also rendered under `lc_monetary = C`
+    // (`with_c_monetary`), which the read side uses too.
+    let container = is_container_type(oid);
     let (saved_interval, saved_date, saved_digits) =
         (pg_sys::IntervalStyle, pg_sys::DateStyle, pg_sys::extra_float_digits);
-    if composite || oid == pg_sys::INTERVALOID || oid == pg_sys::INTERVALARRAYOID {
+    if container || oid == pg_sys::INTERVALOID || oid == pg_sys::INTERVALARRAYOID {
         pg_sys::IntervalStyle = pg_sys::INTSTYLE_ISO_8601 as _;
     }
     // The timestamp/date range types (tsrange, tstzrange, daterange) print their bounds the same way.
     let range_oid = matches!(oid.to_u32(), 3908 | 3910 | 3912);
-    if composite
+    if container
         || range_oid
         || matches!(
             oid,
@@ -420,16 +423,98 @@ pub(crate) unsafe fn datum_output_text(datum: pg_sys::Datum, oid: pg_sys::Oid) -
     {
         pg_sys::DateStyle = pg_sys::USE_ISO_DATES as _;
     }
-    if composite
+    if container
         || matches!(oid, pg_sys::FLOAT4ARRAYOID | pg_sys::FLOAT8ARRAYOID)
         || matches!(oid.to_u32(), 600 | 601 | 602 | 603 | 604 | 628 | 718)
     {
         pg_sys::extra_float_digits = 1;
     }
-    let text = cstr_owned_pfree(pg_sys::OidOutputFunctionCall(typoutput, datum));
+    let call = || cstr_owned_pfree(pg_sys::OidOutputFunctionCall(typoutput, datum));
+    let text = if container && type_contains_money(oid) {
+        with_c_monetary(call)
+    } else {
+        call()
+    };
     (pg_sys::IntervalStyle, pg_sys::DateStyle, pg_sys::extra_float_digits) =
         (saved_interval, saved_date, saved_digits);
     text
+}
+
+/// Whether `oid`, looked through domains, is a composite, range, multirange or array type: one whose
+/// text form is built from other types' output functions.
+pub(crate) unsafe fn is_container_type(oid: pg_sys::Oid) -> bool {
+    let base = pg_sys::getBaseType(oid);
+    matches!(pg_sys::get_typtype(base) as u8, b'c' | b'r' | b'm')
+        || pg_sys::get_element_type(base) != pg_sys::InvalidOid
+}
+
+thread_local! {
+    static CONTAINS_MONEY: std::cell::RefCell<std::collections::HashMap<u32, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Whether a value of type `oid` can hold a `money` value anywhere: the type itself, or (through
+/// domains) an array element, a range or multirange bound, or a composite field, recursively.
+/// `money` text follows `lc_monetary`, so such a value is stored and read under a fixed locale.
+/// Cached per backend.
+pub(crate) unsafe fn type_contains_money(oid: pg_sys::Oid) -> bool {
+    if let Some(cached) = CONTAINS_MONEY.with(|cache| cache.borrow().get(&oid.to_u32()).copied()) {
+        return cached;
+    }
+    let found = contains_money_walk(oid, 0);
+    CONTAINS_MONEY.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(oid.to_u32(), found);
+    });
+    found
+}
+
+unsafe fn contains_money_walk(oid: pg_sys::Oid, depth: u32) -> bool {
+    if depth > 32 {
+        return true; // unreasonably deep: assume yes, the safe answer
+    }
+    let base = pg_sys::getBaseType(oid);
+    if base.to_u32() == 790 {
+        // money (CASHOID)
+        return true;
+    }
+    match pg_sys::get_typtype(base) as u8 {
+        b'c' => {
+            let tupdesc = pg_sys::lookup_rowtype_tupdesc(base, -1);
+            let found = pgrx::PgTupleDesc::from_pg_unchecked(tupdesc)
+                .iter()
+                .any(|attribute| !attribute.is_dropped() && contains_money_walk(attribute.atttypid, depth + 1));
+            pg_sys::DecrTupleDescRefCount(tupdesc);
+            found
+        }
+        b'r' => contains_money_walk(pg_sys::get_range_subtype(base), depth + 1),
+        b'm' => contains_money_walk(pg_sys::get_multirange_range(base), depth + 1),
+        _ => {
+            let element = pg_sys::get_element_type(base);
+            element != pg_sys::InvalidOid && contains_money_walk(element, depth + 1)
+        }
+    }
+}
+
+/// Runs `f` with `lc_monetary = C`, restored afterwards (also on error, by transaction abort).
+pub(crate) unsafe fn with_c_monetary<T>(f: impl FnOnce() -> T) -> T {
+    let nest = pg_sys::NewGUCNestLevel();
+    pg_sys::set_config_option(
+        c"lc_monetary".as_ptr(),
+        c"C".as_ptr(),
+        pg_sys::GucContext::PGC_USERSET,
+        pg_sys::GucSource::PGC_S_SESSION,
+        pg_sys::GucAction::GUC_ACTION_SAVE,
+        true,
+        0,
+        false,
+    );
+    let result = f();
+    pg_sys::AtEOXact_GUC(true, nest);
+    result
 }
 
 pub(crate) unsafe fn unwrap_relabel(expr: *mut pg_sys::Expr) -> *mut pg_sys::Expr {

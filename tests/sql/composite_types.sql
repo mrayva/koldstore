@@ -80,7 +80,7 @@ SELECT sqlreg.fingerprint('sqlreg.cmp', 'id') = sqlreg.fingerprint('sqlreg.cmp_c
 SELECT koldstore.unmanage_table('sqlreg.cmp'::regclass, true, true) IS NOT NULL AS cmp_unmanaged;
 SELECT sqlreg.fingerprint('sqlreg.cmp', 'id') = sqlreg.fingerprint('sqlreg.cmp_ctl', 'id') AS rows_match_after_unmanage;
 
--- a composite key and composite arrays are refused
+-- a composite key is refused; composite arrays are managed (more in container_types.sql)
 CREATE TABLE sqlreg.cmp_pk (c sqlreg.inner_t PRIMARY KEY, v int NOT NULL);
 SELECT koldstore.manage_table(table_name => 'sqlreg.cmp_pk'::regclass, storage => 'sqlreg_fs', hot_row_limit => 5,
   min_flush_rows => 1, max_rows_per_file => 20, migration_order_by => 'v', auto_flush => false) IS NOT NULL AS pk_managed;

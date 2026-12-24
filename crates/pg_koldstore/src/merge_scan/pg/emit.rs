@@ -243,10 +243,13 @@ unsafe fn input_datum_from_text_oid(text: &str, type_oid: pg_sys::Oid) -> Result
     let mut typioparam = pg_sys::InvalidOid;
     pg_sys::getTypeInputInfo(type_oid, &mut typinput, &mut typioparam);
     let cstr = CString::new(text).map_err(|error| error.to_string())?;
-    Ok(pg_sys::OidInputFunctionCall(
-        typinput,
-        cstr.as_ptr() as *mut std::os::raw::c_char,
-        typioparam,
-        -1,
-    ))
+    let call = || {
+        pg_sys::OidInputFunctionCall(typinput, cstr.as_ptr() as *mut std::os::raw::c_char, typioparam, -1)
+    };
+    // Stored under `lc_monetary = C` (see `datum_output_text`), so read back under it too.
+    if super::literals::is_container_type(type_oid) && super::literals::type_contains_money(type_oid) {
+        Ok(super::literals::with_c_monetary(call))
+    } else {
+        Ok(call())
+    }
 }

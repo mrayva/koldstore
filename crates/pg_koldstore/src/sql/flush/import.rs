@@ -203,19 +203,19 @@ pub(crate) fn import_table_value(
     }
     let insert_sql = insert_statement(&relation, &quoted, &primary_key, on_conflict);
 
+    // Archive text that can hold money (money columns, arrays, ranges, composites) was written
+    // under `lc_monetary = C`, so it is parsed under it too, whatever the session uses.
     // A managed table's cold rows are invisible to native conflict handling until hydrated.
-    let nest = (managed && on_conflict != OnConflict::Error).then(|| {
-        let nest = unsafe { pgrx::pg_sys::NewGUCNestLevel() };
-        pgrx::Spi::run("SELECT pg_catalog.set_config('koldstore.hydrate_on_write', 'on', true)")
-            .map(|()| nest)
-            .map_err(|error| error.to_string())
-    });
-    let nest = nest.transpose()?;
-    let loaded = load_files(&client, &prefix, &manifest, &columns, &insert_sql);
-    // On error the transaction aborts, which restores the setting anyway.
-    if let Some(nest) = nest {
-        unsafe { pgrx::pg_sys::AtEOXact_GUC(true, nest) };
+    let nest = unsafe { pgrx::pg_sys::NewGUCNestLevel() };
+    let mut settings = vec!["pg_catalog.set_config('lc_monetary', 'C', true)"];
+    if managed && on_conflict != OnConflict::Error {
+        settings.push("pg_catalog.set_config('koldstore.hydrate_on_write', 'on', true)");
     }
+    let set = pgrx::Spi::run(&format!("SELECT {}", settings.join(", ")))
+        .map_err(|error| error.to_string());
+    let loaded = set.and_then(|()| load_files(&client, &prefix, &manifest, &columns, &insert_sql));
+    // On error the transaction aborts, which restores the settings anyway.
+    unsafe { pgrx::pg_sys::AtEOXact_GUC(true, nest) };
     let (total, written, files) = loaded?;
     if manifest["row_count"]
         .as_u64()

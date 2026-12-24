@@ -529,7 +529,7 @@ became SQL `NULL`; `tests/sql/jsonb_null_hydration.sql`).
 `json`, `inet`, `cidr`, `macaddr`, `char(n)`, `time`, `timetz` and `interval` are managed the same way, as their text
 form, so a cold read returns exactly what was stored (`json` keeps its whitespace and key order; `char(n)` keeps its
 padding; an `interval` is stored as ISO 8601, so `1 day`, `24 hours` and `30 days` stay distinct whatever `IntervalStyle` the flush ran under (`tests/sql/interval_type.sql`; the others: `tests/sql/text_form_types.sql`). They carry no min/max statistics and cannot be a migration-order column.
-A user-defined enum column is stored as its label and read back as the column's own enum type, so comparisons and `ORDER BY` follow the declaration order; labels added later with `ALTER TYPE ... ADD VALUE` work on new and old rows (`tests/sql/enum_types.sql`). Enum predicates are evaluated after the cold read rather than pushed into it, and an enum cannot be the primary key or the migration-order column; enum arrays are refused.
+A user-defined enum column is stored as its label and read back as the column's own enum type, so comparisons and `ORDER BY` follow the declaration order; labels added later with `ALTER TYPE ... ADD VALUE` work on new and old rows (`tests/sql/enum_types.sql`). Enum predicates are evaluated after the cold read rather than pushed into it, and an enum cannot be the primary key or the migration-order column. Enum arrays are managed like other containers (below).
 `money` is stored as its raw 64-bit integer, so a cold row reads the same whatever `lc_monetary` is set to (`tests/sql/money_type.sql`); it carries no min/max statistics and is not pushed into the cold read.
 `xml` is managed as its text form, content fragments and documents alike (`tests/sql/xml_type.sql`). It is stored as written, a leading `<?xml version="1.0"?>` declaration included, through flush, merged reads, hydration and `unmanage_table` (since 2026-12-20; before, the declaration was dropped); reading a content fragment under `xmloption = document` fails, as it does for the heap.
 `bit(n)`, `bit varying(n)`, `macaddr8`, `name` and `oid` are managed in text form too (`tests/sql/bit_name_oid_types.sql`).
@@ -550,8 +550,21 @@ rendered with ISO date and interval styles and `extra_float_digits` forced, so i
 session. Field access and predicates are evaluated by the executor. A composite cannot be a primary key. A `jsonb`
 field holding the JSON `null` literal keeps it through hydrate-on-write (since 2026-12-20; before, it became SQL
 NULL).
-Still unsupported, and refused by `manage_table`:
-multiranges, user-defined range types, composite and geometric arrays, and arrays of other element types (`money[]`, enum arrays, …).
+Other containers without a dedicated codec take the same path as composites (since 2026-12-23): multiranges,
+user-defined range types, and arrays of any other element type (composite, enum, geometric, `money`, range,
+`varchar`, `jsonb`, `inet`, `xml`, domain …), including domains over them, are stored as their output text and read
+back through the column type's input function, with the same forced date, interval and float styles
+(`tests/sql/container_types.sql`). Operators and element access are evaluated by the executor; such a column has
+no min/max statistics and cannot be a primary key. A value that can hold `money` anywhere (a `money[]`, a range
+over money, a composite with a money field) is written and read under `lc_monetary = C`, so cold rows read the
+same under any locale. Until 2026-12-23 a composite with a money field was written under the flushing session's
+`lc_monetary` and could not be read under another. Such rows flushed under a locale other than C before then are
+now decoded as C and fail to read: bring them back hot under the original locale before upgrading (for example
+`unmanage_table`, then manage the table again).
+Still unsupported, and refused by `manage_table`: scalar types without a codec (`pg_lsn`, `tsquery`, extension
+types other than `vector` …) and arrays of `reg*` types (`regclass[]` …), whose text is an object name that
+depends on `search_path` and renames. Adding a column of an unsupported type to a managed table with
+`ALTER TABLE` is not refused; it only warns, and reads and flushes of the table then fail until the column is dropped.
 
 `tsvector` columns are managed as their text form (lexemes, positions and weights round-trip;
 `tests/sql/tsvector_type.sql`). `STORED` generated columns (including a generated `tsvector`) are supported: their values are flushed to cold

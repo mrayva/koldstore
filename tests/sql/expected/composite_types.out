@@ -123,6 +123,10 @@ RESET
 (1 row)
 
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: primary key column `c` is a composite type, which is not supported as a key
+psql:<PATH>: ERROR:  migrate table failed: primary key column `c` is a composite, array, range or multirange type stored as text, which is not supported as a key
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: sqlreg.inner_t[] at line 1 column 381
+ arr_managed
+-------------
+ t
+(1 row)
+

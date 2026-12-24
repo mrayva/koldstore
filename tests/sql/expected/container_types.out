@@ -1,0 +1,200 @@
+CREATE FUNCTION
+CREATE FUNCTION
+SET
+SET
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+CREATE TABLE
+INSERT 0 4
+INSERT 0 56
+SELECT 60
+ ct_managed
+------------
+ t
+(1 row)
+
+ column_name | type_name
+-------------+-----------
+ cr          | composite
+ ea          | composite
+ ed          | composite
+ ma          | composite
+ mr          | composite
+ va          | composite
+(6 rows)
+
+SET
+SET
+SET
+SET
+ other_monetary
+----------------
+
+(1 row)
+
+ ct_flushed
+------------
+ t
+(1 row)
+
+RESET
+RESET
+RESET
+SET
+SET
+ cold_rows
+-----------
+        60
+(1 row)
+
+ same_after_flush
+------------------
+ t
+(1 row)
+
+ id
+----
+(0 rows)
+
+ id |        mr         |                                        tmr                                        |            fr             |           frm            |           cr            |           ea           |       ed       |                                       ca                                        |           pr
+----+-------------------+-----------------------------------------------------------------------------------+---------------------------+--------------------------+-------------------------+------------------------+----------------+---------------------------------------------------------------------------------+------------------------
+  1 | {[1,3),[5,8)}     | {["<TS>","<TS>"),["<TS>",)} | [0.1,0.30000000000000004) | {[1.5,2.5],(3,Infinity)} | [$1.25,"$1,000,000.99") | {sad,happy}            | {ok}           | {"(a,\"$1,234.56\",\"<TS>\")",NULL}                           | (solo,-$0.01,infinity)
+  2 | {}                | {}                                                                                | empty                     | {}                       | empty                   | {}                     | {}             | {}                                                                              |
+  3 |                   |                                                                                   |                           |                          |                         |                        |                |                                                                                 | (,,)
+  4 | {[-2147483648,0)} | {(,)}                                                                             | (,)                       | {(,)}                    | (,)                     | {{sad,ok},{happy,sad}} | [0:1]={ok,sad} | {"(\"quote \"\" comma , paren ( )\",\"$92,233,720,368,547,758.07\",-infinity)"} |
+(4 rows)
+
+ id |             pa              |      ba       |               ma                |       va        |              ja               |        ia        |       ra        |             xa
+----+-----------------------------+---------------+---------------------------------+-----------------+-------------------------------+------------------+-----------------+----------------------------
+  1 | {"(0.1,0.2)","(1e-300,-0)"} | {(1,1),(0,0)} | {"$1,234.56",-$0.01,NULL}       | {"a b","",NULL} | {"{\"k\": null}","null",NULL} | {10.0.0.1/8,::1} | {"[1,2)",empty} | {<a>x</a>,"fragment <b/>"}
+  2 | {}                          | {}            | {}                              | {}              | {}                            | {}               | {}              | {}
+  3 |                             |               |                                 |                 |                               |                  |                 |
+  4 | {"(NaN,Infinity)"}          |               | {"-$92,233,720,368,547,758.08"} | {"x,y","{z}"}   |                               |                  | {"[3,5)"}       |
+(4 rows)
+
+ other_monetary
+----------------
+
+(1 row)
+
+SET
+ money_sums_match
+------------------
+ t
+(1 row)
+
+ mr_hits
+---------
+       6
+(1 row)
+
+ mr_hits_ctl
+-------------
+           6
+(1 row)
+
+ happy
+-------
+    21
+(1 row)
+
+ happy_ctl
+-----------
+        21
+(1 row)
+
+ fr_hits
+---------
+      22
+(1 row)
+
+ fr_hits_ctl
+-------------
+          22
+(1 row)
+
+ pricey
+--------
+     22
+(1 row)
+
+ pricey_ctl
+------------
+         22
+(1 row)
+
+SET
+UPDATE 5
+UPDATE 5
+UPDATE 1
+UPDATE 1
+DELETE 1
+DELETE 1
+RESET
+ mirror_caught_up
+------------------
+ t
+(1 row)
+
+ rows_match_after_dml
+----------------------
+ t
+(1 row)
+
+ other_monetary
+----------------
+
+(1 row)
+
+ ct_reflushed
+--------------
+ t
+(1 row)
+
+SET
+ rows_match_after_reflush
+--------------------------
+ t
+(1 row)
+
+ other_monetary
+----------------
+
+(1 row)
+
+ exported
+----------
+ 59
+(1 row)
+
+CREATE TABLE
+SET
+ imported
+----------
+ 59
+(1 row)
+
+ import_matches
+----------------
+ t
+(1 row)
+
+ ct_unmanaged
+--------------
+ t
+(1 row)
+
+ rows_match_after_unmanage
+---------------------------
+ t
+(1 row)
+
+CREATE TABLE
+psql:<PATH>: ERROR:  migrate table failed: primary key column `k` is a composite, array, range or multirange type stored as text, which is not supported as a key
+CREATE TABLE
+psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: regclass[] at line 1 column 375
+RESET
+RESET

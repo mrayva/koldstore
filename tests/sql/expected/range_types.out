@@ -128,6 +128,14 @@ RESET
 
 CREATE TYPE
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: sqlreg.floatrange at line 1 column 382
+ udt_managed
+-------------
+ t
+(1 row)
+
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: int4multirange at line 1 column 379
+ multi_managed
+---------------
+ t
+(1 row)
+

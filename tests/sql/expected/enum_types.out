@@ -126,4 +126,8 @@ RESET
 CREATE TABLE
 psql:<PATH>: ERROR:  migrate table failed: primary key column `m` is an enum, which is not supported as a key
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: sqlreg.level[] at line 1 column 380
+ arr_managed
+-------------
+ t
+(1 row)
+

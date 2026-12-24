@@ -88,6 +88,22 @@ RESET
  t
 (1 row)
 
+ exported
+----------
+ 59
+(1 row)
+
+CREATE TABLE
+ imported
+----------
+ 59
+(1 row)
+
+ import_matches
+----------------
+ t
+(1 row)
+
  mo_unmanaged
 --------------
  t
