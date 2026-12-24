@@ -78,7 +78,14 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     the clause also matches any cold-only row; the check counts cold matches
     with a second read of cold storage, so it costs a cold scan for such
     statements on a table that has cold data (`koldstore.guard_scan_writes`,
-    default on, turns it off). The check also runs when the transaction
+    default on, turns it off). That read skips the segments the clause rules
+    out: by primary key, the segment order column, and -- while the active
+    segments hold disjoint key ranges, as after a key-ordered flush or a
+    compaction -- any column with segment statistics (a regular index or
+    `pruning_columns`). A clause none of these narrows, such as a value inside
+    every segment's min/max range, still reads every segment. Since 2026-12-23
+    the read also loads the change-log mirror's keys once (up to 100000)
+    instead of probing it per cold batch. The check also runs when the transaction
     already wrote the table. Uncommitted work is invisible to the async mirror,
     so it can then over-count -- a key deleted earlier in the transaction may
     still look live in cold storage -- and refuse a statement that would not
@@ -506,7 +513,10 @@ or arrays, BRIN, expression, partial and `text_pattern_ops` indexes, expression 
 indexes) is answered over the merged hot and cold rows, whichever scan types the planner may
 use, and stale cold versions of updated rows never match. The cold side of such a query is a
 filtered scan of the segments that min/max statistics and Bloom filters cannot rule out; list
-the columns you filter on in `pruning_columns` / `bloom_filter_columns` to narrow it. The
+the columns you filter on in `pruning_columns` / `bloom_filter_columns` to narrow it. Segment-level
+min/max pruning on such a column (one that is neither a key, scope nor order column, and so may
+change) applies only while the active segments' key ranges are disjoint, so no older version of a
+row can survive in a segment that was not pruned. The
 `merge/cold_index_predicates` e2e test pins this against a plain-table reference. One-dimensional `text[]` and
 `smallint[]`, `int[]`, `bigint[]`, `real[]`, `double precision[]`, `numeric[]`, `uuid[]`, `bool[]`, `date[]`, `timestamp[]`, `timestamptz[]` and `interval[]` are supported, including
 NULL elements, `NaN`/`Infinity`, explicit lower bounds (`[0:2]={x,y,z}`) and multi-dimensional values (scalar

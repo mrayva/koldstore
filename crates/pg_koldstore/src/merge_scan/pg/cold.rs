@@ -481,6 +481,17 @@ fn plan_cold_segments(
             scoped_segment_count,
             scopes.as_deref(),
         );
+    // Columns listed in `pruning_columns` get segment statistics too, but are not indexes, so the
+    // catalog above does not know them. Looked up only when a predicate needs them.
+    if pk_ranges_disjoint
+        && all_predicates
+            .iter()
+            .any(|predicate| !indexed_filter_column_ids.contains(&predicate.column_id))
+    {
+        indexed_filter_column_ids.extend(stats_column_ids(*table_oid, manifest_stats.generation));
+        indexed_filter_column_ids.sort_unstable();
+        indexed_filter_column_ids.dedup();
+    }
     let prune_predicates = retain_pre_merge_cold_prune_predicates(all_predicates, |column_id| {
         let column = catalog.column_by_attnum(column_id)?;
         let mut policy = cold_prune_column_policy(column, scope_column_id, segment_order_column_id);
@@ -960,9 +971,50 @@ fn resolve_segment_index_candidates(
 }
 
 thread_local! {
+    /// `(table oid, manifest generation)` -> the table's segment-statistics columns.
+    static STATS_COLUMNS_CACHE: std::cell::RefCell<HashMap<(u32, u64), Vec<i16>>> =
+        std::cell::RefCell::new(HashMap::new());
     /// `(table oid, manifest generation)` -> whether the table's active segments have disjoint key ranges.
     static PK_DISJOINT_CACHE: std::cell::RefCell<HashMap<(u32, u64, u64), bool>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+/// The columns flush writes segment statistics for (`options.cold_metadata.stats_columns`: the
+/// primary key plus `pruning_columns`, or the indexed columns when none were listed). Pruning by
+/// such a column is safe on key-disjoint segments even if the list changed since some segments were
+/// written: a segment without statistics for the column is always kept as a candidate. Empty on any
+/// error (no extra pruning). Cached per manifest generation.
+fn stats_column_ids(table_oid: pg_sys::Oid, manifest_generation: u64) -> Vec<i16> {
+    let key = (table_oid.to_u32(), manifest_generation);
+    if let Some(cached) = STATS_COLUMNS_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let ids = crate::catalog::owner::with_extension_owner(|| {
+        pgrx::Spi::connect(|client| {
+            client
+                .select(
+                    "SELECT (c->>'column_id')::smallint FROM koldstore.schemas s, \
+                     jsonb_array_elements(COALESCE(s.options->'cold_metadata'->'stats_columns', '[]')) c \
+                     WHERE s.table_oid = $1 AND s.active",
+                    None,
+                    &[pgrx::datum::DatumWithOid::from(table_oid)],
+                )?
+                .map(|row| row.get::<i16>(1))
+                .collect::<Result<Vec<_>, _>>()
+        })
+    })
+    .ok()
+    .and_then(Result::ok)
+    .map(|ids| ids.into_iter().flatten().collect::<Vec<i16>>())
+    .unwrap_or_default();
+    STATS_COLUMNS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, ids.clone());
+    });
+    ids
 }
 
 /// Whether no primary key can be stored in two active cold segments.

@@ -136,6 +136,51 @@ WHERE mirror."op" {ops}
     })?
 }
 
+/// Most mirror keys [`load_whole_mirror_overlay`] loads into memory at once.
+pub(super) const WHOLE_MIRROR_OVERLAY_MAX_KEYS: usize = 100_000;
+
+/// Every mirror key that masks older cold versions (the same set
+/// [`load_mirror_tombstones_for_pks`] answers per batch), loaded once, or `None` when the mirror holds
+/// more than `max_keys` such keys.
+///
+/// The mirror only holds changes since the last flush, so it is usually small; reading it once
+/// replaces one SPI probe per cold batch (each a scan of the mirror) for a scan that reads many cold
+/// batches. A larger mirror keeps the per-batch probes, which bound memory by the batch.
+pub(super) fn load_whole_mirror_overlay(
+    mirror_relation: &TableName,
+    primary_key_columns: &[ColumnRef],
+    include_live_keys: bool,
+    max_keys: usize,
+) -> Result<Option<MirrorOverlay>, String> {
+    if primary_key_columns.is_empty() {
+        return Err("mirror overlay requires primary key columns".to_string());
+    }
+    let pk_columns = primary_key_columns
+        .iter()
+        .map(|column| PkColumn::new(&column.name).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pk_json = super::spi_query::jsonb_pk_object_pairs(
+        "mirror",
+        primary_key_columns.iter().map(|column| column.name.as_str()),
+    );
+    let sql = format!(
+        r#"
+SELECT jsonb_build_object({pk_json})::text AS pk_json
+FROM {mirror} AS mirror
+WHERE mirror."op" {ops}
+LIMIT {limit}
+"#,
+        mirror = mirror_relation.quoted(),
+        ops = if include_live_keys { "IN (1, 2, 3)" } else { "= 3" },
+        limit = max_keys.saturating_add(1),
+    );
+    let zone_sensitive = zone_sensitive_named(mirror_relation);
+    let overlay = crate::catalog::owner::with_extension_owner(|| {
+        with_hook_disabled(|| unsafe { execute_mirror_overlay_query(&sql, &pk_columns, zone_sensitive) })
+    })??;
+    Ok((overlay.len() <= max_keys).then_some(overlay))
+}
+
 unsafe fn execute_batched_mirror_probe(
     query: &str,
     pk_columns: &[PkColumn],

@@ -17,7 +17,10 @@ use super::cold_frontier;
 use super::emit::materialize_scan_row_from_image;
 use super::hot::{load_hot_rows_native, HotEqualityFilter, HotMergeBatchReader, HotRangeFilter};
 use super::hot_cursor::{HotMergeSource, NativeHotCursor};
-use super::mirror::{load_mirror_tombstone_overlay, load_mirror_tombstones_for_pks};
+use super::mirror::{
+    load_mirror_tombstone_overlay, load_mirror_tombstones_for_pks, load_whole_mirror_overlay,
+    WHOLE_MIRROR_OVERLAY_MAX_KEYS,
+};
 use super::path_strategy::{STRATEGY_TAG_ORDERED_PROGRESSIVE, STRATEGY_TAG_UNORDERED_HOT_FIRST};
 use super::profile::{
     elapsed_ms, ColdReadProfile, DisabledScanProfiler, EmitPath, ProfileCollectionMode,
@@ -90,6 +93,11 @@ struct DeferredOverlayLoad {
     include_live_keys: bool,
     mirror_relation: koldstore_common::TableName,
     primary_key_columns: Vec<koldstore_common::ColumnRef>,
+    /// Cold batches probed one by one so far. From the second batch on the scan tries to load
+    /// the whole mirror at once instead (a single-batch scan, such as a point lookup, never does).
+    batches_probed: u32,
+    /// Whether loading the whole mirror at once was tried (and found too large).
+    whole_load_tried: bool,
 }
 
 /// Runtime control for `OrderedProgressive` emit ordering.
@@ -136,6 +144,8 @@ impl MergeRowStream {
                 include_live_keys,
                 mirror_relation,
                 primary_key_columns,
+                batches_probed: 0,
+                whole_load_tried: false,
             }),
             None,
         )
@@ -158,6 +168,8 @@ impl MergeRowStream {
                 include_live_keys,
                 mirror_relation,
                 primary_key_columns,
+                batches_probed: 0,
+                whole_load_tried: false,
             }),
             Some(ordered),
         )
@@ -516,9 +528,36 @@ impl MergeRowStream {
         cold_rows: &[koldstore_common::ColdRow],
         execution: Option<&mut ScanExecutionProfile>,
     ) -> Result<(), String> {
-        let Some(deferred) = self.deferred_overlay.as_ref() else {
+        let Some(deferred) = self.deferred_overlay.as_mut() else {
             return Ok(());
         };
+        if deferred.batches_probed >= 1 && !deferred.whole_load_tried {
+            deferred.whole_load_tried = true;
+            let started = execution_timer(execution.as_deref());
+            let whole = load_whole_mirror_overlay(
+                &deferred.mirror_relation,
+                &deferred.primary_key_columns,
+                deferred.include_live_keys,
+                WHOLE_MIRROR_OVERLAY_MAX_KEYS,
+            )?;
+            if let Some(whole) = whole {
+                if let Some(execution) = execution {
+                    execution.mirror_rows = execution.mirror_rows.saturating_add(whole.len());
+                    accumulate_ms(&mut execution.mirror_scan_ms, started);
+                }
+                for pk in whole.into_masked_pks() {
+                    self.overlay.insert(pk);
+                }
+                // The overlay now holds every masking key: no per-batch probes needed.
+                self.deferred_overlay = None;
+                return Ok(());
+            }
+        }
+        let Some(deferred) = self.deferred_overlay.as_mut() else {
+            return Ok(());
+        };
+        deferred.batches_probed = deferred.batches_probed.saturating_add(1);
+        let deferred = &*deferred;
         let mut unseen = Vec::new();
         for row in cold_rows {
             if !self.overlay.contains(&row.pk) {

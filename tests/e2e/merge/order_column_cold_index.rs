@@ -213,6 +213,89 @@ async fn order_column_range_shapes_use_cold_segment_index() -> Result<()> {
     Ok(())
 }
 
+/// A column listed only in `pruning_columns` (no index, not the order column) prunes segments while
+/// the active segments hold disjoint key ranges, stays correct when an update moves a row out of
+/// its segment's range, and stops pruning (but stays correct) once a re-flush makes ranges overlap.
+#[tokio::test]
+async fn pruning_column_prunes_key_disjoint_segments() -> Result<()> {
+    common::require_pgrx_server().await?;
+    for target in common::scenario_pg_matrix() {
+        let db = common::TestDb::start(target, "pruning_col_disjoint").await?;
+        let relation = db.relation("pruning_col_events");
+        db.client
+            .batch_execute(&format!(
+                "CREATE TABLE {relation} (id bigint PRIMARY KEY, score bigint NOT NULL, payload text NOT NULL);"
+            ))
+            .await?;
+        db.client
+            .execute(
+                r#"
+                SELECT koldstore.manage_table(
+                  table_name => $1::text::regclass,
+                  storage => $2,
+                  hot_row_limit => NULL,
+                  max_rows_per_file => 200,
+                  migration_order_by => 'id',
+                  auto_flush => false,
+                  pruning_columns => ARRAY['score']
+                )
+                "#,
+                &[&relation, &db.storage_name],
+            )
+            .await?;
+        for (from, to) in [(1, 1200), (2001, 3200)] {
+            db.client
+                .batch_execute(&format!(
+                    "INSERT INTO {relation} SELECT gs, gs * 10, 'p' \
+                     FROM generate_series({from}, {to}) AS gs;"
+                ))
+                .await?;
+            anyhow::ensure!(force_flush(&db, &relation).await? > 0, "wave {from} flushed no rows");
+        }
+        let late = format!(
+            "SELECT count(*) FROM {relation} WHERE score >= 20000"
+        );
+        let early = format!(
+            "SELECT count(*) FROM {relation} WHERE score < 20000"
+        );
+        let count = |sql: String| {
+            let client = &db.client;
+            async move { Ok::<i64, anyhow::Error>(client.query_one(&sql, &[]).await?.get(0)) }
+        };
+        anyhow::ensure!(count(late.clone()).await? == 1200, "late rows before update");
+        let plan = common::explain_analyze(&db.client, &late).await?;
+        common::assertions::assert_kold_merge_scan_explain(&plan)?;
+        let pruned = explain_counter(&plan, "Segments Pruned by Catalog Index")?;
+        anyhow::ensure!(
+            pruned >= 1,
+            "pruning column should prune the early segments, pruned={pruned}:\n{plan}"
+        );
+
+        db.client
+            .batch_execute(&format!(
+                "SET koldstore.hydrate_on_write = on; \
+                 UPDATE {relation} SET score = 50000 WHERE id = 5; \
+                 DELETE FROM {relation} WHERE id = 2005; \
+                 RESET koldstore.hydrate_on_write;"
+            ))
+            .await?;
+        common::fence_async_mirror(&db.client).await?;
+        anyhow::ensure!(count(late.clone()).await? == 1200, "late rows after update/delete");
+        anyhow::ensure!(count(early.clone()).await? == 1199, "early rows after update");
+
+        force_flush(&db, &relation).await?;
+        anyhow::ensure!(count(late.clone()).await? == 1200, "late rows after overlapping re-flush");
+        anyhow::ensure!(count(early.clone()).await? == 1199, "early rows after overlapping re-flush");
+        let plan = common::explain_analyze(&db.client, &late).await?;
+        let pruned = explain_counter(&plan, "Segments Pruned by Catalog Index")?;
+        anyhow::ensure!(
+            pruned == 0,
+            "overlapping key ranges must not prune by a mutable column, pruned={pruned}:\n{plan}"
+        );
+    }
+    Ok(())
+}
+
 /// Async capture must persist and retain encoded mirror `order_key` across delete.
 #[tokio::test]
 async fn async_order_column_retains_mirror_order_key() -> Result<()> {
