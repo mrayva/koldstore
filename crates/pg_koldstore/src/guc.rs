@@ -167,7 +167,7 @@ pub fn define_gucs() {
     GucRegistry::define_int_guc(
         c"koldstore.max_merge_seen_keys",
         c"Maximum exact PK identities retained by one KoldMergeScan.",
-        c"Fail-closed per-scan cap on the compact winner seen-set. Protects backends from accidental full-table scans. 0 disables the cap.",
+        c"Optional fail-closed per-scan cap on the winner seen-set. The set spills to temporary files past work_mem x hash_mem_multiplier, so memory stays bounded without it. 0 (the default) disables the cap.",
         &MAX_MERGE_SEEN_KEYS,
         settings::MIN_MAX_MERGE_SEEN_KEYS,
         settings::MAX_MAX_MERGE_SEEN_KEYS,

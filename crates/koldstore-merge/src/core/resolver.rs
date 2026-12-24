@@ -1,7 +1,9 @@
 //! Hot/cold winner resolution.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+use crate::seen_set::{SeenSet, SeenSpill};
 
 use koldstore_common::{ColdRow, HotRow, LogicalPk, LogicalPkValues, RowImage, SeqId};
 
@@ -165,13 +167,13 @@ pub fn resolve_rows_owned(hot: Vec<HotRow>, cold: Vec<ColdRow>) -> Vec<ResolvedR
 
 /// Stateful exact winner resolver for hot-first, newest-to-oldest row batches.
 ///
-/// Persisted state contains only value-only PK identities. Row payloads are
-/// retained only while resolving the current batch and are moved into returned
-/// winners, allowing the executor to drop each payload after tuple emission.
-#[derive(Debug, Clone, Default)]
+/// Persisted state contains only 128-bit fingerprints of PK identities (see [`SeenSet`]), which can
+/// spill to temporary files past a memory budget ([`Self::with_spill`]). Row payloads are retained
+/// only while resolving the current batch and are moved into returned winners, allowing the
+/// executor to drop each payload after tuple emission.
+#[derive(Debug, Default)]
 pub struct NewestFirstWinnerResolver {
-    masked: HashSet<LogicalPkValues>,
-    seen: HashSet<LogicalPkValues>,
+    seen: SeenSet,
     /// Optional fail-closed cap on distinct identities retained by this scan.
     max_seen_keys: Option<usize>,
     /// `false` when no key can appear in two cold segments: cold identities are then checked against
@@ -205,21 +207,59 @@ impl std::fmt::Display for SeenKeyLimitExceeded {
 
 impl std::error::Error for SeenKeyLimitExceeded {}
 
+/// Why the resolver could not retain another key.
+#[derive(Debug)]
+pub enum SeenKeyError {
+    /// The configured cap on distinct keys was reached.
+    LimitExceeded(SeenKeyLimitExceeded),
+    /// Writing or reading the seen-key spill files failed.
+    Spill(std::io::Error),
+}
+
+impl std::fmt::Display for SeenKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LimitExceeded(error) => error.fmt(f),
+            Self::Spill(error) => write!(f, "merge seen-key spill failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SeenKeyError {}
+
+impl From<std::io::Error> for SeenKeyError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Spill(error)
+    }
+}
+
 impl NewestFirstWinnerResolver {
     /// Creates a resolver pre-masked by mirror tombstone keys.
     #[must_use]
     pub fn new(masked_pks: impl IntoIterator<Item = LogicalPk>) -> Self {
-        let masked = masked_pks
-            .into_iter()
-            .map(LogicalPk::into_values)
-            .collect::<HashSet<_>>();
+        let mut seen = SeenSet::default();
+        for pk in masked_pks {
+            let fingerprint = seen.fingerprint(&pk.into_values());
+            // Memory only (no spill configured yet), so neither call can fail.
+            if !seen.contains(fingerprint).unwrap_or(false) {
+                let _ = seen.insert_new(fingerprint);
+            }
+        }
+        let _ = seen.checkpoint();
         Self {
-            seen: masked.clone(),
-            masked,
+            seen,
             max_seen_keys: None,
             skip_cold_identity_retention: false,
             cold_key_range: None,
         }
+    }
+
+    /// Lets the retained keys spill to temporary files past `spill.memory_bytes` (`None`: memory
+    /// only).
+    #[must_use]
+    pub fn with_spill(mut self, spill: Option<SeenSpill>) -> Self {
+        self.seen.set_spill(spill);
+        self
     }
 
     /// Stops retaining identities of cold rows (see [`Self::skip_cold_identity_retention`]).
@@ -255,7 +295,7 @@ impl NewestFirstWinnerResolver {
     pub fn resolve_hot_batch(
         &mut self,
         rows: Vec<HotRow>,
-    ) -> Result<Vec<ResolvedRow>, SeenKeyLimitExceeded> {
+    ) -> Result<Vec<ResolvedRow>, SeenKeyError> {
         self.resolve_batch(rows, RowSource::Hot, true, |row| {
             (row.pk, row.seq, row.deleted, row.row_image)
         })
@@ -267,7 +307,7 @@ impl NewestFirstWinnerResolver {
     pub fn resolve_cold_batch(
         &mut self,
         rows: Vec<ColdRow>,
-    ) -> Result<Vec<ResolvedRow>, SeenKeyLimitExceeded> {
+    ) -> Result<Vec<ResolvedRow>, SeenKeyError> {
         let retain = !self.skip_cold_identity_retention;
         self.resolve_batch(rows, RowSource::Cold, retain, |row| {
             (row.pk, row.seq, row.deleted, row.row_image)
@@ -280,7 +320,7 @@ impl NewestFirstWinnerResolver {
         source: RowSource,
         retain_identities: bool,
         into_parts: impl Fn(R) -> (LogicalPk, SeqId, bool, RowImage),
-    ) -> Result<Vec<ResolvedRow>, SeenKeyLimitExceeded> {
+    ) -> Result<Vec<ResolvedRow>, SeenKeyError> {
         let mut winners = HashMap::with_capacity(rows.len());
         let mut order = Vec::with_capacity(rows.len());
         for row in rows {
@@ -311,7 +351,7 @@ impl NewestFirstWinnerResolver {
     pub fn mask_older_pks(
         &mut self,
         pks: impl IntoIterator<Item = LogicalPk>,
-    ) -> Result<(), SeenKeyLimitExceeded> {
+    ) -> Result<(), SeenKeyError> {
         for pk in pks {
             self.insert_seen(pk.into_values())?;
         }
@@ -324,14 +364,24 @@ impl NewestFirstWinnerResolver {
         self.seen.len()
     }
 
+    /// Returns how many of the retained identities are held in spill files.
+    #[must_use]
+    pub fn spilled_key_count(&self) -> usize {
+        self.seen.spilled_len()
+    }
+
     /// Makes the current exact identity set the baseline restored by [`Self::reset`].
-    pub fn checkpoint(&mut self) {
-        self.masked.clone_from(&self.seen);
+    ///
+    /// # Errors
+    ///
+    /// Fails when spilling the in-memory part to disk fails.
+    pub fn checkpoint(&mut self) -> Result<(), SeenKeyError> {
+        Ok(self.seen.checkpoint()?)
     }
 
     /// Restores the initial mirror mask for executor rescan.
     pub fn reset(&mut self) {
-        self.seen.clone_from(&self.masked);
+        self.seen.reset();
     }
 
     fn take_unseen_ordered(
@@ -340,7 +390,7 @@ impl NewestFirstWinnerResolver {
         order: Vec<LogicalPkValues>,
         retain_identities: bool,
         source: RowSource,
-    ) -> Result<Vec<ResolvedRow>, SeenKeyLimitExceeded> {
+    ) -> Result<Vec<ResolvedRow>, SeenKeyError> {
         let mut resolved = Vec::with_capacity(order.len());
         for identity in order {
             let Some(winner) = winners.remove(&identity) else {
@@ -351,7 +401,7 @@ impl NewestFirstWinnerResolver {
             {
                 // Disjoint cold segments: a key can be masked only by the hot / tombstone set that is
                 // already in `seen`, and nothing later needs this one.
-                if !winner.deleted && !self.seen.contains(&identity) {
+                if !winner.deleted && !self.seen.contains(self.seen.fingerprint(&identity))? {
                     resolved.push(winner.into_resolved(None));
                 }
                 continue;
@@ -383,19 +433,18 @@ impl NewestFirstWinnerResolver {
     ///
     /// Returns `Ok(true)` when the identity is newly retained, `Ok(false)` when it
     /// was already present, and `Err` when retaining it would exceed the cap.
-    fn insert_seen(&mut self, identity: LogicalPkValues) -> Result<bool, SeenKeyLimitExceeded> {
-        if self.seen.contains(&identity) {
+    fn insert_seen(&mut self, identity: LogicalPkValues) -> Result<bool, SeenKeyError> {
+        let fingerprint = self.seen.fingerprint(&identity);
+        if self.seen.contains(fingerprint)? {
             return Ok(false);
         }
         if let Some(limit) = self.max_seen_keys {
-            if self.seen.len() >= limit {
-                return Err(SeenKeyLimitExceeded {
-                    limit,
-                    seen: self.seen.len(),
-                });
+            let seen = self.seen.len();
+            if seen >= limit {
+                return Err(SeenKeyError::LimitExceeded(SeenKeyLimitExceeded { limit, seen }));
             }
         }
-        self.seen.insert(identity);
+        self.seen.insert_new(fingerprint)?;
         Ok(true)
     }
 }

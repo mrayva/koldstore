@@ -766,7 +766,7 @@ container RSS near ~200 MiB after work is usually PostgreSQL `shared_buffers`
 (default 128 MB), which does not shrink while the postmaster is up.
 
 See [Memory and small machines](performance.md#memory-and-small-machines) for
-knobs (`max_parallel_flush_jobs`, async apply tick budgets, merge seen-key cap)
+knobs (`max_parallel_flush_jobs`, async apply tick budgets, merge seen-key spill and cap)
 and a small-host checklist.
 
 ## Behavior Summary

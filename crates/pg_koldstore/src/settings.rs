@@ -7,10 +7,10 @@
 pub const DEFAULT_COLD_READS: &str = "auto";
 /// Default maximum globally open Parquet readers.
 pub const DEFAULT_MAX_OPEN_PARQUET_READERS: i32 = 32;
-/// Default per-scan merge seen-key cap. Protects backends from accidental
-/// full-table scans that retain millions of compact PK identities. `0` disables
-/// the cap.
-pub const DEFAULT_MAX_MERGE_SEEN_KEYS: i32 = 1_000_000;
+/// Default per-scan merge seen-key cap: `0`, no cap. The seen-key set spills to
+/// temporary files past `work_mem` x `hash_mem_multiplier`, so a large scan no longer
+/// needs the cap to keep backend memory bounded; set one to fail such scans instead.
+pub const DEFAULT_MAX_MERGE_SEEN_KEYS: i32 = 0;
 /// Default ObjectStore / Parquet operation timeout (30 seconds).
 pub const DEFAULT_OBJECT_STORE_TIMEOUT_MS: i32 = 30_000;
 /// Default extension log level.

@@ -183,7 +183,9 @@ impl MergeRowStream {
         ordered: Option<OrderedProgressiveCtrl>,
     ) -> Self {
         let max_seen = crate::guc::max_merge_seen_keys() as usize;
-        let mut resolver = NewestFirstWinnerResolver::default().with_max_seen_keys(Some(max_seen));
+        let mut resolver = NewestFirstWinnerResolver::default()
+            .with_max_seen_keys(Some(max_seen))
+            .with_spill(seen_key_spill());
         if cold.pk_ranges_disjoint() {
             resolver = resolver.without_cold_identity_retention();
         }
@@ -259,10 +261,11 @@ impl MergeRowStream {
                     self.resolver
                         .mask_older_pks(self.overlay.iter().cloned())
                         .map_err(seen_key_limit_error)?;
-                    self.resolver.checkpoint();
+                    self.resolver.checkpoint().map_err(seen_key_limit_error)?;
                 }
                 if let Some(execution) = execution.as_deref_mut() {
                     execution.seen_key_count = self.resolver.seen_key_count();
+                    execution.seen_keys_spilled = self.resolver.spilled_key_count();
                 }
                 self.hot_phase_done = true;
                 continue;
@@ -312,6 +315,7 @@ impl MergeRowStream {
                     .saturating_sub(execution.merge_output_rows);
                 accumulate_ms(&mut execution.merge_ms, merge_started);
                 execution.seen_key_count = self.resolver.seen_key_count();
+                execution.seen_keys_spilled = self.resolver.spilled_key_count();
             }
             self.cold_winners = VecDeque::from(winners);
         }
@@ -443,7 +447,7 @@ impl MergeRowStream {
             self.load_next_hot_page(execution.as_deref_mut())?;
             if self.hot_winners.is_empty() {
                 if !self.replay_hot {
-                    self.resolver.checkpoint();
+                    self.resolver.checkpoint().map_err(seen_key_limit_error)?;
                 }
                 self.hot_phase_done = true;
                 break;
@@ -635,14 +639,44 @@ impl MergeRowStream {
     }
 }
 
-fn seen_key_limit_error(error: koldstore_merge::SeenKeyLimitExceeded) -> String {
-    format!(
-        "{CUSTOM_PATH_NAME} retained too many exact primary-key identities \
-         (seen={}, limit={}). Raise koldstore.max_merge_seen_keys for large \
-         intentional scans, set it to 0 to disable the cap, or add filters to \
-         reduce distinct keys.",
-        error.seen, error.limit
-    )
+fn seen_key_limit_error(error: koldstore_merge::SeenKeyError) -> String {
+    match error {
+        koldstore_merge::SeenKeyError::LimitExceeded(error) => format!(
+            "{CUSTOM_PATH_NAME} retained too many exact primary-key identities \
+             (seen={}, limit={}). Raise koldstore.max_merge_seen_keys for large \
+             intentional scans, set it to 0 to disable the cap, or add filters to \
+             reduce distinct keys.",
+            error.seen, error.limit
+        ),
+        koldstore_merge::SeenKeyError::Spill(error) => {
+            format!("{CUSTOM_PATH_NAME} could not spill its seen-key set to disk: {error}")
+        }
+    }
+}
+
+/// Spill settings for the scan's seen-key set: past PostgreSQL's hash memory limit (`work_mem` ×
+/// `hash_mem_multiplier`, where its own hash nodes spill) the keys go to temporary files in the
+/// cluster's `base/pgsql_tmp`, named like PostgreSQL's own temporary files so a restart after a
+/// crash removes any leftover, and bounded by `temp_file_limit`.
+fn seen_key_spill() -> Option<koldstore_merge::SeenSpill> {
+    // SAFETY: plain reads of backend globals, set before any query runs.
+    let (data_dir, pid, memory_bytes, temp_file_limit_kb) = unsafe {
+        if pgrx::pg_sys::DataDir.is_null() {
+            return None;
+        }
+        (
+            std::ffi::CStr::from_ptr(pgrx::pg_sys::DataDir).to_string_lossy().into_owned(),
+            pgrx::pg_sys::MyProcPid,
+            pgrx::pg_sys::get_hash_memory_limit(),
+            pgrx::pg_sys::temp_file_limit,
+        )
+    };
+    Some(koldstore_merge::SeenSpill {
+        dir: std::path::Path::new(&data_dir).join("base").join("pgsql_tmp"),
+        file_prefix: format!("pgsql_tmp{pid}.koldstore_seen"),
+        memory_bytes,
+        max_disk_bytes: u64::try_from(temp_file_limit_kb).ok().map(|kb| kb * 1024),
+    })
 }
 
 fn hot_row_as_resolved(row: koldstore_common::HotRow) -> ResolvedRow {

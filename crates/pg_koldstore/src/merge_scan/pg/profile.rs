@@ -224,6 +224,8 @@ pub(super) struct ScanExecutionProfile {
     pub(super) hot_spi_query: Option<String>,
     /// Exact PK identities retained by newest-first resolution.
     pub(super) seen_key_count: usize,
+    /// Of those, identities held in temporary spill files.
+    pub(super) seen_keys_spilled: usize,
     /// Rows decoded from selected Parquet row groups.
     pub(super) cold_rows: usize,
     /// Peak decoded cold rows retained for one newest-first segment group.
@@ -1244,6 +1246,14 @@ fn explain_merge(
                     | EmitPath::ColdNative
             ) {
                 explain_integer(es, "Seen Keys", None, execution.seen_key_count as i64);
+                if execution.seen_keys_spilled > 0 {
+                    explain_integer(
+                        es,
+                        "Seen Keys Spilled",
+                        None,
+                        execution.seen_keys_spilled as i64,
+                    );
+                }
                 explain_integer(
                     es,
                     "Peak Cold Batch Rows",

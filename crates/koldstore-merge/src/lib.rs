@@ -14,6 +14,8 @@ pub mod overlay;
 pub mod quals;
 #[path = "core/resolver.rs"]
 pub mod resolver;
+#[path = "core/seen_set.rs"]
+pub mod seen_set;
 #[path = "planning/rls.rs"]
 pub mod rls;
 #[path = "scan/mod.rs"]
@@ -41,8 +43,9 @@ pub use overlay::MirrorOverlay;
 pub use quals::{build_pruning_plan, classify_predicates, ClassifiedPredicates, PruningPlan};
 pub use resolver::{
     resolve_rows, resolve_rows_owned, NewestFirstWinnerResolver, ResolvedRow, RowSource,
-    SeenKeyLimitExceeded,
+    SeenKeyError, SeenKeyLimitExceeded,
 };
+pub use seen_set::SeenSpill;
 pub use rls::{
     enforce_or_fail_closed, plan_security_quals, unsupported_rls_error, SecurityQualPlan,
 };

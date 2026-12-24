@@ -4,7 +4,7 @@ use koldstore_common::{
 };
 use koldstore_merge::{
     changes_since, resolve_rows, resolve_rows_owned, tombstone_required, ChangeCursor,
-    MirrorOverlay, NewestFirstWinnerResolver, TombstoneDecision,
+    MirrorOverlay, NewestFirstWinnerResolver, SeenKeyError, SeenSpill, TombstoneDecision,
 };
 use serde_json::json;
 
@@ -232,6 +232,9 @@ fn streaming_resolver_fails_closed_when_seen_key_limit_is_exceeded() {
     let exceeded = resolver
         .resolve_cold_batch(vec![cold(3, 9, false, "three")])
         .expect_err("third distinct key must fail closed");
+    let SeenKeyError::LimitExceeded(exceeded) = exceeded else {
+        panic!("expected the seen-key limit, got {exceeded}");
+    };
     assert_eq!(exceeded.limit, 2);
     assert_eq!(exceeded.seen, 2);
     assert_eq!(resolver.seen_key_count(), 2);
@@ -376,4 +379,57 @@ fn streaming_resolver_does_not_retain_hot_keys_outside_cold_key_range() {
     assert!(capped
         .resolve_hot_batch((11..=20).map(|id| hot(id, 50, false, "hot")).collect())
         .is_err());
+}
+
+/// With a small memory budget the seen keys spill to disk, and overlapping cold batches still
+/// resolve exactly as in memory: each key once, newest version, tombstones respected.
+#[test]
+fn spilling_resolver_matches_in_memory_resolution() {
+    let dir = std::env::temp_dir().join(format!("koldstore-resolver-spill-{}", std::process::id()));
+    let spill = SeenSpill {
+        dir: dir.clone(),
+        file_prefix: "seen".to_string(),
+        memory_bytes: 1024 * 20,
+        max_disk_bytes: None,
+    };
+    let run = |mut resolver: NewestFirstWinnerResolver| {
+        let mut out = Vec::new();
+        // Hot: keys 0..3000 step 7 live, step 11 deleted (tombstones mask older cold rows).
+        let hot = (0..3000i64)
+            .filter(|id| id % 7 == 0 || id % 11 == 0)
+            .map(|id| hot(id, 1_000_000 + id, id % 7 != 0, "hot"))
+            .collect();
+        out.extend(resolver.resolve_hot_batch(hot).unwrap().into_iter().map(|row| row.row_image.clone()));
+        resolver.checkpoint().unwrap();
+        // Five overlapping cold batches, newest first, each covering an offset key range.
+        for batch in 0..5i64 {
+            let rows = (batch * 400..batch * 400 + 2000)
+                .map(|id| cold(id, 500_000 - batch * 10_000, false, &format!("cold-{batch}")))
+                .collect();
+            out.extend(resolver.resolve_cold_batch(rows).unwrap().into_iter().map(|row| row.row_image.clone()));
+        }
+        let spilled = resolver.spilled_key_count();
+        let mut bodies = out
+            .iter()
+            .map(|image| (image["id"].as_i64().unwrap(), image["body"].as_str().unwrap().to_string()))
+            .collect::<Vec<_>>();
+        bodies.sort();
+        (bodies, spilled)
+    };
+    let (in_memory, none_spilled) = run(NewestFirstWinnerResolver::default());
+    let (spilled, spilled_keys) = run(NewestFirstWinnerResolver::default().with_spill(Some(spill)));
+    assert_eq!(none_spilled, 0);
+    assert!(spilled_keys > 0, "the budget must force a spill");
+    assert_eq!(in_memory, spilled);
+    // Each key once; key 0 is a hot winner, key 11 is deleted hot, key 1 comes from batch 0.
+    let ids = spilled.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let mut unique = ids.clone();
+    unique.dedup();
+    assert_eq!(ids, unique);
+    assert!(spilled.contains(&(0, "hot".to_string())));
+    assert!(!spilled.iter().any(|(id, _)| *id == 11));
+    assert!(spilled.contains(&(1, "cold-0".to_string())));
+    assert!(spilled.contains(&(2799, "cold-2".to_string())));
+    assert!(spilled.contains(&(3599, "cold-4".to_string())));
+    let _ = std::fs::remove_dir(&dir);
 }

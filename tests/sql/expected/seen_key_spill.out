@@ -1,0 +1,112 @@
+SET
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 20000
+SELECT 20000
+ managed
+---------
+ t
+(1 row)
+
+ caught_up
+-----------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+SET
+UPDATE 206
+UPDATE 206
+DELETE 198
+DELETE 198
+RESET
+ caught_up_2
+-------------
+ t
+(1 row)
+
+ reflushed
+-----------
+ t
+(1 row)
+
+ many_segments
+---------------
+ t
+(1 row)
+
+ koldstore.max_merge_seen_keys
+-------------------------------
+ 0
+(1 row)
+
+SET
+ keys_retained | spilled_with_64mb
+---------------+-------------------
+ t             |                 0
+(1 row)
+
+SET
+SET
+ spilled_with_64kb
+-------------------
+ t
+(1 row)
+
+ same_rows
+-----------
+ t
+(1 row)
+
+ rows  | distinct_ids
+-------+--------------
+ 19802 |        19802
+(1 row)
+
+ edited | deleted_left
+--------+--------------
+    204 |            0
+(1 row)
+
+ filtered_same
+---------------
+ t
+(1 row)
+
+ i | per_pass
+---+----------
+ 1 |    19802
+ 2 |    19802
+ 3 |    19802
+(3 rows)
+
+ rescans_spilled
+-----------------
+ t
+(1 row)
+
+ leftover_files
+----------------
+              0
+(1 row)
+
+SET
+psql:<PATH>: ERROR:  KoldMergeScan stream failed: KoldMergeScan could not spill its seen-key set to disk: seen-key spill files would exceed temp_file_limit (100 kB)
+RESET
+SET
+psql:<PATH>: ERROR:  KoldMergeScan stream failed: KoldMergeScan retained too many exact primary-key identities (seen=5000, limit=5000). Raise koldstore.max_merge_seen_keys for large intentional scans, set it to 0 to disable the cap, or add filters to reduce distinct keys.
+RESET
+RESET
+RESET
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION
