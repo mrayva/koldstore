@@ -306,12 +306,25 @@ mod process_utility {
                     // cold segments are read as if written under the changed definition until
                     // its next flush.
                     for target in schema_refresh_targets(table_oid) {
-                        // Do not abort the user ALTER on refresh failure. Unsupported
-                        // type additions must remain allowed at DDL time; flush refreshes
+                        // Other refresh failures do not abort the user ALTER: flush refreshes
                         // again and records an error job without pruning hot rows.
                         if let Err(error) =
                             crate::sql::migrate::refresh_active_schema_if_changed(target)
                         {
+                            // A column koldstore cannot store (added, or retyped to such a type)
+                            // breaks every read and flush of the table, cold data or not, so the
+                            // ALTER is rolled back.
+                            if unsupported_column_type(&error)
+                                && crate::catalog::cache::is_managed_relation(target)
+                            {
+                                pgrx::error!(
+                                    "koldstore: {}: \"{}\" is managed by koldstore, which cannot \
+                                     store this column (unmanage the table first, or use a \
+                                     supported type)",
+                                    unsupported_type_reason(&error),
+                                    crate::txn_writes::relation_display_name(target)
+                                );
+                            }
                             // A change the cold segments cannot be read under is refused outright
                             // (rolling the ALTER back); otherwise queries would start failing.
                             if unsafe_for_cold_data(&error) && managed_with_cold_data(target) {
@@ -586,6 +599,25 @@ mod process_utility {
     /// would look for cold data under the new path and silently find nothing there).
     /// Refresh failures that leave existing cold segments unreadable (as opposed to an
     /// unsupported newly added type, which only blocks flushing).
+    /// The refresh error of a column whose type koldstore has no codec for
+    /// (`koldstore_schema` `PgTypeError::Unsupported` and the type matrix).
+    fn unsupported_column_type(error: &str) -> bool {
+        error.contains("unsupported PostgreSQL type")
+    }
+
+    /// `unsupported PostgreSQL type: <type>` out of a refresh error, without the catalog-decode
+    /// prefix and JSON position around it.
+    fn unsupported_type_reason(error: &str) -> &str {
+        let start = error.find("unsupported PostgreSQL type").unwrap_or(0);
+        let rest = &error[start..];
+        let end = [" at line ", ";"]
+            .iter()
+            .filter_map(|marker| rest.find(marker))
+            .min()
+            .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
     fn unsafe_for_cold_data(error: &str) -> bool {
         error.contains("changed the primary key")
             || error.contains("dropped primary-key column")

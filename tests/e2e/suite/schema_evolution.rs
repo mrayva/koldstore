@@ -342,60 +342,40 @@ async fn drop_and_add_same_column_name_uses_new_column_id() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unsupported_alter_table_type_records_error_job_without_pruning_hot_rows() -> Result<()> {
+async fn unsupported_alter_table_type_is_refused_and_table_keeps_working() -> Result<()> {
     for target in common::scenario_pg_matrix() {
         let db = common::TestDb::start(target, "schema_evolution_reject").await?;
         let table = db.create_indexed_items_table("reject_items", 8).await?;
         db.manage_shared(&table.relation, "id").await?;
 
-        db.client
+        // A column koldstore cannot store would break every read and flush, so the ALTER is
+        // rolled back, cold data or not.
+        let error = db
+            .client
             .batch_execute(&format!(
                 "ALTER TABLE {} ADD COLUMN search pg_lsn",
                 table.relation
             ))
-            .await?;
-        // Unsupported type fails the job; wait_for_terminal surfaces status=error.
-        let flush_err = db
-            .flush_table(&table.relation)
             .await
-            .expect_err("unsupported pg_lsn must fail the flush job");
-        let detail = flush_err.to_string();
+            .expect_err("adding a pg_lsn column to a managed table must be refused");
+        let detail = format!("{error:?}");
         assert!(
-            detail.contains("unsupported PostgreSQL type: pg_lsn")
-                || detail.contains("status=error"),
-            "unexpected flush error: {detail}"
+            detail.contains("unsupported PostgreSQL type: pg_lsn"),
+            "unexpected ALTER error: {detail}"
         );
-
-        let job = db
+        let added = db
             .client
             .query_one(
-                r#"
-                SELECT status, phase, error_trace
-                FROM koldstore.jobs
-                WHERE table_oid = $1::text::regclass::oid
-                  AND job_type = 'flush'
-                ORDER BY updated_at DESC
-                LIMIT 1
-                "#,
+                "SELECT count(*) FROM pg_attribute \
+                 WHERE attrelid = $1::text::regclass AND attname = 'search' AND NOT attisdropped",
                 &[&table.relation],
             )
             .await?;
-        assert_eq!(job.get::<_, String>(0), "error");
-        assert_eq!(job.get::<_, String>(1), "failed");
-        let error_trace = job.get::<_, Option<String>>(2).unwrap_or_default();
-        assert!(
-            error_trace.contains("unsupported PostgreSQL type: pg_lsn"),
-            "unexpected error_trace: {error_trace}"
-        );
-        // Managed-table SELECT goes through merge scan, which re-introspects the
-        // live catalog and cannot decode unsupported types. Prove hot rows were
-        // not pruned via the change-log mirror and cold-segment catalog instead.
-        let mirror = common::change_log_mirror_relation(&table.relation);
-        assert_eq!(common::row_count(&db.client, &mirror).await?, 8);
-        assert_eq!(
-            common::cold_segment_count(&db.client, &table.relation).await?,
-            0
-        );
+        assert_eq!(added.get::<_, i64>(0), 0);
+
+        common::fence_async_mirror(&db.client).await?;
+        assert_eq!(db.flush_table(&table.relation).await?, 8);
+        assert_eq!(common::row_count(&db.client, &table.relation).await?, 8);
     }
 
     Ok(())

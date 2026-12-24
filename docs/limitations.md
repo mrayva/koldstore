@@ -563,8 +563,9 @@ now decoded as C and fail to read: bring them back hot under the original locale
 `unmanage_table`, then manage the table again).
 Still unsupported, and refused by `manage_table`: scalar types without a codec (`pg_lsn`, `tsquery`, extension
 types other than `vector` …) and arrays of `reg*` types (`regclass[]` …), whose text is an object name that
-depends on `search_path` and renames. Adding a column of an unsupported type to a managed table with
-`ALTER TABLE` is not refused; it only warns, and reads and flushes of the table then fail until the column is dropped.
+depends on `search_path` and renames. An `ALTER TABLE` that would give a managed table such a column (`ADD
+COLUMN`, or `ALTER COLUMN ... TYPE`, also through a partitioned or inheritance parent) is refused and rolled back,
+whether or not the table has cold data; unmanage the table first to add one.
 
 `tsvector` columns are managed as their text form (lexemes, positions and weights round-trip;
 `tests/sql/tsvector_type.sql`). `STORED` generated columns (including a generated `tsvector`) are supported: their values are flushed to cold
