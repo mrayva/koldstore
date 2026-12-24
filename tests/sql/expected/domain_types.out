@@ -120,4 +120,4 @@ RESET
 
 CREATE DOMAIN
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: pg_lsn at line 1 column 372
+psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: aclitem at line 1 column 373

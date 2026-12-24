@@ -561,10 +561,21 @@ same under any locale. Until 2026-12-23 a composite with a money field was writt
 `lc_monetary` and could not be read under another. Such rows flushed under a locale other than C before then are
 now decoded as C and fail to read: bring them back hot under the original locale before upgrading (for example
 `unmanage_table`, then manage the table again).
-Still unsupported, and refused by `manage_table`: scalar types without a codec (`pg_lsn`, `tsquery`, extension
-types other than `vector` …) and arrays of `reg*` types (`regclass[]` …), whose text is an object name that
-depends on `search_path` and renames. An `ALTER TABLE` that would give a managed table such a column (`ADD
-COLUMN`, or `ALTER COLUMN ... TYPE`, also through a partitioned or inheritance parent) is refused and rolled back,
+Base types without a dedicated codec take the same text path (since 2026-12-24): `pg_lsn`, `tsquery`, `xid`,
+`xid8`, `jsonpath`, `"char"`, `pg_snapshot`, `tid`, extension types other than `vector` (`hstore`, `citext`,
+`ltree` …) and arrays of them (`tests/sql/codecless_types.sql`). An extension type's text form is whatever its
+output function prints; one whose output depends on a setting reads back under the setting in force at read time.
+`reg*` types (`regclass`, `regtype`, `regproc`, `regprocedure`, `regrole`, `regnamespace`, `regconfig` …) and
+arrays of them are stored as the numeric OID, as the heap stores them, not as the object name, which depends on
+`search_path` and changes on a rename: a cold value keeps referring to the same object. Like a heap value, it
+dangles if the object is dropped, and refers to whatever has that OID in another cluster: cold files copied to a
+different cluster (`prepare_dump` / `restore_from_dump`, `export_table` / `import_table`) carry the OIDs of the
+cluster that wrote them, while `pg_dump` writes the names of heap values. A `reg*` field inside a composite is
+still written by the composite's output, as a name.
+Still unsupported, and refused by `manage_table`: `aclitem` (its text holds role names) and types whose text cannot
+be read back (`pg_node_tree`, the planner statistics types, `gtsvector`), and arrays of them. An `ALTER TABLE`
+that would give a managed table such a column (`ADD COLUMN`, or `ALTER COLUMN ... TYPE`, also through a
+partitioned or inheritance parent) is refused and rolled back,
 whether or not the table has cold data; unmanage the table first to add one.
 
 `tsvector` columns are managed as their text form (lexemes, positions and weights round-trip;

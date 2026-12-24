@@ -6,9 +6,9 @@ INSERT 0 6
  t
 (1 row)
 
-psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: pg_lsn: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
-psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: regclass[]: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
-psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: tsquery: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
+psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: aclitem: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
+psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: aclitem[]: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
+psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: pg_node_tree: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
  extra_columns
 ---------------
              0
@@ -24,10 +24,10 @@ psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: tsquery: "sqlreg.uc
          6
 (1 row)
 
-psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: pg_lsn: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
-psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: pg_lsn: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
+psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: aclitem: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
+psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: aclitem: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
 BEGIN
-psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: regtype[]: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
+psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: gtsvector[]: "sqlreg.ucd" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
 ROLLBACK
 ALTER TABLE
 INSERT 0 1
@@ -51,7 +51,7 @@ INSERT 0 3
  t
 (1 row)
 
-psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: pg_lsn: "sqlreg.ucp_1" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
+psql:<PATH>: ERROR:  koldstore: unsupported PostgreSQL type: aclitem: "sqlreg.ucp_1" is managed by koldstore, which cannot store this column (unmanage the table first, or use a supported type)
  partition_l_columns
 ---------------------
                    0

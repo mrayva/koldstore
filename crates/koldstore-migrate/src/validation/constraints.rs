@@ -93,11 +93,14 @@ pub enum MigrationConstraintError {
     #[error("primary key column `{0}` is an enum, which is not supported as a key")]
     EnumPrimaryKey(String),
     /// Composite primary keys columns cannot be paged by the flush keyset.
-    #[error("primary key column `{0}` is a composite, array, range or multirange type stored as text, which is not supported as a key")]
+    #[error("primary key column `{0}` is a composite, array, range, multirange or other type stored as text, which is not supported as a key")]
     CompositePrimaryKey(String),
     /// Segment order column must be physically present and non-null.
     #[error("segment order column `{0}` must be NOT NULL")]
     NullableSegmentOrderColumn(String),
+    /// Segment order column of a type stored as text (enum, composite, container, or without a codec).
+    #[error("segment order column `{0}` has a type stored as text (an enum, composite, container or other type without a dedicated codec), which cannot order segments")]
+    TextStoredSegmentOrderColumn(String),
     /// Segment order column type must be supported by Sort Key V1.
     #[error("segment order column `{column}` has unsupported type OID {type_oid}")]
     UnsupportedSegmentOrderColumnType {

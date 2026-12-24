@@ -186,6 +186,12 @@ pub fn validate_manage_table(
                 column.name.to_string(),
             ));
         }
+        // Text-stored columns have no fixed type OID (see `PgType::Composite`).
+        if column.type_oid == 0 {
+            return Err(MigrationConstraintError::TextStoredSegmentOrderColumn(
+                column.name.to_string(),
+            ));
+        }
         if koldstore_sortkey::SortKeyType::from_type_oid(column.type_oid).is_none() {
             return Err(
                 MigrationConstraintError::UnsupportedSegmentOrderColumnType {

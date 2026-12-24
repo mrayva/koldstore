@@ -353,14 +353,14 @@ async fn unsupported_alter_table_type_is_refused_and_table_keeps_working() -> Re
         let error = db
             .client
             .batch_execute(&format!(
-                "ALTER TABLE {} ADD COLUMN search pg_lsn",
+                "ALTER TABLE {} ADD COLUMN search aclitem",
                 table.relation
             ))
             .await
-            .expect_err("adding a pg_lsn column to a managed table must be refused");
+            .expect_err("adding an aclitem column to a managed table must be refused");
         let detail = format!("{error:?}");
         assert!(
-            detail.contains("unsupported PostgreSQL type: pg_lsn"),
+            detail.contains("unsupported PostgreSQL type: aclitem"),
             "unexpected ALTER error: {detail}"
         );
         let added = db

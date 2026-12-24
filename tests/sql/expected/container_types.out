@@ -193,8 +193,8 @@ SET
 (1 row)
 
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: primary key column `k` is a composite, array, range or multirange type stored as text, which is not supported as a key
+psql:<PATH>: ERROR:  migrate table failed: primary key column `k` is a composite, array, range, multirange or other type stored as text, which is not supported as a key
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: regclass[] at line 1 column 375
+psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: aclitem[] at line 1 column 374
 RESET
 RESET

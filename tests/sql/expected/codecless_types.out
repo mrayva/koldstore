@@ -1,0 +1,124 @@
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE FUNCTION
+CREATE DOMAIN
+CREATE FUNCTION
+CREATE TABLE
+CREATE TABLE
+ cl_rows
+---------
+
+(1 row)
+
+ cl_rows
+---------
+
+(1 row)
+
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ cold_rows
+-----------
+         3
+(1 row)
+
+CREATE FUNCTION
+ mismatches
+------------
+          0
+(1 row)
+
+     lsn     |                   q                    |        jp        |        rc        |          rpd          |               rca                |         rta          |        drca        |          lsna          |        qa
+-------------+----------------------------------------+------------------+------------------+-----------------------+----------------------------------+----------------------+--------------------+------------------------+-------------------
+ 16/B374D848 | 'fat' & ( 'rat' | !'cat' ) <-> 'mouse' | $."a"[*]?(@ > 2) | sqlreg_cl.target | sqlreg_cl.fn(integer) | {sqlreg_cl.target,pg_class,NULL} | [0:1]={integer,text} | {sqlreg_cl.target} | {0/1,FF/FFFFFFFF,NULL} | {"'a' & 'b'",'c'}
+(1 row)
+
+ rta_lower | rc2_dims | null_element
+-----------+----------+--------------
+         0 |        2 | t
+(1 row)
+
+ lsn_ge
+--------
+      1
+(1 row)
+
+ rc_eq
+-------
+     1
+(1 row)
+
+ q_eq
+------
+    1
+(1 row)
+
+ALTER TABLE
+CREATE TABLE
+SET
+       rc       |      drc       |              rca
+----------------+----------------+--------------------------------
+ target_renamed | target_renamed | {target_renamed,pg_class,NULL}
+(1 row)
+
+ mismatches_after_rename
+-------------------------
+                       0
+(1 row)
+
+RESET
+DROP TABLE
+ updated
+---------
+ t
+(1 row)
+
+UPDATE 1
+ mismatches_after_update
+-------------------------
+                       0
+(1 row)
+
+ flushed_again
+---------------
+ t
+(1 row)
+
+ mismatches_after_reflush
+--------------------------
+                        0
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+ mismatches_after_add_column
+-----------------------------
+                           0
+(1 row)
+
+CREATE TABLE
+psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: aclitem at line 1 column 372
+CREATE TABLE
+psql:<PATH>: ERROR:  migrate table failed: column catalog decode failed: unsupported PostgreSQL type: pg_node_tree at line 1 column 377
+CREATE TABLE
+psql:<PATH>: ERROR:  migrate table failed: primary key column `id` is a composite, array, range, multirange or other type stored as text, which is not supported as a key
+psql:<PATH>: ERROR:  migrate table failed: segment order column `id` has a type stored as text (an enum, composite, container or other type without a dedicated codec), which cannot order segments
+DROP TABLE
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION
+DROP DOMAIN
+DROP SCHEMA

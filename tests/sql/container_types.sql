@@ -134,7 +134,7 @@ SELECT sqlreg.fingerprint('sqlreg.ct', 'id') = sqlreg.fingerprint('sqlreg.ct_ctl
 CREATE TABLE sqlreg.ct_pk (k int4multirange PRIMARY KEY, v int NOT NULL);
 SELECT koldstore.manage_table(table_name => 'sqlreg.ct_pk'::regclass, storage => 'sqlreg_fs', hot_row_limit => 5,
   min_flush_rows => 1, migration_order_by => 'v', auto_flush => false) IS NOT NULL AS pk_managed;
-CREATE TABLE sqlreg.ct_reg (id bigint PRIMARY KEY, r regclass[]);
+CREATE TABLE sqlreg.ct_reg (id bigint PRIMARY KEY, r aclitem[]);
 SELECT koldstore.manage_table(table_name => 'sqlreg.ct_reg'::regclass, storage => 'sqlreg_fs', hot_row_limit => 5,
   min_flush_rows => 1, migration_order_by => 'id', auto_flush => false) IS NOT NULL AS reg_managed;
 RESET lc_monetary;

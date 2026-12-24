@@ -123,7 +123,7 @@ RESET
 (1 row)
 
 CREATE TABLE
-psql:<PATH>: ERROR:  migrate table failed: primary key column `c` is a composite, array, range or multirange type stored as text, which is not supported as a key
+psql:<PATH>: ERROR:  migrate table failed: primary key column `c` is a composite, array, range, multirange or other type stored as text, which is not supported as a key
 CREATE TABLE
  arr_managed
 -------------

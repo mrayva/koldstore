@@ -419,6 +419,9 @@ pub(crate) fn vector_type_oid() -> pg_sys::Oid {
 
 /// Renders `datum` of type `oid` with the type's output function.
 pub(crate) unsafe fn datum_output_text(datum: pg_sys::Datum, oid: pg_sys::Oid) -> Option<String> {
+    if let Some(text) = reg_oid_text(datum, oid) {
+        return text;
+    }
     let mut typoutput = pg_sys::InvalidOid;
     let mut typisvarlena = false;
     pg_sys::getTypeOutputInfo(oid, &mut typoutput, &mut typisvarlena);
@@ -464,6 +467,41 @@ pub(crate) unsafe fn datum_output_text(datum: pg_sys::Datum, oid: pg_sys::Oid) -
     (pg_sys::IntervalStyle, pg_sys::DateStyle, pg_sys::extra_float_digits) =
         (saved_interval, saved_date, saved_digits);
     text
+}
+
+/// The object-identifier alias types: regproc, regprocedure, regoper, regoperator, regclass, regtype,
+/// regrole, regnamespace, regconfig, regdictionary, regcollation.
+const REG_TYPE_OIDS: [u32; 11] = [24, 2202, 2203, 2204, 2205, 2206, 4096, 4089, 3734, 3769, 4191];
+
+/// The text of a reg* value (or array of them, also behind domains) as its numeric OID: `{16384,16390}`
+/// rather than object names. A name depends on `search_path` and changes when the object is renamed;
+/// the OID is what the heap stores, and every reg* input function accepts a plain number, so the value
+/// reads back exactly. `None` when `oid` is not such a type.
+unsafe fn reg_oid_text(datum: pg_sys::Datum, oid: pg_sys::Oid) -> Option<Option<String>> {
+    let base = pg_sys::getBaseType(oid);
+    if REG_TYPE_OIDS.contains(&base.to_u32()) {
+        return Some(Some((datum.value() as u32).to_string()));
+    }
+    let element = pg_sys::get_element_type(base);
+    if element == pg_sys::InvalidOid
+        || !REG_TYPE_OIDS.contains(&pg_sys::getBaseType(element).to_u32())
+    {
+        return None;
+    }
+    // reg* and oid share their representation: relabel a private copy of the array as oid[] so
+    // array_out prints its elements with oidout.
+    let copy = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr::<pg_sys::varlena>())
+        .cast::<pg_sys::ArrayType>();
+    (*copy).elemtype = pg_sys::OIDOID;
+    let mut typoutput = pg_sys::InvalidOid;
+    let mut typisvarlena = false;
+    pg_sys::getTypeOutputInfo(pg_sys::OIDARRAYOID, &mut typoutput, &mut typisvarlena);
+    let text = cstr_owned_pfree(pg_sys::OidOutputFunctionCall(
+        typoutput,
+        pg_sys::Datum::from(copy.cast::<core::ffi::c_void>()),
+    ));
+    pg_sys::pfree(copy.cast());
+    Some(text)
 }
 
 /// Whether `oid`, looked through domains, is a composite, range, multirange or array type: one whose
