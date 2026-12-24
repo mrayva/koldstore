@@ -623,10 +623,10 @@ fn cold_integer_key_range(
     let column = catalog.column_by_id(key.column_id)?;
     let type_oid = column.pg_type.type_oid();
     let sort_type = SortKeyType::from_type_oid_for_bounds(type_oid)?;
-    if !matches!(
-        sort_type,
-        SortKeyType::Int2 | SortKeyType::Int4 | SortKeyType::Int8
-    ) {
+    // `money` has Int8 bounds but is not an integer key.
+    if column.pg_type == koldstore_schema::PgType::Money
+        || !matches!(sort_type, SortKeyType::Int2 | SortKeyType::Int4 | SortKeyType::Int8)
+    {
         return None;
     }
     let cache_key = crate::catalog::cache::ColdColumnBoundsCacheKey::new(

@@ -111,10 +111,17 @@ impl SortKeyType {
 
     /// Like [`Self::from_type_oid`] but also accepts the bounds-only types ([`Self::Text`]), whose
     /// segment min/max can prune **equality** lookups (`=`, `IN`) but not ranges or ordering.
+    ///
+    /// Besides `text` (and `varchar`, catalogued as `text`), the types stored as a canonical text form in
+    /// which equal values always print the same (`inet`, `cidr`, `macaddr`, `macaddr8`, `bit`, `varbit`, `name`, `oid`,
+    /// `time`) use [`Self::Text`] bounds, and `money`, stored as its raw int64, uses [`Self::Int8`]
+    /// (its order is the int64 order, so ranges prune too). These are never order columns: only
+    /// [`Self::from_type_oid`] decides that.
     #[must_use]
     pub const fn from_type_oid_for_bounds(type_oid: u32) -> Option<Self> {
         match type_oid {
-            25 => Some(Self::Text),
+            25 | 869 | 650 | 829 | 774 | 1560 | 1562 | 19 | 26 | 1083 => Some(Self::Text),
+            790 => Some(Self::Int8),
             1700 => Some(Self::Numeric),
             other => Self::from_type_oid(other),
         }

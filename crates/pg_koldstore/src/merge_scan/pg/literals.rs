@@ -28,11 +28,32 @@ pub(super) unsafe fn literal_sort_key_value(
     column: &koldstore_migrate::order::CatalogColumn,
     params: pg_sys::ParamListInfo,
 ) -> Option<koldstore_sortkey::SortKeyValue> {
-    let (datum, isnull, _) = const_or_param_datum(expr, params)?;
-    if isnull {
+    let (datum, isnull, literal_type) = const_or_param_datum(expr, params)?;
+    if isnull || !literal_type_readable(literal_type, column) {
         return None;
     }
     datum_to_sort_key_value(datum, column)
+}
+
+/// Whether a literal of `literal_type` can be read as a value of `column`'s type for pruning. The
+/// integer, date, timestamp, uuid and numeric columns keep their existing handling (cross-width
+/// integer literals included); a column with text bounds or `money` needs a literal of its own type
+/// (`text`/`varchar` interchangeably, `inet`/`cidr` interchangeably), since a cross-type operator such as
+/// `name = text` hands over a value with another representation.
+pub(super) fn literal_type_readable(
+    literal_type: pg_sys::Oid,
+    column: &koldstore_migrate::order::CatalogColumn,
+) -> bool {
+    let column_type = column.pg_type.type_oid();
+    let literal = literal_type.to_u32();
+    let text_bounds = koldstore_sortkey::SortKeyType::from_type_oid_for_bounds(column_type)
+        == Some(koldstore_sortkey::SortKeyType::Text);
+    if !(text_bounds || column_type == 790) || literal == column_type {
+        return true;
+    }
+    // inet and cidr share a representation; the planner folds a literal compared with a cidr column
+    // into an inet constant (the operator is inet's), and an equal value prints the same either way.
+    matches!((column_type, literal), (25 | 1043, 25 | 1043) | (869, 650) | (650, 869))
 }
 
 /// The elements of a constant (or bound) array as Sort Key V1 values for `column`, for
@@ -223,6 +244,11 @@ pub(super) unsafe fn datum_to_sort_key_value(
 
     let sort_type = koldstore_sortkey::SortKeyType::from_type_oid_for_bounds(column.pg_type.type_oid())?;
     match sort_type {
+        // A text-form type (inet, name, time, ...) is stored as its output text: render the literal
+        // the same way, through the column type's output function.
+        koldstore_sortkey::SortKeyType::Text if column.pg_type != PgType::Text => {
+            datum_output_text(datum, pg_sys::Oid::from(column.pg_type.type_oid())).map(SortKeyValue::Text)
+        }
         koldstore_sortkey::SortKeyType::Text => {
             let text = datum.cast_mut_ptr::<pg_sys::text>();
             if text.is_null() {

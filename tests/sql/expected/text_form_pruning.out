@@ -1,0 +1,139 @@
+CREATE FUNCTION
+CREATE FUNCTION
+SET
+CREATE TABLE
+INSERT 0 400
+INSERT 0 1
+SELECT 401
+ tp_managed
+------------
+ t
+(1 row)
+
+ tp_flushed
+------------
+ t
+(1 row)
+
+ tp_many_segments
+------------------
+ t
+(1 row)
+
+ columns_with_stats
+--------------------
+                 11
+(1 row)
+
+ ip_pruned
+-----------
+ t
+(1 row)
+
+ ip_mask_form_pruned
+---------------------
+ t
+(1 row)
+
+ ip_cidr_literal_pruned
+------------------------
+ t
+(1 row)
+
+ cidr_pruned
+-------------
+ t
+(1 row)
+
+ mac_pruned
+------------
+ t
+(1 row)
+
+ mac8_pruned
+-------------
+ t
+(1 row)
+
+ bit_pruned
+------------
+ t
+(1 row)
+
+ varbit_pruned
+---------------
+ t
+(1 row)
+
+ name_pruned
+-------------
+ t
+(1 row)
+
+ oid_pruned
+------------
+ t
+(1 row)
+
+ time_pruned
+-------------
+ t
+(1 row)
+
+ ip_in_pruned
+--------------
+ t
+(1 row)
+
+ money_eq_pruned
+-----------------
+ t
+(1 row)
+
+ money_range_pruned
+--------------------
+ t
+(1 row)
+
+ time_range_not_pruned
+-----------------------
+ t
+(1 row)
+
+ cross_type_not_pruned
+-----------------------
+ t
+(1 row)
+
+ mismatches
+------------
+          0
+(1 row)
+
+SET
+UPDATE 1
+UPDATE 1
+DELETE 1
+DELETE 1
+RESET
+ mirror_caught_up
+------------------
+ t
+(1 row)
+
+ mismatches_after_dml
+----------------------
+                    0
+(1 row)
+
+ tp_reflushed
+--------------
+ t
+(1 row)
+
+ mismatches_after_reflush
+--------------------------
+                        0
+(1 row)
+
+RESET
