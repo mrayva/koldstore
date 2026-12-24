@@ -82,8 +82,16 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     out: by primary key, the segment order column, and -- while the active
     segments hold disjoint key ranges, as after a key-ordered flush or a
     compaction -- any column with segment statistics (a regular index or
-    `pruning_columns`). A clause none of these narrows, such as a value inside
-    every segment's min/max range, still reads every segment. Since 2026-12-23
+    `pruning_columns`). Since 2026-12-24 such a non-key column also gets a value
+    summary per segment (the hashes of its distinct values, for the integer,
+    uuid, date, timestamp, `money` and equality-only text types), so an equality
+    or `IN` drops segments that cannot hold the value even when it lies inside
+    their min/max range (`category = 'hot'` with every segment spanning
+    `'even'`..`'odd'`); only segments written since then (flush or compaction)
+    carry one, and a segment with more than 16384 distinct values in the column
+    gets none. A clause none of these narrows (a range inside every segment's
+    min/max, a column without segment statistics, overlapping key ranges) still
+    reads every segment. Since 2026-12-23
     the read also loads the change-log mirror's keys once (up to 100000)
     instead of probing it per cold batch. The check also runs when the transaction
     already wrote the table. Uncommitted work is invisible to the async mirror,
@@ -528,7 +536,7 @@ became SQL `NULL`; `tests/sql/jsonb_null_hydration.sql`).
 
 `json`, `inet`, `cidr`, `macaddr`, `char(n)`, `time`, `timetz` and `interval` are managed the same way, as their text
 form, so a cold read returns exactly what was stored (`json` keeps its whitespace and key order; `char(n)` keeps its
-padding; an `interval` is stored as ISO 8601, so `1 day`, `24 hours` and `30 days` stay distinct whatever `IntervalStyle` the flush ran under (`tests/sql/interval_type.sql`; the others: `tests/sql/text_form_types.sql`). They cannot be a migration-order column. Since 2026-12-23 `inet`, `cidr`, `macaddr` and `time` (and `macaddr8`, `bit`, `varbit`, `name`, `oid` below) get segment and row-group min/max over their stored text when indexed or listed in `pruning_columns`, because equal values always print the same: an equality or `IN` list prunes cold segments, a range does not (text order is not the value order), and a literal of another type (`name = text`) is evaluated without pruning (`tests/sql/text_form_pruning.sql`). `json`, `char(n)`, `timetz` and `interval` get no statistics: `json` has no equality operator, and equal `char(n)`, `timetz` and `interval` values can print differently.
+padding; an `interval` is stored as ISO 8601, so `1 day`, `24 hours` and `30 days` stay distinct whatever `IntervalStyle` the flush ran under (`tests/sql/interval_type.sql`; the others: `tests/sql/text_form_types.sql`). They cannot be a migration-order column. Since 2026-12-23 `inet`, `cidr`, `macaddr` and `time` (and `macaddr8`, `bit`, `varbit`, `name`, `oid` below) get segment and row-group min/max over their stored text when indexed or listed in `pruning_columns`, because equal values always print the same: an equality or `IN` list prunes cold segments, a range does not (text order is not the value order), and a literal of another type (`name = text`) is evaluated without pruning (`tests/sql/text_form_pruning.sql`). Since 2026-12-24 `timetz`, the discrete ranges `int4range`, `int8range` and `daterange` (canonical, so `[3,4]` and `[3,5)` print alike) and `char(n)` get the same equality-only statistics; `char(n)`'s are over the value without trailing spaces, which its equality ignores, so they are computed at flush time rather than taken from Parquet's statistics of the padded text, and its row groups are not narrowed (`tests/sql/value_summary_pruning.sql`). Still without statistics: `interval` (equal values such as `1 day` and `24 hours` print differently), `numrange` and `tstzrange` (equal values can print differently: `1.0` and `1`, or under another `TimeZone`), `tsrange`, `json`, `xml` and the geometric types (no equality operator), and composites, arrays and other containers (field-wise equality follows each field's type).
 A user-defined enum column is stored as its label and read back as the column's own enum type, so comparisons and `ORDER BY` follow the declaration order; labels added later with `ALTER TYPE ... ADD VALUE` work on new and old rows (`tests/sql/enum_types.sql`). Enum predicates are evaluated after the cold read rather than pushed into it, and an enum cannot be the primary key or the migration-order column. Enum arrays are managed like other containers (below).
 `money` is stored as its raw 64-bit integer, so a cold row reads the same whatever `lc_monetary` is set to (`tests/sql/money_type.sql`); since 2026-12-23 it gets int64 min/max statistics when indexed or listed in `pruning_columns`, so equalities and ranges on it prune cold segments (`tests/sql/text_form_pruning.sql`); it cannot be a migration-order column.
 `xml` is managed as its text form, content fragments and documents alike (`tests/sql/xml_type.sql`). It is stored as written, a leading `<?xml version="1.0"?>` declaration included, through flush, merged reads, hydration and `unmanage_table` (since 2026-12-20; before, the declaration was dropped); reading a content fragment under `xmloption = document` fails, as it does for the heap.

@@ -56,7 +56,7 @@ pub use vector_sketch::{
 pub use value_summary::{
     RebuiltSummary, add_column_to_value_summary, add_key_columns_to_value_summary,
     rebuild_value_summary_from_parquet,
-    supports_value_summary,
+    supports_value_summary, add_column_value_hashes, supports_column_value_summary,
 };
 pub use writer::{
     encode_parquet_segment_bytes, plan_clean_cold_record, record_batch_from_clean_cold_records,

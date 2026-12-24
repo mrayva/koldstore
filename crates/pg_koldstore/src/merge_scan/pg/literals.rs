@@ -246,6 +246,12 @@ pub(super) unsafe fn datum_to_sort_key_value(
     match sort_type {
         // A text-form type (inet, name, time, ...) is stored as its output text: render the literal
         // the same way, through the column type's output function.
+        // `bpchar` bounds and summaries are over the value without trailing spaces (see
+        // `SortKeyType::from_type_oid_for_bounds`).
+        koldstore_sortkey::SortKeyType::Text if column.pg_type == PgType::Bpchar => {
+            datum_output_text(datum, pg_sys::Oid::from(column.pg_type.type_oid()))
+                .map(|text| SortKeyValue::Text(text.trim_end_matches(' ').to_string()))
+        }
         koldstore_sortkey::SortKeyType::Text if column.pg_type != PgType::Text => {
             datum_output_text(datum, pg_sys::Oid::from(column.pg_type.type_oid())).map(SortKeyValue::Text)
         }

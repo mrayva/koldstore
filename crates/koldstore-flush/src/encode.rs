@@ -258,7 +258,83 @@ impl PkSummaryState {
     }
 }
 
-/// Segment bounds of an indexed `numeric` column, computed from the values as they are written.
+/// Value summary of one non-key segment-statistics column (a regular index or `pruning_columns`) for
+/// the segment being written: the distinct values' hashes, so an equality lookup on the column can drop
+/// segments that cannot hold the value (`plan_cold_segment_candidates_point`). Stored on the column's
+/// own index row. A segment with more distinct values than a summary can hold, or one where any value
+/// could not be encoded, gets none (never a wrong one).
+struct ColumnSummaryState {
+    name: String,
+    column_id: koldstore_common::ColumnId,
+    sort_key_type: koldstore_sortkey::SortKeyType,
+    /// `bpchar`: hash the value without trailing spaces, as its bounds and literals are.
+    trim_trailing_spaces: bool,
+    hashes: std::collections::HashSet<u64>,
+    complete: bool,
+}
+
+impl ColumnSummaryState {
+    fn for_input(input: &StreamEncodeInput) -> Vec<Self> {
+        input
+            .indexed_columns
+            .iter()
+            .filter(|indexed| !input.primary_key_columns.contains(&indexed.name))
+            .filter_map(|indexed| {
+                let column = input
+                    .parquet_columns
+                    .iter()
+                    .find(|column| column.name == indexed.name)?;
+                let sort_key_type =
+                    koldstore_sortkey::SortKeyType::from_type_oid_for_bounds(column.pg_type.type_oid())?;
+                if !koldstore_parquet::supports_column_value_summary(sort_key_type) {
+                    return None;
+                }
+                Some(Self {
+                    name: indexed.name.clone(),
+                    column_id: indexed.column_id,
+                    sort_key_type,
+                    trim_trailing_spaces: column.pg_type == koldstore_parquet::PgType::Bpchar,
+                    hashes: std::collections::HashSet::new(),
+                    complete: true,
+                })
+            })
+            .collect()
+    }
+
+    fn add_batch(&mut self, batch: &arrow_array::RecordBatch) {
+        if !self.complete {
+            return;
+        }
+        let added = koldstore_parquet::add_column_value_hashes(
+            &mut self.hashes,
+            batch,
+            &self.name,
+            self.sort_key_type,
+            self.trim_trailing_spaces,
+        );
+        if added.is_err() || self.hashes.len() > koldstore_sortkey::SUMMARY_MAX_ROWS {
+            self.complete = false;
+            self.hashes = std::collections::HashSet::new();
+        }
+    }
+
+    /// Takes the summary for the segment just closed and resets for the next one.
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        let hashes = std::mem::take(&mut self.hashes);
+        let complete = std::mem::replace(&mut self.complete, true);
+        if !complete || hashes.is_empty() {
+            return None;
+        }
+        let mut builder = koldstore_sortkey::ValueSummaryBuilder::new();
+        for hash in hashes {
+            builder.insert_hash(hash);
+        }
+        builder.finish_distinct()
+    }
+}
+
+/// Segment bounds of an indexed `numeric` (or `bpchar`) column, computed from the values as they are
+/// written.
 ///
 /// Numeric is stored as text, so Parquet's statistics cannot bound it; the bounds are the minimum and
 /// maximum of [`koldstore_sortkey::encode_numeric_key`] over the segment's non-null values. `complete`
@@ -267,6 +343,8 @@ impl PkSummaryState {
 struct NumericBoundsState {
     name: String,
     column_id: koldstore_common::ColumnId,
+    /// A `bpchar` column rather than `numeric`: its key is the value without trailing spaces.
+    bpchar: bool,
     min: Option<Vec<u8>>,
     max: Option<Vec<u8>>,
     complete: bool,
@@ -277,15 +355,22 @@ impl NumericBoundsState {
         input
             .indexed_columns
             .iter()
-            .filter(|indexed| {
-                input
+            .filter_map(|indexed| {
+                let column = input
                     .parquet_columns
                     .iter()
-                    .any(|column| column.name == indexed.name && column.pg_type == koldstore_parquet::PgType::Numeric)
+                    .find(|column| column.name == indexed.name)?;
+                let bpchar = match column.pg_type {
+                    koldstore_parquet::PgType::Numeric => false,
+                    koldstore_parquet::PgType::Bpchar => true,
+                    _ => return None,
+                };
+                Some((indexed, bpchar))
             })
-            .map(|indexed| Self {
+            .map(|(indexed, bpchar)| Self {
                 name: indexed.name.clone(),
                 column_id: indexed.column_id,
+                bpchar,
                 min: None,
                 max: None,
                 complete: true,
@@ -311,9 +396,14 @@ impl NumericBoundsState {
             if strings.is_null(row) {
                 continue;
             }
-            let Ok(key) = koldstore_sortkey::encode_numeric_key(strings.value(row)) else {
-                self.complete = false;
-                return;
+            let key = if self.bpchar {
+                strings.value(row).trim_end_matches(' ').as_bytes().to_vec()
+            } else {
+                let Ok(key) = koldstore_sortkey::encode_numeric_key(strings.value(row)) else {
+                    self.complete = false;
+                    return;
+                };
+                key
             };
             if self.min.as_ref().is_none_or(|current| key < *current) {
                 self.min = Some(key.clone());
@@ -453,6 +543,11 @@ impl KeyBoundsState {
         let mut columns = Vec::with_capacity(input.primary_key_columns.len());
         for key in &input.primary_key_columns {
             let column = input.parquet_columns.iter().find(|column| &column.name == key)?;
+            // The tuple encodes text as its raw bytes; equal `bpchar` keys can differ in trailing
+            // spaces, so such a key gets no tuple bounds (its per-column bounds are trimmed).
+            if column.pg_type == koldstore_parquet::PgType::Bpchar {
+                return None;
+            }
             let ty = koldstore_sortkey::SortKeyType::from_type_oid_for_bounds(column.pg_type.type_oid())?;
             if !koldstore_parquet::supports_key_bounds(ty) {
                 return None;
@@ -494,6 +589,7 @@ struct SegmentBuilder {
     pk_summary: Option<PkSummaryState>,
     key_bounds: Option<KeyBoundsState>,
     numeric_bounds: Vec<NumericBoundsState>,
+    column_summaries: Vec<ColumnSummaryState>,
     term_filters: Vec<TermFilterState>,
     vector_sketches: Vec<VectorSketchState>,
 }
@@ -534,6 +630,7 @@ impl SegmentBuilder {
             pk_summary: PkSummaryState::for_input(input),
             key_bounds: KeyBoundsState::for_input(input),
             numeric_bounds: NumericBoundsState::for_input(input),
+            column_summaries: ColumnSummaryState::for_input(input),
             term_filters: TermFilterState::for_input(input),
             vector_sketches: VectorSketchState::for_input(input),
         }
@@ -563,6 +660,9 @@ impl SegmentBuilder {
             bounds.add_batch(&batch.batch);
         }
         for state in &mut self.numeric_bounds {
+            state.add_batch(&batch.batch);
+        }
+        for state in &mut self.column_summaries {
             state.add_batch(&batch.batch);
         }
         for state in &mut self.term_filters {
@@ -628,6 +728,18 @@ impl SegmentBuilder {
                 {
                     index.min_value = Some(min);
                     index.max_value = Some(max);
+                }
+            }
+        }
+        for state in &mut self.column_summaries {
+            let column_id = state.column_id;
+            if let Some(summary) = state.finish() {
+                if let Some(index) = packed_metadata
+                    .column_indexes
+                    .iter_mut()
+                    .find(|index| index.column_id == column_id)
+                {
+                    index.value_summary = Some(summary);
                 }
             }
         }

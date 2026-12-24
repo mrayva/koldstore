@@ -31,6 +31,46 @@ pub const fn supports_value_summary(ty: SortKeyType) -> bool {
     )
 }
 
+/// True when a non-key segment-statistics column of this Sort Key type gets a value summary of its
+/// own (single column, distinct values): the key types, plus the equality-only text bounds
+/// (`text`, `varchar` and the canonical text forms such as `inet`, `timetz`, `bpchar`). `money`
+/// bounds are [`SortKeyType::Int8`]. `numeric` is excluded: equal numbers can print differently.
+#[must_use]
+pub const fn supports_column_value_summary(ty: SortKeyType) -> bool {
+    supports_value_summary(ty) || matches!(ty, SortKeyType::Text)
+}
+
+/// Adds the [`summary_hash`](koldstore_sortkey::summary_hash) of every non-null value of `column`
+/// in `batch` to `hashes`, with `trim_trailing_spaces` for `bpchar` (whose bounds and literals are the
+/// value without them). The caller dedupes through the set and caps its size.
+///
+/// # Errors
+///
+/// As [`add_key_columns_to_value_summary`]; the caller must then drop the segment's summary.
+pub fn add_column_value_hashes(
+    hashes: &mut std::collections::HashSet<u64>,
+    batch: &RecordBatch,
+    column: &str,
+    ty: SortKeyType,
+    trim_trailing_spaces: bool,
+) -> Result<(), String> {
+    let array = batch
+        .column_by_name(column)
+        .ok_or_else(|| format!("value summary column `{column}` is missing from the batch"))?;
+    for index in 0..batch.num_rows() {
+        if let Some(bytes) = encode_row(array.as_ref(), ty, index, column)? {
+            let bytes = if trim_trailing_spaces {
+                let end = bytes.iter().rposition(|byte| *byte != b' ').map_or(0, |last| last + 1);
+                &bytes[..end]
+            } else {
+                &bytes[..]
+            };
+            hashes.insert(koldstore_sortkey::summary_hash(bytes));
+        }
+    }
+    Ok(())
+}
+
 /// The Sort Key V1 bytes of row `index` of `array`, or `None` for a null.
 pub(crate) fn encode_row(
     array: &dyn Array,
@@ -75,6 +115,14 @@ pub(crate) fn encode_row(
                 .ok_or_else(mismatch)?
                 .value(index),
         )))?,
+        // Text bounds are the raw UTF-8 bytes (`encode_sort_key` of `SortKeyValue::Text`).
+        SortKeyType::Text => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(mismatch)?
+            .value(index)
+            .as_bytes()
+            .to_vec(),
         other => return Err(format!("value summaries are not supported for {other:?}")),
     };
     Ok(Some(bytes))

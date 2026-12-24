@@ -267,7 +267,8 @@ fn extract_column_index(
         // `numeric` is stored as text, so its Parquet statistics order digits as strings: no use. Its
         // segment bounds are computed from the values at flush time (see koldstore-flush); the
         // per-row-group bounds stay unknown and the row groups are simply not narrowed.
-        let bounds = if sort_key_type == SortKeyType::Numeric {
+        // `bpchar` likewise: its statistics are of the padded text, its bounds of the trimmed value.
+        let bounds = if sort_key_type == SortKeyType::Numeric || type_oid == 1042 {
             None
         } else {
             statistics

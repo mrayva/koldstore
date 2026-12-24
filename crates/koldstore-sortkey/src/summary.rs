@@ -27,6 +27,10 @@ pub const SUMMARY_MAX_ROWS: usize = SUMMARY_MAX_BYTES * 8 / 2;
 const BITS_PER_ROW: usize = 16;
 /// Smallest summary in bits.
 const MIN_BITS: usize = 64;
+/// Bits per distinct value in a non-key column's summary (see [`ValueSummaryBuilder::finish_distinct`]).
+pub const DISTINCT_BITS_PER_VALUE: usize = 64;
+/// Smallest non-key column summary in bits (128 bytes).
+pub const DISTINCT_MIN_BITS: usize = 1024;
 
 /// Hashes Sort Key V1 bytes to a value below `2^63`. **Frozen**: the result is persisted.
 #[must_use]
@@ -98,13 +102,27 @@ impl ValueSummaryBuilder {
     /// Builds the bitmap, or `None` for an empty or oversized segment.
     #[must_use]
     pub fn finish(self) -> Option<Vec<u8>> {
+        self.finish_sized(BITS_PER_ROW, MIN_BITS)
+    }
+
+    /// Builds the bitmap of a non-key column's *distinct* values, with [`DISTINCT_BITS_PER_VALUE`]
+    /// bits per value and at least [`DISTINCT_MIN_BITS`]. Such a column often holds the same few
+    /// values in every segment, so a probe value whose bit collides with theirs is kept in all of
+    /// them: the wider bitmap makes that rare (two values: about 0.2%).
+    #[must_use]
+    pub fn finish_distinct(self) -> Option<Vec<u8>> {
+        self.finish_sized(DISTINCT_BITS_PER_VALUE, DISTINCT_MIN_BITS)
+    }
+
+    fn finish_sized(self, bits_per_value: usize, min_bits: usize) -> Option<Vec<u8>> {
         let rows = self.hashes.len();
         if self.overflowed || rows == 0 {
             return None;
         }
-        let bits = (rows * BITS_PER_ROW)
+        // Readers take the size from the stored bitmap (`hash % (8 * octet_length)`), so it may vary.
+        let bits = (rows * bits_per_value)
             .next_multiple_of(8)
-            .clamp(MIN_BITS, SUMMARY_MAX_BYTES * 8);
+            .clamp(min_bits, SUMMARY_MAX_BYTES * 8);
         let mut summary = vec![0_u8; bits / 8];
         for hash in self.hashes {
             let bit = usize::try_from(hash % bits as u64).expect("bit index fits usize");
@@ -128,6 +146,24 @@ pub fn summary_may_contain(summary: &[u8], encoded: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_summary_is_wide_and_has_no_false_negatives() {
+        let mut builder = ValueSummaryBuilder::new();
+        builder.insert(b"even");
+        builder.insert(b"odd");
+        let summary = builder.finish_distinct().unwrap();
+        assert_eq!(summary.len(), DISTINCT_MIN_BITS / 8);
+        assert!(summary_may_contain(&summary, b"even"));
+        assert!(summary_may_contain(&summary, b"odd"));
+        let mut many = ValueSummaryBuilder::new();
+        for n in 0..1000_u64 {
+            many.insert_hash(summary_hash(&key(n)));
+        }
+        let summary = many.finish_distinct().unwrap();
+        assert_eq!(summary.len(), 1000 * DISTINCT_BITS_PER_VALUE / 8);
+        assert!((0..1000_u64).all(|n| summary_may_contain(&summary, &key(n))));
+    }
 
     fn key(n: u64) -> Vec<u8> {
         n.to_be_bytes().to_vec()

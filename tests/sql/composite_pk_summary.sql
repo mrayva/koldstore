@@ -154,6 +154,8 @@ SELECT sqlreg.sum_counts(ARRAY(SELECT format('SELECT count(*) FROM sqlreg.cps_ts
                                               timestamptz '2020-01-01 00:00:00+00' + g * interval '1 hour')
                                FROM generate_series(1, 1100) g)) = 1100 AS every_tenant_ts_found;
 RESET TimeZone;
+-- The key's summary, on the first key column's index row (non-key columns have summaries of their own).
 SELECT count(*) FILTER (WHERE value_summary IS NOT NULL) AS ts_summaries
 FROM koldstore.cold_segment_index i JOIN koldstore.cold_segments s ON s.segment_id = i.segment_id
-WHERE s.table_oid = 'sqlreg.cps_ts'::regclass AND s.status = 'active';
+WHERE s.table_oid = 'sqlreg.cps_ts'::regclass AND s.status = 'active'
+  AND i.column_id = (SELECT attnum FROM pg_attribute WHERE attrelid = 'sqlreg.cps_ts'::regclass AND attname = 'tenant');

@@ -1226,6 +1226,15 @@ fn load_segment_index_candidates(
             .columns
             .first()
             .is_some_and(|key| key.column_id == column.column_id);
+    // A non-key column with segment statistics carries a summary of its own distinct values (flush
+    // writes one for the supported types), so a single value of it may probe that. Such a column is only
+    // reached here while no key is stored in two active segments (see `plan_cold_segments`), the same
+    // condition that lets its min/max prune.
+    let is_key_column = catalog
+        .primary_key
+        .columns
+        .iter()
+        .any(|key| key.column_id == column.column_id);
     let point_hash = match (&lower, &upper) {
         (Some(low), Some(high))
             if low == high
@@ -1233,10 +1242,18 @@ fn load_segment_index_candidates(
                     .is_some_and(koldstore_parquet::supports_value_summary) =>
         {
             composite_hash.or_else(|| {
-                is_whole_key
+                (is_whole_key || !is_key_column)
                     .then(|| i64::try_from(koldstore_sortkey::summary_hash(low)).ok())
                     .flatten()
             })
+        }
+        (Some(low), Some(high))
+            if low == high
+                && !is_key_column
+                && koldstore_sortkey::SortKeyType::from_type_oid_for_bounds(column.pg_type.type_oid())
+                    .is_some_and(koldstore_parquet::supports_column_value_summary) =>
+        {
+            i64::try_from(koldstore_sortkey::summary_hash(low)).ok()
         }
         _ => None,
     };
