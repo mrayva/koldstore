@@ -16,7 +16,8 @@ pub use encode::{
 };
 pub use error::SortKeyError;
 pub use summary::{
-    summary_hash, summary_may_contain, ValueSummaryBuilder, SUMMARY_MAX_BYTES, SUMMARY_MAX_ROWS,
+    never_prunes_summary, summary_hash, summary_may_contain, ValueSummaryBuilder, SUMMARY_MAX_BYTES,
+    SUMMARY_MAX_ROWS,
 };
 pub use types::{
     pg_days_to_unix, pg_micros_to_unix, unix_days_to_pg, unix_micros_to_pg, SortKeyType, SortKeyValue,

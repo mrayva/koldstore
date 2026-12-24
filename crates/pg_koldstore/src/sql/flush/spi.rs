@@ -129,7 +129,7 @@ pub(crate) fn active_manage_options(
     )?))
 }
 
-pub(super) fn active_cold_metadata(
+pub(crate) fn active_cold_metadata(
     table_oid: pgrx::pg_sys::Oid,
 ) -> Result<Option<koldstore_migrate::register::ColdMetadataConfig>, String> {
     let Some(options) = active_options_json(table_oid)? else {

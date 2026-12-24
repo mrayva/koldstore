@@ -225,7 +225,9 @@ all of them (summaries cover single- and multi-column keys of integer, uuid, dat
 upgrading, give them summaries once:
 `SELECT koldstore.rebuild_segment_summaries(dry_run => true);` to see how many, then call it without
 `dry_run` (repeatedly, until `remaining` is 0). It reads each object once and never changes cold data; see
-the [SQL reference](sql-api.md#koldstorerebuild_segment_summaries).
+the [SQL reference](sql-api.md#koldstorerebuild_segment_summaries). The same call gives segments flushed before
+2026-12-24 the per-column summaries that let an equality on an indexed or `pruning_columns` column skip them
+(`column_summaries` in its report).
 
 ## SQL object drift
 

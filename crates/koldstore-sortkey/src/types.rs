@@ -114,8 +114,8 @@ impl SortKeyType {
     ///
     /// Besides `text` (and `varchar`, catalogued as `text`), the types stored as a canonical text form in
     /// which equal values always print the same (`inet`, `cidr`, `macaddr`, `macaddr8`, `bit`, `varbit`, `name`, `oid`,
-    /// `time`, `timetz`, and the discrete ranges `int4range`, `int8range`, `daterange`) use [`Self::Text`]
-    /// bounds. `bpchar` does too, over its value without trailing spaces, which `bpchar` equality
+    /// `time`, `timetz`, the discrete ranges `int4range`, `int8range`, `daterange`, and `tsrange`, whose
+    /// bounds are always printed in ISO style) use [`Self::Text`] bounds. `bpchar` does too, over its value without trailing spaces, which `bpchar` equality
     /// ignores: its bounds are computed at flush time, not taken from Parquet's statistics of the
     /// padded text. `money`, stored as its raw int64, uses [`Self::Int8`]
     /// (its order is the int64 order, so ranges prune too). These are never order columns: only
@@ -123,7 +123,7 @@ impl SortKeyType {
     #[must_use]
     pub const fn from_type_oid_for_bounds(type_oid: u32) -> Option<Self> {
         match type_oid {
-            25 | 869 | 650 | 829 | 774 | 1560 | 1562 | 19 | 26 | 1083 | 1266 | 3904 | 3926 | 3912 | 1042 => {
+            25 | 869 | 650 | 829 | 774 | 1560 | 1562 | 19 | 26 | 1083 | 1266 | 3904 | 3926 | 3912 | 3908 | 1042 => {
                 Some(Self::Text)
             }
             790 => Some(Self::Int8),

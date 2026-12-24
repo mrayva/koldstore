@@ -9,7 +9,9 @@
 //! once, verifies it against the catalog, and stores the bitmap. It never changes cold data, only the
 //! catalog's `cold_segment_index.value_summary`. The same call also gives segments the term filter or
 //! vector sketch of any `text[]` / `jsonb` / `tsvector` / `vector` column that was listed in
-//! `pruning_columns` after they were written (reported under `term_filters`).
+//! `pruning_columns` after they were written (reported under `term_filters`), and the distinct-value
+//! summary of each non-key statistics column (reported under `column_summaries`), which flush only
+//! writes since 2026-12-24.
 
 use pgrx::datum::DatumWithOid;
 use serde_json::{Value, json};
@@ -84,15 +86,34 @@ fn missing_summary_segments(
            JOIN koldstore.cold_segment_index csi ON csi.segment_id = cs.segment_id
            WHERE cs.table_oid = $1 AND cs.status = 'active'
              AND csi.column_id = $2::smallint AND csi.value_summary IS NULL
+             AND cs.row_count <= $4::bigint
            ORDER BY cs.min_seq, cs.segment_id LIMIT $3::integer
          ) q",
         &[
             DatumWithOid::from(table_oid),
             DatumWithOid::from(column_id),
             DatumWithOid::from(limit),
+            // Too large for a summary: skipped here, or they would fill every batch and stop progress.
+            DatumWithOid::from(i64::try_from(koldstore_sortkey::SUMMARY_MAX_ROWS).unwrap_or(i64::MAX)),
         ],
     )?;
     Ok(value.as_array().cloned().unwrap_or_default())
+}
+
+fn count_too_large(table_oid: pgrx::pg_sys::Oid, column_id: i16) -> Result<i64, String> {
+    pgrx::Spi::get_one_with_args::<i64>(
+        "SELECT count(*) FROM koldstore.cold_segments cs \
+         JOIN koldstore.cold_segment_index csi ON csi.segment_id = cs.segment_id \
+         WHERE cs.table_oid = $1 AND cs.status = 'active' \
+           AND csi.column_id = $2::smallint AND csi.value_summary IS NULL AND cs.row_count > $3::bigint",
+        &[
+            DatumWithOid::from(table_oid),
+            DatumWithOid::from(column_id),
+            DatumWithOid::from(i64::try_from(koldstore_sortkey::SUMMARY_MAX_ROWS).unwrap_or(i64::MAX)),
+        ],
+    )
+    .map_err(|error| error.to_string())
+    .map(Option::unwrap_or_default)
 }
 
 fn count_missing(table_oid: pgrx::pg_sys::Oid, column_id: i16) -> Result<i64, String> {
@@ -115,6 +136,7 @@ fn rebuild_table(
     let mut report = rebuild_summaries_table(oid, dry_run, max_segments)?;
     let term_filters = rebuild_term_filters_table(oid, dry_run, max_segments)?;
     let key_bounds = rebuild_key_bounds_table(oid, dry_run, max_segments)?;
+    let column_summaries = rebuild_column_summaries_table(oid, dry_run, max_segments)?;
     if !term_filters.is_null() {
         let rebuilt = report["rebuilt"].as_i64().unwrap_or(0) + term_filters["rebuilt"].as_i64().unwrap_or(0);
         report["rebuilt"] = json!(rebuilt);
@@ -125,7 +147,270 @@ fn rebuild_table(
         report["rebuilt"] = json!(rebuilt);
         report["key_bounds"] = key_bounds;
     }
+    if !column_summaries.is_null() {
+        let rebuilt =
+            report["rebuilt"].as_i64().unwrap_or(0) + column_summaries["rebuilt"].as_i64().unwrap_or(0);
+        report["rebuilt"] = json!(rebuilt);
+        report["column_summaries"] = column_summaries;
+    }
+    if !dry_run && report["rebuilt"].as_i64().unwrap_or(0) > 0 {
+        // Backends cache the segments a lookup must open; drop those lists so the new summaries,
+        // filters and bounds prune from the next statement on, everywhere.
+        crate::catalog::cache::invalidate_table_globally(oid);
+    }
     Ok(report)
+}
+
+/// A non-key segment-statistics column that flush gives a distinct-value summary.
+struct SummaryColumn {
+    column_id: i16,
+    name: String,
+    type_oid: u32,
+    sort_type: koldstore_sortkey::SortKeyType,
+    /// `bpchar`: summarised without trailing spaces.
+    trim_trailing_spaces: bool,
+}
+
+/// The non-key columns of `table_oid` whose segments flush gives a distinct-value summary: the same
+/// statistics columns flush writes (`flush_indexed_columns`), of the types it summarises.
+fn summary_columns(table_oid: pgrx::pg_sys::Oid) -> Result<Vec<SummaryColumn>, String> {
+    let Some(snapshot) =
+        crate::catalog::cache::managed_table_snapshot(table_oid).map_err(|e| e.to_string())?
+    else {
+        return Ok(Vec::new());
+    };
+    let catalog = crate::sql::migrate::migration_catalog(table_oid.to_u32())?;
+    let cold_metadata = crate::sql::flush::spi::active_cold_metadata(table_oid)?;
+    let indexed = crate::sql::flush::execute::flush_indexed_columns(
+        &catalog,
+        snapshot.segment_order_column_id,
+        cold_metadata.as_ref(),
+    );
+    Ok(indexed
+        .iter()
+        .filter_map(|indexed| {
+            let column = catalog
+                .columns
+                .iter()
+                .find(|column| column.column_id == indexed.column_id && !column.is_primary_key)?;
+            let type_oid = column.pg_type.type_oid();
+            let sort_type = koldstore_sortkey::SortKeyType::from_type_oid_for_bounds(type_oid)
+                .filter(|ty| koldstore_parquet::supports_column_value_summary(*ty))?;
+            Some(SummaryColumn {
+                column_id: column.column_id.get(),
+                name: column.name.clone(),
+                type_oid,
+                sort_type,
+                trim_trailing_spaces: column.pg_type == koldstore_schema::PgType::Bpchar,
+            })
+        })
+        .collect())
+}
+
+/// Active segments still without a summary for `column`: its index row has none, or the segment
+/// has no index row for it at all (its type gained statistics, or the column was listed in
+/// `pruning_columns`, after the segment was written). An index row of another type or codec (the
+/// column was retyped) is left alone. Each comes with the column's name in the segment's own schema
+/// version, the name its Parquet file uses.
+const SEGMENTS_WITHOUT_COLUMN_SUMMARY: &str = "
+    FROM koldstore.cold_segments cs
+    LEFT JOIN koldstore.cold_segment_index csi
+      ON csi.segment_id = cs.segment_id AND csi.column_id = $2::smallint
+    WHERE cs.table_oid = $1 AND cs.status = 'active'
+      AND (csi.segment_id IS NULL
+           OR (csi.value_summary IS NULL AND csi.type_oid = $3::bigint::oid
+               AND csi.codec_version = $4::smallint))";
+
+fn count_without_column_summary(
+    table_oid: pgrx::pg_sys::Oid,
+    column: &SummaryColumn,
+    codec: i16,
+) -> Result<i64, String> {
+    pgrx::Spi::get_one_with_args::<i64>(
+        &format!("SELECT count(*) {SEGMENTS_WITHOUT_COLUMN_SUMMARY}"),
+        &[
+            DatumWithOid::from(table_oid),
+            DatumWithOid::from(column.column_id),
+            DatumWithOid::from(i64::from(column.type_oid)),
+            DatumWithOid::from(codec),
+        ],
+    )
+    .map_err(|error| error.to_string())
+    .map(Option::unwrap_or_default)
+}
+
+fn segments_without_column_summary(
+    table_oid: pgrx::pg_sys::Oid,
+    column: &SummaryColumn,
+    codec: i16,
+    limit: i32,
+) -> Result<Vec<Value>, String> {
+    let value = json_query(
+        &format!(
+            "SELECT COALESCE(jsonb_agg(s ORDER BY s_min_seq, s_id), '[]'::jsonb)::text FROM (
+               SELECT jsonb_build_object(
+                        'segment_id', cs.segment_id, 'path', cs.path, 'row_count', cs.row_count,
+                        'checksum', cs.checksum, 'has_index_row', csi.segment_id IS NOT NULL,
+                        'physical_name', (SELECT c->>'name'
+                                          FROM koldstore.schemas v, jsonb_array_elements(v.columns) c
+                                          WHERE v.table_oid = cs.table_oid AND v.version = cs.schema_version
+                                            AND c->>'column_id' = $2::smallint::text
+                                          LIMIT 1)) AS s,
+                      cs.min_seq AS s_min_seq, cs.segment_id AS s_id
+               {SEGMENTS_WITHOUT_COLUMN_SUMMARY}
+               ORDER BY cs.min_seq, cs.segment_id LIMIT $5::integer
+             ) q"
+        ),
+        &[
+            DatumWithOid::from(table_oid),
+            DatumWithOid::from(column.column_id),
+            DatumWithOid::from(i64::from(column.type_oid)),
+            DatumWithOid::from(codec),
+            DatumWithOid::from(limit),
+        ],
+    )?;
+    Ok(value.as_array().cloned().unwrap_or_default())
+}
+
+/// Gives segments written before non-key column summaries existed (or before the column had
+/// statistics) the distinct-value summary flush now writes, so an equality on the column can skip
+/// them. A segment that cannot carry a real one (more distinct values than a summary holds, a value
+/// that could not be encoded, no non-null value, or a column added after it was written, which reads
+/// as its default) gets a summary with every bit set: it never prunes, and records that the segment
+/// was looked at, so later calls move on. `Null` when the table has no such column.
+fn rebuild_column_summaries_table(
+    oid: pgrx::pg_sys::Oid,
+    dry_run: bool,
+    max_segments: i32,
+) -> Result<Value, String> {
+    let columns = summary_columns(oid)?;
+    if columns.is_empty() {
+        return Ok(Value::Null);
+    }
+    let codec = i16::try_from(koldstore_sortkey::CODEC_VERSION).unwrap_or(1);
+    let target = table_target(oid)?;
+    let table = format!("{}.{}", target.namespace, target.name);
+    let client = if dry_run {
+        None
+    } else {
+        Some(
+            crate::object_store::open_managed_object_store_client(
+                &target.storage.storage_type,
+                &target.storage.base_path,
+                &target.storage.credentials,
+                &target.storage.config,
+            )
+            .map_err(|error| format!("{table}: open storage: {error}"))?,
+        )
+    };
+    let mut reports = Vec::new();
+    let mut rebuilt_total = 0_i64;
+    for column in &columns {
+        let missing_before = count_without_column_summary(oid, column, codec)?;
+        let Some(client) = client.as_ref() else {
+            reports.push(json!({"column": column.name, "segments_without_summary": missing_before}));
+            continue;
+        };
+        let (mut rebuilt, mut never_prunes) = (0_i64, 0_i64);
+        let mut failed = Vec::new();
+        for segment in segments_without_column_summary(oid, column, codec, max_segments)? {
+            let segment_id = segment["segment_id"].as_str().unwrap_or_default().to_string();
+            let rows = segment["row_count"].as_i64().unwrap_or(0);
+            let key = koldstore_common::join_object_key(
+                &target.prefix,
+                segment["path"].as_str().unwrap_or_default(),
+            );
+            let bytes = match client.get(&key) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failed.push(json!({"segment_id": segment_id, "problem": format!("read {key}: {error}")}));
+                    continue;
+                }
+            };
+            let expected = segment["checksum"].as_str().unwrap_or_default();
+            let actual = koldstore_storage::content_checksum_sha256_hex(&bytes);
+            if !expected.eq_ignore_ascii_case(&actual) {
+                failed.push(json!({
+                    "segment_id": segment_id,
+                    "problem": format!("checksum: catalog says {expected}, object hashes to {actual}"),
+                }));
+                continue;
+            }
+            let physical_name = segment["physical_name"].as_str().unwrap_or(column.name.as_str());
+            let result = match koldstore_parquet::rebuild_column_summary_from_parquet(
+                bytes,
+                physical_name,
+                column.sort_type,
+                column.trim_trailing_spaces,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    failed.push(json!({"segment_id": segment_id, "problem": error}));
+                    continue;
+                }
+            };
+            if i64::try_from(result.rows).ok() != Some(rows) {
+                failed.push(json!({
+                    "segment_id": segment_id,
+                    "problem": format!("object has {} rows, catalog says {rows}", result.rows),
+                }));
+                continue;
+            }
+            let summary = match result.summary {
+                Some(summary) => summary,
+                None => {
+                    never_prunes += 1;
+                    koldstore_sortkey::never_prunes_summary()
+                }
+            };
+            // Both statements only fill a gap, so they are idempotent against a concurrent flush,
+            // compaction or rebuild: the summary is a pure function of the (immutable) object.
+            let stored = if segment["has_index_row"].as_bool().unwrap_or(false) {
+                pgrx::Spi::run_with_args(
+                    "UPDATE koldstore.cold_segment_index SET value_summary = $1 \
+                     WHERE segment_id = $2::uuid AND column_id = $3::smallint AND value_summary IS NULL",
+                    &[
+                        DatumWithOid::from(summary),
+                        DatumWithOid::from(segment_id.as_str()),
+                        DatumWithOid::from(column.column_id),
+                    ],
+                )
+            } else {
+                pgrx::Spi::run_with_args(
+                    "INSERT INTO koldstore.cold_segment_index
+                       (segment_id, table_oid, scope_key, column_id, type_oid, codec_version, min_value, max_value,
+                        row_group_min_values, row_group_max_values, row_group_null_counts, value_summary)
+                     SELECT cs.segment_id, cs.table_oid, cs.scope_key, $2::smallint, $3::bigint::oid, $4::smallint,
+                            NULL, NULL,
+                            array_fill(NULL::bytea, ARRAY[GREATEST(cs.row_group_count, 0)]),
+                            array_fill(NULL::bytea, ARRAY[GREATEST(cs.row_group_count, 0)]),
+                            array_fill(NULL::bigint, ARRAY[GREATEST(cs.row_group_count, 0)]), $5
+                     FROM koldstore.cold_segments cs
+                     WHERE cs.segment_id = $1::uuid AND cs.status = 'active'
+                     ON CONFLICT (segment_id, column_id) DO NOTHING",
+                    &[
+                        DatumWithOid::from(segment_id.as_str()),
+                        DatumWithOid::from(column.column_id),
+                        DatumWithOid::from(i64::from(column.type_oid)),
+                        DatumWithOid::from(codec),
+                        DatumWithOid::from(summary),
+                    ],
+                )
+            };
+            stored.map_err(|error| format!("{table}: store summary of {} for {segment_id}: {error}", column.name))?;
+            rebuilt += 1;
+        }
+        rebuilt_total += rebuilt;
+        reports.push(json!({
+            "column": column.name,
+            "segments_without_summary_before": missing_before,
+            "rebuilt": rebuilt,
+            "cannot_prune": never_prunes,
+            "failed": failed,
+            "remaining": count_without_column_summary(oid, column, codec)?,
+        }));
+    }
+    Ok(json!({"rebuilt": rebuilt_total, "columns": reports}))
 }
 
 /// What one stats column needs: a term filter, or a vector sketch.
@@ -373,7 +658,7 @@ fn rebuild_summaries_table(
     )
     .map_err(|error| format!("{table}: open storage: {error}"))?;
 
-    let mut outcome = Outcome::default();
+    let mut outcome = Outcome { too_large: count_too_large(oid, column_id)?, ..Outcome::default() };
     for segment in missing_summary_segments(oid, column_id, max_segments)? {
         let segment_id = segment["segment_id"].as_str().unwrap_or_default().to_string();
         let fail = |outcome: &mut Outcome, why: String| {

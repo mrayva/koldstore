@@ -30,13 +30,14 @@ SELECT 400
  n        | t
  r        | t
  r8       | t
+ tr       | t
  tz       | t
  u        | t
-(10 rows)
+(11 rows)
 
- category_hot | category_absent | category_in | code_b | code_b_spaces | cv_y | tz_mid | r_mid | r8_mid | dr_mid | amt_mid | n_mid | u_mid
---------------+-----------------+-------------+--------+---------------+------+--------+-------+--------+--------+---------+-------+-------
-            1 |               0 |           1 |      1 |             1 |    1 |      1 |     1 |      1 |      1 |       1 |     1 |     1
+ category_hot | category_absent | category_in | code_b | code_b_spaces | cv_y | tz_mid | r_mid | r8_mid | dr_mid | tr_mid | tr_absent | amt_mid | n_mid | u_mid
+--------------+-----------------+-------------+--------+---------------+------+--------+-------+--------+--------+--------+-----------+---------+-------+-------
+            1 |               0 |           1 |      1 |             1 |    1 |      1 |     1 |      1 |      1 |      1 |         0 |       1 |     1 |     1
 (1 row)
 
  plain_reads_all | common_reads_all
@@ -50,6 +51,13 @@ SELECT 1
           0
 (1 row)
 
+SET
+ tr_mid_dmy | tr_mismatches_dmy
+------------+-------------------
+          1 |                 0
+(1 row)
+
+RESET
 UPDATE 0
 psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.vs -- its WHERE clause also matches 1 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
 psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.vs -- its WHERE clause also matches 1 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)

@@ -87,9 +87,9 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     uuid, date, timestamp, `money` and equality-only text types), so an equality
     or `IN` drops segments that cannot hold the value even when it lies inside
     their min/max range (`category = 'hot'` with every segment spanning
-    `'even'`..`'odd'`); only segments written since then (flush or compaction)
-    carry one, and a segment with more than 16384 distinct values in the column
-    gets none. A clause none of these narrows (a range inside every segment's
+    `'even'`..`'odd'`); segments written before then (flush or compaction)
+    carry none until `koldstore.rebuild_segment_summaries()` gives them one, and a
+    segment with more than 32768 distinct values in the column gets none. A clause none of these narrows (a range inside every segment's
     min/max, a column without segment statistics, overlapping key ranges) still
     reads every segment. Since 2026-12-23
     the read also loads the change-log mirror's keys once (up to 100000)
@@ -536,7 +536,7 @@ became SQL `NULL`; `tests/sql/jsonb_null_hydration.sql`).
 
 `json`, `inet`, `cidr`, `macaddr`, `char(n)`, `time`, `timetz` and `interval` are managed the same way, as their text
 form, so a cold read returns exactly what was stored (`json` keeps its whitespace and key order; `char(n)` keeps its
-padding; an `interval` is stored as ISO 8601, so `1 day`, `24 hours` and `30 days` stay distinct whatever `IntervalStyle` the flush ran under (`tests/sql/interval_type.sql`; the others: `tests/sql/text_form_types.sql`). They cannot be a migration-order column. Since 2026-12-23 `inet`, `cidr`, `macaddr` and `time` (and `macaddr8`, `bit`, `varbit`, `name`, `oid` below) get segment and row-group min/max over their stored text when indexed or listed in `pruning_columns`, because equal values always print the same: an equality or `IN` list prunes cold segments, a range does not (text order is not the value order), and a literal of another type (`name = text`) is evaluated without pruning (`tests/sql/text_form_pruning.sql`). Since 2026-12-24 `timetz`, the discrete ranges `int4range`, `int8range` and `daterange` (canonical, so `[3,4]` and `[3,5)` print alike) and `char(n)` get the same equality-only statistics; `char(n)`'s are over the value without trailing spaces, which its equality ignores, so they are computed at flush time rather than taken from Parquet's statistics of the padded text, and its row groups are not narrowed (`tests/sql/value_summary_pruning.sql`). Still without statistics: `interval` (equal values such as `1 day` and `24 hours` print differently), `numrange` and `tstzrange` (equal values can print differently: `1.0` and `1`, or under another `TimeZone`), `tsrange`, `json`, `xml` and the geometric types (no equality operator), and composites, arrays and other containers (field-wise equality follows each field's type).
+padding; an `interval` is stored as ISO 8601, so `1 day`, `24 hours` and `30 days` stay distinct whatever `IntervalStyle` the flush ran under (`tests/sql/interval_type.sql`; the others: `tests/sql/text_form_types.sql`). They cannot be a migration-order column. Since 2026-12-23 `inet`, `cidr`, `macaddr` and `time` (and `macaddr8`, `bit`, `varbit`, `name`, `oid` below) get segment and row-group min/max over their stored text when indexed or listed in `pruning_columns`, because equal values always print the same: an equality or `IN` list prunes cold segments, a range does not (text order is not the value order), and a literal of another type (`name = text`) is evaluated without pruning (`tests/sql/text_form_pruning.sql`). Since 2026-12-24 `timetz`, the discrete ranges `int4range`, `int8range` and `daterange` (canonical, so `[3,4]` and `[3,5)` print alike), `tsrange` (its bounds always printed in ISO style, so a literal written under another `DateStyle` names the same value) and `char(n)` get the same equality-only statistics; `char(n)`'s are over the value without trailing spaces, which its equality ignores, so they are computed at flush time rather than taken from Parquet's statistics of the padded text, and its row groups are not narrowed (`tests/sql/value_summary_pruning.sql`). Still without statistics: `interval` (equal values such as `1 day` and `24 hours` print differently), `numrange` and `tstzrange` (equal values can print differently: `1.0` and `1`, or under another `TimeZone`), `json`, `xml` and the geometric types (no equality operator), and composites, arrays and other containers (field-wise equality follows each field's type).
 A user-defined enum column is stored as its label and read back as the column's own enum type, so comparisons and `ORDER BY` follow the declaration order; labels added later with `ALTER TYPE ... ADD VALUE` work on new and old rows (`tests/sql/enum_types.sql`). Enum predicates are evaluated after the cold read rather than pushed into it, and an enum cannot be the primary key or the migration-order column. Enum arrays are managed like other containers (below).
 `money` is stored as its raw 64-bit integer, so a cold row reads the same whatever `lc_monetary` is set to (`tests/sql/money_type.sql`); since 2026-12-23 it gets int64 min/max statistics when indexed or listed in `pruning_columns`, so equalities and ranges on it prune cold segments (`tests/sql/text_form_pruning.sql`); it cannot be a migration-order column.
 `xml` is managed as its text form, content fragments and documents alike (`tests/sql/xml_type.sql`). It is stored as written, a leading `<?xml version="1.0"?>` declaration included, through flush, merged reads, hydration and `unmanage_table` (since 2026-12-20; before, the declaration was dropped); reading a content fragment under `xmloption = document` fails, as it does for the heap.
@@ -547,7 +547,8 @@ migration-order column; the domain's constraints keep applying to the heap, hydr
 The built-in range types (`int4range`, `int8range`, `numrange`, `tsrange`, `tstzrange`, `daterange`) are managed in
 their canonical text form: empty, unbounded and infinite bounds round-trip, and `tstzrange`/date ranges read the same
 under any `TimeZone` or `DateStyle` (`tests/sql/range_types.sql`). Range predicates (`&&`, `@>`) are evaluated by the
-executor on the merged rows rather than pushed into the cold read, and ranges have no min/max statistics.
+executor on the merged rows rather than pushed into the cold read. `int4range`, `int8range`, `daterange` and
+`tsrange` get equality-only statistics (above); `numrange` and `tstzrange` have none.
 The built-in geometric types (`point`, `lseg`, `path`, `box`, `polygon`, `line`, `circle`) are managed in text form,
 printed with enough float digits to read back bit-identically whatever `extra_float_digits` the flushing session
 uses (`tests/sql/geometric_types.sql`). Their predicates are evaluated by the executor, and they have no min/max
@@ -578,8 +579,11 @@ arrays of them are stored as the numeric OID, as the heap stores them, not as th
 `search_path` and changes on a rename: a cold value keeps referring to the same object. Like a heap value, it
 dangles if the object is dropped, and refers to whatever has that OID in another cluster: cold files copied to a
 different cluster (`prepare_dump` / `restore_from_dump`, `export_table` / `import_table`) carry the OIDs of the
-cluster that wrote them, while `pg_dump` writes the names of heap values. A `reg*` field inside a composite is
-still written by the composite's output, as a name.
+cluster that wrote them, while `pg_dump` writes the names of heap values. Since 2026-12-24 the same holds for a
+`reg*` value inside a composite (a field, a nested composite's field, a `reg*[]` field, a field of a composite array
+element, also behind domains): the composite is printed with its `reg*` values as OIDs, quoted exactly as its own
+output would be (`tests/sql/composite_reg_fields.sql`). Composite values flushed before then hold names; they read
+back as long as the names resolve. A `reg*` bound of a user-defined range type is still printed as a name.
 Still unsupported, and refused by `manage_table`: `aclitem` (its text holds role names) and types whose text cannot
 be read back (`pg_node_tree`, the planner statistics types, `gtsvector`), and arrays of them. An `ALTER TABLE`
 that would give a managed table such a column (`ADD COLUMN`, or `ALTER COLUMN ... TYPE`, also through a

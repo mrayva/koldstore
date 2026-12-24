@@ -54,8 +54,8 @@ pub use vector_sketch::{
     KnnMetric, VectorSketch, rebuild_vector_sketch_from_parquet, VectorSketchBuilder, knn_excluded, parse_vector_text,
 };
 pub use value_summary::{
-    RebuiltSummary, add_column_to_value_summary, add_key_columns_to_value_summary,
-    rebuild_value_summary_from_parquet,
+    RebuiltDistinctSummary, RebuiltSummary, add_column_to_value_summary, add_key_columns_to_value_summary,
+    rebuild_column_summary_from_parquet, rebuild_value_summary_from_parquet,
     supports_value_summary, add_column_value_hashes, supports_column_value_summary,
 };
 pub use writer::{

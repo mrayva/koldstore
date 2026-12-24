@@ -32,6 +32,13 @@ pub const DISTINCT_BITS_PER_VALUE: usize = 64;
 /// Smallest non-key column summary in bits (128 bytes).
 pub const DISTINCT_MIN_BITS: usize = 1024;
 
+/// A summary with every bit set: every probe answers "may contain", so it never prunes. Stored for a
+/// segment that cannot carry a real summary, to record that it has been looked at.
+#[must_use]
+pub fn never_prunes_summary() -> Vec<u8> {
+    vec![0xFF; DISTINCT_MIN_BITS / 8]
+}
+
 /// Hashes Sort Key V1 bytes to a value below `2^63`. **Frozen**: the result is persisted.
 #[must_use]
 pub fn summary_hash(encoded: &[u8]) -> u64 {

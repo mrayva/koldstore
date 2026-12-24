@@ -248,6 +248,69 @@ pub fn rebuild_value_summary_from_parquet(
     })
 }
 
+/// The distinct-value summary of one non-key column, rebuilt from a whole Parquet object.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RebuiltDistinctSummary {
+    /// The bitmap, or `None` when the segment cannot carry one: more distinct values than a summary
+    /// holds, a value that could not be encoded, no non-null value, or (`column_present == false`) a
+    /// column the object does not have, which then reads as its default.
+    pub summary: Option<Vec<u8>>,
+    /// Whether the object has the column at all.
+    pub column_present: bool,
+    /// Rows the object holds.
+    pub rows: usize,
+}
+
+/// Rebuilds the summary flush writes for a non-key segment-statistics column (the hashes of its distinct
+/// non-null values, `trim_trailing_spaces` for `bpchar`), reading only that column.
+///
+/// # Errors
+///
+/// Returns an error only when the object itself cannot be read.
+pub fn rebuild_column_summary_from_parquet(
+    data: impl Into<bytes::Bytes>,
+    column: &str,
+    ty: SortKeyType,
+    trim_trailing_spaces: bool,
+) -> Result<RebuiltDistinctSummary, String> {
+    use parquet::arrow::ProjectionMask;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let builder = ParquetRecordBatchReaderBuilder::try_new(data.into())
+        .map_err(|error| format!("cannot read parquet object: {error}"))?;
+    let rows = usize::try_from(builder.metadata().file_metadata().num_rows()).unwrap_or(0);
+    let Ok(root) = builder.schema().index_of(column) else {
+        return Ok(RebuiltDistinctSummary { summary: None, column_present: false, rows });
+    };
+    let mask = ProjectionMask::roots(builder.parquet_schema(), [root]);
+    let reader = builder
+        .with_projection(mask)
+        .build()
+        .map_err(|error| format!("cannot read parquet object: {error}"))?;
+    let mut hashes = std::collections::HashSet::new();
+    let mut complete = true;
+    for batch in reader {
+        let batch = batch.map_err(|error| format!("cannot read parquet object: {error}"))?;
+        if complete
+            && (add_column_value_hashes(&mut hashes, &batch, column, ty, trim_trailing_spaces).is_err()
+                || hashes.len() > koldstore_sortkey::SUMMARY_MAX_ROWS)
+        {
+            complete = false;
+            hashes.clear();
+        }
+    }
+    let summary = if complete && !hashes.is_empty() {
+        let mut builder = ValueSummaryBuilder::new();
+        for hash in hashes {
+            builder.insert_hash(hash);
+        }
+        builder.finish_distinct()
+    } else {
+        None
+    };
+    Ok(RebuiltDistinctSummary { summary, column_present: true, rows })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

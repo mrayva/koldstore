@@ -1,0 +1,104 @@
+SET
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 400
+SELECT 400
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ segments
+----------
+       20
+(1 row)
+
+SELECT 100
+   col    | with_summary
+----------+--------------
+ category |           20
+ code     |           20
+ n        |           20
+ tr       |           20
+ z        |            0
+(5 rows)
+
+ category_hot_flushed
+----------------------
+                    1
+(1 row)
+
+UPDATE 100
+DELETE 20
+ALTER TABLE
+ALTER TABLE
+ cat_hot_legacy | code_b_legacy
+----------------+---------------
+             20 |            20
+(1 row)
+
+ col  | without_summary
+------+-----------------
+ cat  |              20
+ code |              20
+ n    |              20
+ tr   |              20
+ z    |              20
+(5 rows)
+
+ col  | rebuilt | cannot_prune | failed | remaining
+------+---------+--------------+--------+-----------
+ cat  |       7 |            0 |      0 |        13
+ code |       7 |            0 |      0 |        13
+ n    |       7 |            0 |      0 |        13
+ tr   |       7 |            0 |      0 |        13
+ z    |       7 |            7 |      0 |        13
+(5 rows)
+
+ still_missing_after_second_call
+---------------------------------
+ f
+(1 row)
+
+ rebuilt_by_third_call
+-----------------------
+                     0
+(1 row)
+
+   col    | segments | same_as_flush | never_prunes
+----------+----------+---------------+--------------
+ category |       20 |            20 |            0
+ code     |       20 |            20 |            0
+ n        |       20 |            20 |            0
+ tr       |       20 |            20 |            0
+ z        |       20 |             0 |           20
+(5 rows)
+
+ cat_hot | cat_absent | code_b | n_mid | tr_mid | z_x
+---------+------------+--------+-------+--------+-----
+       1 |          0 |      1 |     1 |      1 |   0
+(1 row)
+
+ mismatches
+------------
+          0
+(1 row)
+
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

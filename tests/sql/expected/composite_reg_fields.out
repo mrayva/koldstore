@@ -1,0 +1,99 @@
+SET
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+CREATE TYPE
+CREATE TYPE
+CREATE TYPE
+CREATE DOMAIN
+CREATE FUNCTION
+CREATE TABLE
+CREATE TABLE
+ cr_rows
+---------
+
+(1 row)
+
+ cr_rows
+---------
+
+(1 row)
+
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ cold_rows
+-----------
+         3
+(1 row)
+
+CREATE FUNCTION
+ mismatches
+------------
+          0
+(1 row)
+
+                r                 |                                              o                                               |                       ra                       |                                rm                                |                    dr                     |         pl
+----------------------------------+----------------------------------------------------------------------------------------------+------------------------------------------------+------------------------------------------------------------------+-------------------------------------------+---------------------
+ (sqlreg_cr.target,integer,plain) | ("(sqlreg_cr.other,text,""a """"q"""", (x) \\\\ y"")","{sqlreg_cr.target,NULL,pg_class}","") | {"(sqlreg_cr.target,bigint,)",NULL,"(,,NULL)"} | [0:1][1:1]={{"(sqlreg_cr.other,boolean,x)"},{"(pg_class,,{a})"}} | (sqlreg_cr.target,regclass," lead space") | (7,"no reg (here)")
+(1 row)
+
+ rm_lower | rm_dims | null_element | null_word_label | empty_note
+----------+---------+--------------+-----------------+------------
+        0 |       2 | t            | NULL            | t
+(1 row)
+
+ALTER TABLE
+ALTER TABLE
+CREATE TABLE
+SET
+               r                |                inner_ref                 |              rels              |           ra1            |            rm0            |                   dr
+--------------------------------+------------------------------------------+--------------------------------+--------------------------+---------------------------+-----------------------------------------
+ (target_renamed,integer,plain) | (other_renamed,text,"a ""q"", (x) \\ y") | {target_renamed,NULL,pg_class} | (target_renamed,bigint,) | (other_renamed,boolean,x) | (target_renamed,regclass," lead space")
+(1 row)
+
+ mismatches_after_rename
+-------------------------
+                       0
+(1 row)
+
+RESET
+DROP TABLE
+ updated
+---------
+ t
+(1 row)
+
+UPDATE 1
+ mismatches_after_update
+-------------------------
+                       0
+(1 row)
+
+ flushed_again
+---------------
+ t
+(1 row)
+
+ mismatches_after_reflush
+--------------------------
+                        0
+(1 row)
+
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION
+DROP DOMAIN
+DROP TYPE
+DROP SCHEMA

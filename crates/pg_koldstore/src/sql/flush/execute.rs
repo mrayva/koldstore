@@ -118,26 +118,6 @@ pub(super) fn load_flush_prepared_context(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "managed schema has no change-log mirror".to_string())?;
     let catalog = crate::sql::migrate::migration_catalog(table_oid.to_u32())?;
-    let mut seen_column_ids = std::collections::BTreeSet::new();
-    let mut indexed_columns = catalog
-        .columns
-        .iter()
-        .filter(|column| column.is_primary_key)
-        .map(|column| ColumnRef::new(column.column_id, column.name.clone()))
-        .chain(catalog.indexed_columns.iter().cloned())
-        .filter(|column| seen_column_ids.insert(column.column_id))
-        .collect::<Vec<_>>();
-    if let Some(order_column_id) = snapshot.segment_order_column_id {
-        if let Some(column) = catalog
-            .columns
-            .iter()
-            .find(|column| column.column_id == order_column_id)
-        {
-            if seen_column_ids.insert(column.column_id) {
-                indexed_columns.push(ColumnRef::new(column.column_id, column.name.clone()));
-            }
-        }
-    }
     let options = super::spi::active_manage_options(table_oid)?.unwrap_or_default();
     let cold_metadata = super::spi::active_cold_metadata(table_oid)?;
     let policy = options.flush_policy();
@@ -170,40 +150,8 @@ pub(super) fn load_flush_prepared_context(
     let parquet_bloom_filter_false_positive_rate = options
         .parquet_bloom_filter_fpp
         .map(koldstore_common::ParquetBloomFilterFpp::get);
-    if let Some(cold) = cold_metadata.as_ref() {
-        if !cold.stats_columns.is_empty() {
-            // Start from catalog stats, then force PK + order column so Exact-PK
-            // / migration_order_by segment-index probes never lose their bounds
-            // when operators only listed secondary pruning columns.
-            indexed_columns = cold.stats_columns.clone();
-            for column in catalog
-                .columns
-                .iter()
-                .filter(|column| column.is_primary_key)
-            {
-                if !indexed_columns
-                    .iter()
-                    .any(|existing| existing.column_id == column.column_id)
-                {
-                    indexed_columns.push(ColumnRef::new(column.column_id, column.name.clone()));
-                }
-            }
-            if let Some(order_column_id) = snapshot.segment_order_column_id {
-                if let Some(column) = catalog
-                    .columns
-                    .iter()
-                    .find(|column| column.column_id == order_column_id)
-                {
-                    if !indexed_columns
-                        .iter()
-                        .any(|existing| existing.column_id == column.column_id)
-                    {
-                        indexed_columns.push(ColumnRef::new(column.column_id, column.name.clone()));
-                    }
-                }
-            }
-        }
-    }
+    let indexed_columns =
+        flush_indexed_columns(&catalog, snapshot.segment_order_column_id, cold_metadata.as_ref());
     let bloom_filter_columns = cold_metadata
         .as_ref()
         .map(|cold| {
@@ -248,6 +196,72 @@ pub(super) fn load_flush_prepared_context(
         parquet_bloom_filter_false_positive_rate,
         mirror_has_scope,
     })
+}
+
+/// The columns a flush (or compaction) of `catalog`'s table writes segment statistics for: the
+/// cold-metadata statistics columns when any are configured, otherwise the catalog's indexed columns,
+/// always with every primary-key column and the segment-order column. `rebuild_segment_summaries`
+/// uses the same list for the summaries of segments written before they existed.
+pub(crate) fn flush_indexed_columns(
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    segment_order_column_id: Option<koldstore_common::ColumnId>,
+    cold_metadata: Option<&koldstore_migrate::register::ColdMetadataConfig>,
+) -> Vec<ColumnRef> {
+    let mut seen_column_ids = std::collections::BTreeSet::new();
+    let mut indexed_columns = catalog
+        .columns
+        .iter()
+        .filter(|column| column.is_primary_key)
+        .map(|column| ColumnRef::new(column.column_id, column.name.clone()))
+        .chain(catalog.indexed_columns.iter().cloned())
+        .filter(|column| seen_column_ids.insert(column.column_id))
+        .collect::<Vec<_>>();
+    if let Some(order_column_id) = segment_order_column_id {
+        if let Some(column) = catalog
+            .columns
+            .iter()
+            .find(|column| column.column_id == order_column_id)
+        {
+            if seen_column_ids.insert(column.column_id) {
+                indexed_columns.push(ColumnRef::new(column.column_id, column.name.clone()));
+            }
+        }
+    }
+    if let Some(cold) = cold_metadata {
+        if !cold.stats_columns.is_empty() {
+            // Start from catalog stats, then force PK + order column so Exact-PK
+            // / migration_order_by segment-index probes never lose their bounds
+            // when operators only listed secondary pruning columns.
+            indexed_columns = cold.stats_columns.clone();
+            for column in catalog
+                .columns
+                .iter()
+                .filter(|column| column.is_primary_key)
+            {
+                if !indexed_columns
+                    .iter()
+                    .any(|existing| existing.column_id == column.column_id)
+                {
+                    indexed_columns.push(ColumnRef::new(column.column_id, column.name.clone()));
+                }
+            }
+            if let Some(order_column_id) = segment_order_column_id {
+                if let Some(column) = catalog
+                    .columns
+                    .iter()
+                    .find(|column| column.column_id == order_column_id)
+                {
+                    if !indexed_columns
+                        .iter()
+                        .any(|existing| existing.column_id == column.column_id)
+                    {
+                        indexed_columns.push(ColumnRef::new(column.column_id, column.name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    indexed_columns
 }
 
 /// Lightweight pending-segment identity retained after catalog insert.

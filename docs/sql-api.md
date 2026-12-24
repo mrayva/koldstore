@@ -954,8 +954,20 @@ segment's object is read once and verified against the catalog (checksum and row
 is stored; one that does not verify is reported and left alone. Cold data is never modified. Only tables
 whose key columns are all `smallint`/`integer`/`bigint`/`uuid`/`date`/`timestamp`/`timestamptz` (one column or
 several) are eligible (others are reported as ineligible). Call it repeatedly until `remaining` is 0 (segments over 32,768 rows are too large to carry a
-summary and stay unsummarized). Owner or superuser. Sessions that already planned a lookup keep using the
-unpruned candidate list until the next manifest change, which is correct, only slower.
+summary and stay unsummarized; they are skipped without being read, so they never hold up the others).
+
+The same call also gives older segments the distinct-value summary flush writes since 2026-12-24 for each non-key
+column with segment statistics (a regular index, `pruning_columns` or the segment-order column, of the integer,
+uuid, date, timestamp, `money` and equality-only text types), reported per column under `column_summaries`:
+`rebuilt`, `cannot_prune`, `remaining` and `failed[]`. It also covers segments with no statistics row for the column
+at all (written before its type had statistics, or before it was listed), reads a renamed column under the name the
+segment's file uses, and gives a segment that cannot carry a real summary (more than 32,768 distinct values, or a
+column added after the segment was written) one with every bit set, which never prunes, so later calls move on
+(`tests/sql/rebuild_column_summaries.sql`). It also fills in term filters and `vector` sketches (`term_filters`)
+and composite-key tuple bounds (`key_bounds`).
+
+Owner or superuser. When it stores anything it invalidates every session's cached segment lists for the table,
+so the new summaries prune from the next statement on.
 
 ### `koldstore.sync_sql_objects`
 

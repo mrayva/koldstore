@@ -464,7 +464,15 @@ pub(crate) unsafe fn datum_output_text(datum: pg_sys::Datum, oid: pg_sys::Oid) -
     {
         pg_sys::extra_float_digits = 1;
     }
-    let call = || cstr_owned_pfree(pg_sys::OidOutputFunctionCall(typoutput, datum));
+    // A composite or array holding reg* values (fields, elements, nested) prints them as OIDs, as
+    // `reg_oid_text` does for a top-level one; the rest of its text is what its output function prints.
+    let call = || {
+        if container && type_contains_reg(oid) {
+            reg_aware_text(datum, oid, 0)
+        } else {
+            cstr_owned_pfree(pg_sys::OidOutputFunctionCall(typoutput, datum))
+        }
+    };
     let text = if container && type_contains_money(oid) {
         with_c_monetary(call)
     } else {
@@ -518,21 +526,26 @@ pub(crate) unsafe fn is_container_type(oid: pg_sys::Oid) -> bool {
         || pg_sys::get_element_type(base) != pg_sys::InvalidOid
 }
 
+type TypeCache = std::cell::RefCell<std::collections::HashMap<u32, bool>>;
+
 thread_local! {
-    static CONTAINS_MONEY: std::cell::RefCell<std::collections::HashMap<u32, bool>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static CONTAINS_MONEY: TypeCache = std::cell::RefCell::new(std::collections::HashMap::new());
+    static CONTAINS_REG: TypeCache = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Whether a value of type `oid` can hold a `money` value anywhere: the type itself, or (through
-/// domains) an array element, a range or multirange bound, or a composite field, recursively.
-/// `money` text follows `lc_monetary`, so such a value is stored and read under a fixed locale.
-/// Cached per backend.
-pub(crate) unsafe fn type_contains_money(oid: pg_sys::Oid) -> bool {
-    if let Some(cached) = CONTAINS_MONEY.with(|cache| cache.borrow().get(&oid.to_u32()).copied()) {
+/// Whether a value of type `oid` holds, anywhere (through domains, array elements, range or multirange
+/// bounds and composite fields, recursively), a base type for which `is_target` holds. Cached per
+/// backend in `cache`.
+unsafe fn type_contains(
+    cache: &'static std::thread::LocalKey<TypeCache>,
+    oid: pg_sys::Oid,
+    is_target: fn(u32) -> bool,
+) -> bool {
+    if let Some(cached) = cache.with(|cache| cache.borrow().get(&oid.to_u32()).copied()) {
         return cached;
     }
-    let found = contains_money_walk(oid, 0);
-    CONTAINS_MONEY.with(|cache| {
+    let found = contains_walk(oid, 0, is_target);
+    cache.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= 1024 {
             cache.clear();
@@ -542,13 +555,26 @@ pub(crate) unsafe fn type_contains_money(oid: pg_sys::Oid) -> bool {
     found
 }
 
-unsafe fn contains_money_walk(oid: pg_sys::Oid, depth: u32) -> bool {
+/// Whether a value of type `oid` can hold a `money` value anywhere: the type itself, or (through
+/// domains) an array element, a range or multirange bound, or a composite field, recursively.
+/// `money` text follows `lc_monetary`, so such a value is stored and read under a fixed locale.
+/// Cached per backend.
+pub(crate) unsafe fn type_contains_money(oid: pg_sys::Oid) -> bool {
+    // money (CASHOID)
+    type_contains(&CONTAINS_MONEY, oid, |base| base == 790)
+}
+
+/// Whether a value of type `oid` can hold a reg* value anywhere (see [`type_contains_money`]).
+unsafe fn type_contains_reg(oid: pg_sys::Oid) -> bool {
+    type_contains(&CONTAINS_REG, oid, |base| REG_TYPE_OIDS.contains(&base))
+}
+
+unsafe fn contains_walk(oid: pg_sys::Oid, depth: u32, is_target: fn(u32) -> bool) -> bool {
     if depth > 32 {
         return true; // unreasonably deep: assume yes, the safe answer
     }
     let base = pg_sys::getBaseType(oid);
-    if base.to_u32() == 790 {
-        // money (CASHOID)
+    if is_target(base.to_u32()) {
         return true;
     }
     match pg_sys::get_typtype(base) as u8 {
@@ -556,17 +582,194 @@ unsafe fn contains_money_walk(oid: pg_sys::Oid, depth: u32) -> bool {
             let tupdesc = pg_sys::lookup_rowtype_tupdesc(base, -1);
             let found = pgrx::PgTupleDesc::from_pg_unchecked(tupdesc)
                 .iter()
-                .any(|attribute| !attribute.is_dropped() && contains_money_walk(attribute.atttypid, depth + 1));
+                .any(|attribute| !attribute.is_dropped() && contains_walk(attribute.atttypid, depth + 1, is_target));
             pg_sys::DecrTupleDescRefCount(tupdesc);
             found
         }
-        b'r' => contains_money_walk(pg_sys::get_range_subtype(base), depth + 1),
-        b'm' => contains_money_walk(pg_sys::get_multirange_range(base), depth + 1),
+        b'r' => contains_walk(pg_sys::get_range_subtype(base), depth + 1, is_target),
+        b'm' => contains_walk(pg_sys::get_multirange_range(base), depth + 1, is_target),
         _ => {
             let element = pg_sys::get_element_type(base);
-            element != pg_sys::InvalidOid && contains_money_walk(element, depth + 1)
+            element != pg_sys::InvalidOid && contains_walk(element, depth + 1, is_target)
         }
     }
+}
+
+/// The text of `datum` (of type `oid`) with every reg* value inside it printed as its numeric OID:
+/// composites and arrays that can hold one are printed here, quoted exactly as `record_out` and
+/// `array_out` quote; any other value (a field or element without reg*, or a range or multirange,
+/// whose bounds are never reg* for the built-in types) by its own output function. Every reg* input
+/// function accepts a plain number, so the composite's and array's input read it back unchanged.
+unsafe fn reg_aware_text(datum: pg_sys::Datum, oid: pg_sys::Oid, depth: u32) -> Option<String> {
+    let base = pg_sys::getBaseType(oid);
+    if REG_TYPE_OIDS.contains(&base.to_u32()) {
+        return Some((datum.value() as u32).to_string());
+    }
+    if depth < 32 && type_contains_reg(base) {
+        if pg_sys::get_typtype(base) as u8 == b'c' {
+            return Some(composite_reg_text(datum, depth));
+        }
+        if pg_sys::get_element_type(base) != pg_sys::InvalidOid {
+            return Some(array_reg_text(datum, depth));
+        }
+    }
+    let mut typoutput = pg_sys::InvalidOid;
+    let mut typisvarlena = false;
+    pg_sys::getTypeOutputInfo(oid, &mut typoutput, &mut typisvarlena);
+    cstr_owned_pfree(pg_sys::OidOutputFunctionCall(typoutput, datum))
+}
+
+/// `record_out` of a composite datum, with its fields printed by [`reg_aware_text`].
+unsafe fn composite_reg_text(datum: pg_sys::Datum, depth: u32) -> String {
+    let header = pg_sys::pg_detoast_datum(datum.cast_mut_ptr::<pg_sys::varlena>())
+        .cast::<pg_sys::HeapTupleHeaderData>();
+    let type_id = (*header).t_choice.t_datum.datum_typeid;
+    let typmod = (*header).t_choice.t_datum.datum_typmod;
+    let tupdesc = pg_sys::lookup_rowtype_tupdesc(type_id, typmod);
+    let natts = usize::try_from((*tupdesc).natts).unwrap_or(0);
+    let mut tuple: pg_sys::HeapTupleData = std::mem::zeroed();
+    tuple.t_len = pg_sys::varsize_any(header.cast()) as u32;
+    tuple.t_data = header;
+    let mut values = vec![pg_sys::Datum::from(0_usize); natts];
+    let mut nulls = vec![false; natts];
+    pg_sys::heap_deform_tuple(&mut tuple, tupdesc, values.as_mut_ptr(), nulls.as_mut_ptr());
+    let mut out = String::from("(");
+    let mut first = true;
+    for (index, attribute) in pgrx::PgTupleDesc::from_pg_unchecked(tupdesc).iter().enumerate() {
+        if attribute.is_dropped() {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        if nulls[index] {
+            continue;
+        }
+        let text = reg_aware_text(values[index], attribute.atttypid, depth + 1).unwrap_or_default();
+        // record_out: quote an empty string and anything with a quote, backslash, parenthesis, comma
+        // or space; inside quotes, double the quotes and backslashes.
+        let quote = text.is_empty()
+            || text
+                .bytes()
+                .any(|b| matches!(b, b'"' | b'\\' | b'(' | b')' | b',') || b.is_ascii_whitespace() || b == 0x0b);
+        if quote {
+            out.push('"');
+        }
+        for ch in text.chars() {
+            if ch == '"' || ch == '\\' {
+                out.push(ch);
+            }
+            out.push(ch);
+        }
+        if quote {
+            out.push('"');
+        }
+    }
+    out.push(')');
+    pg_sys::DecrTupleDescRefCount(tupdesc);
+    out
+}
+
+/// `array_out` of an array datum, with its elements printed by [`reg_aware_text`]. Its elements are
+/// reg* values or composites (the only element types that can hold one), whose delimiter is `,`.
+unsafe fn array_reg_text(datum: pg_sys::Datum, depth: u32) -> String {
+    let array = pg_sys::pg_detoast_datum(datum.cast_mut_ptr::<pg_sys::varlena>()).cast::<pg_sys::ArrayType>();
+    let ndim = usize::try_from((*array).ndim).unwrap_or(0);
+    let element_type = (*array).elemtype;
+    // The dimensions, then the lower bounds, follow the fixed `ArrayType` header.
+    let dims_ptr = array
+        .cast::<u8>()
+        .add(std::mem::size_of::<pg_sys::ArrayType>())
+        .cast::<i32>();
+    let dims: Vec<i32> = (0..ndim).map(|d| dims_ptr.add(d).read_unaligned()).collect();
+    let lower: Vec<i32> = (0..ndim).map(|d| dims_ptr.add(ndim + d).read_unaligned()).collect();
+    if ndim == 0 || dims.iter().any(|&d| d <= 0) {
+        return "{}".to_string();
+    }
+    let (mut typlen, mut typbyval, mut typalign) = (0_i16, false, 0 as std::os::raw::c_char);
+    pg_sys::get_typlenbyvalalign(element_type, &mut typlen, &mut typbyval, &mut typalign);
+    let mut elements: *mut pg_sys::Datum = std::ptr::null_mut();
+    let mut nulls: *mut bool = std::ptr::null_mut();
+    let mut count = 0;
+    pg_sys::deconstruct_array(
+        array,
+        element_type,
+        i32::from(typlen),
+        typbyval,
+        typalign,
+        &mut elements,
+        &mut nulls,
+        &mut count,
+    );
+    let mut out = String::new();
+    if lower.iter().any(|&lb| lb != 1) {
+        for d in 0..ndim {
+            out.push_str(&format!("[{}:{}]", lower[d], lower[d] + dims[d] - 1));
+        }
+        out.push('=');
+    }
+    let mut next = 0_usize;
+    let total = usize::try_from(count).unwrap_or(0);
+    array_reg_level(&mut out, &dims, 0, &mut next, total, elements, nulls, element_type, depth);
+    if !elements.is_null() {
+        pg_sys::pfree(elements.cast());
+    }
+    if !nulls.is_null() {
+        pg_sys::pfree(nulls.cast());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn array_reg_level(
+    out: &mut String,
+    dims: &[i32],
+    level: usize,
+    next: &mut usize,
+    total: usize,
+    elements: *mut pg_sys::Datum,
+    nulls: *mut bool,
+    element_type: pg_sys::Oid,
+    depth: u32,
+) {
+    out.push('{');
+    for position in 0..dims[level] {
+        if position > 0 {
+            out.push(',');
+        }
+        if level + 1 < dims.len() {
+            array_reg_level(out, dims, level + 1, next, total, elements, nulls, element_type, depth);
+            continue;
+        }
+        let index = *next;
+        *next += 1;
+        if index >= total || *nulls.add(index) {
+            out.push_str("NULL");
+            continue;
+        }
+        let text = reg_aware_text(*elements.add(index), element_type, depth + 1).unwrap_or_default();
+        // array_out: quote an empty string, `NULL`, and anything with a quote, backslash, brace,
+        // delimiter or space; inside quotes, backslash-escape quotes and backslashes.
+        let quote = text.is_empty()
+            || text.eq_ignore_ascii_case("NULL")
+            || text
+                .bytes()
+                .any(|b| matches!(b, b'"' | b'\\' | b'{' | b'}' | b',') || b.is_ascii_whitespace() || b == 0x0b);
+        if quote {
+            out.push('"');
+        }
+        for ch in text.chars() {
+            if ch == '"' || ch == '\\' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        if quote {
+            out.push('"');
+        }
+    }
+    out.push('}');
 }
 
 /// Runs `f` with `lc_monetary = C`, restored afterwards (also on error, by transaction abort).
