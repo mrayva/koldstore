@@ -37,6 +37,9 @@ mod profile;
 pub(crate) mod qual;
 mod spi_query;
 mod tuple;
+mod write_sources;
+
+pub(crate) use write_sources::wrap_cold_read_sources;
 
 use cold::{cold_side_proven_empty, planned_cold_read_profile};
 use path_strategy::{

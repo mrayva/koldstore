@@ -1,0 +1,197 @@
+CREATE TABLE
+INSERT 0 100
+ALTER TABLE
+ wss_managed
+-------------
+ t
+(1 row)
+
+ wss_caught_up
+---------------
+ t
+(1 row)
+
+ wss_flushed
+-------------
+ t
+(1 row)
+
+ updated_3
+-----------
+ t
+(1 row)
+
+ deleted_4
+-----------
+ t
+(1 row)
+
+INSERT 0 1
+ wss_rows | wss_sum
+----------+---------
+      100 |    5444
+(1 row)
+
+CREATE TABLE
+INSERT 0 100
+ copied | copied_sum | copied_deleted
+--------+------------+----------------
+    100 |       5444 |              0
+(1 row)
+
+TRUNCATE TABLE
+INSERT 0 9
+ copied_filtered | copied_filtered_sum
+-----------------+---------------------
+               9 |                 348
+(1 row)
+
+CREATE FUNCTION
+ read_by_merge_scan | filter_pushed_down
+--------------------+--------------------
+ t                  | t
+(1 row)
+
+ update_source_by_merge_scan
+-----------------------------
+ t
+(1 row)
+
+TRUNCATE TABLE
+ cte_inserted
+--------------
+          100
+(1 row)
+
+TRUNCATE TABLE
+INSERT 0 100
+ inlined_cte_copied
+--------------------
+                100
+(1 row)
+
+UPDATE 100
+UPDATE 100
+ updated_from | updated_sum
+--------------+-------------
+          100 |        5444
+(1 row)
+
+INSERT 0 2
+DELETE 49
+ left_after_delete_using | lowest_left
+-------------------------+-------------
+                      53 |           4
+(1 row)
+
+DELETE 25
+ left_after_delete_in
+----------------------
+                   28
+(1 row)
+
+DELETE 26
+ left_after_delete_exists
+--------------------------
+ {4,500}
+(1 row)
+
+TRUNCATE TABLE
+MERGE 100
+ merged | merged_sum
+--------+------------
+    100 |       5444
+(1 row)
+
+UPDATE 9
+MERGE 9
+ merged_update_sum
+-------------------
+              5444
+(1 row)
+
+CREATE TABLE
+INSERT 0 2
+                doc
+------------------------------------
+ {"v": 2, "id": 2, "label": "l2"}
+ {"v": 300, "id": 3, "label": "l3"}
+(2 rows)
+
+CREATE TABLE
+ wss2_managed
+--------------
+ t
+(1 row)
+
+INSERT 0 100
+ managed_copy
+--------------
+          100
+(1 row)
+
+INSERT 0 99
+ after_self_insert
+-------------------
+               199
+(1 row)
+
+DELETE 99
+TRUNCATE TABLE
+SET
+psql:<PATH>: ERROR:  KoldMergeScan cold stream setup failed: cold reads are disabled by koldstore.cold_reads
+RESET
+ copied_with_cold_reads_off
+----------------------------
+                          0
+(1 row)
+
+ALTER TABLE
+CREATE ROLE
+GRANT
+GRANT
+GRANT
+CREATE POLICY
+TRUNCATE TABLE
+SET
+INSERT 0 19
+ copied_under_policy | highest_under_policy
+---------------------+----------------------
+                  19 |                   20
+(1 row)
+
+psql:<PATH>: ERROR:  permission denied for table wss
+RESET
+CREATE TABLE
+CREATE TABLE
+INSERT 0 30
+ partition_managed
+-------------------
+ t
+(1 row)
+
+ wssp_caught_up
+----------------
+ t
+(1 row)
+
+ partition_flushed
+-------------------
+ t
+(1 row)
+
+TRUNCATE TABLE
+INSERT 0 30
+ copied_through_parent
+-----------------------
+                    30
+(1 row)
+
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP TABLE
+REVOKE
+DROP ROLE
+DROP FUNCTION

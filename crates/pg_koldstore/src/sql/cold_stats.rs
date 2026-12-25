@@ -167,9 +167,8 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     // The sample: an ordinary merged read, so cold rows superseded by newer versions or deleted
     // are not counted, run as the extension owner, so row-level security hides nothing (ANALYZE
     // samples every row too) and ordinary roles cannot read the statistics table (pg_stats only
-    // shows tables the viewer may select from). CREATE TABLE AS rather than INSERT ... SELECT:
-    // the merge scan only plans managed tables read by SELECT statements, so an INSERT's source
-    // would be read hot-only. Column types, typmods and collations follow the columns read.
+    // shows tables the viewer may select from). CREATE TABLE AS takes the column types, typmods
+    // and collations from the columns read.
     let sample_filter = if fraction >= 1.0 {
         String::new()
     } else {

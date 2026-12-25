@@ -79,6 +79,10 @@ unsafe extern "C-unwind" fn planner(
             None
         };
         let lock_probes = if crate::guc::hydrate_on_write() { build_lock_probes(parse) } else { Vec::new() };
+        // After the probes, which deparse the statement as written: managed tables a data-modifying
+        // statement only reads become sub-queries planned through the merge scan, so their cold
+        // rows are read too (`merge_scan::pg::write_sources`).
+        crate::merge_scan::pg::wrap_cold_read_sources(parse);
         let planned = match PREVIOUS_PLANNER_HOOK {
             Some(previous) => previous(parse, query_string, cursor_options, bound_params),
             None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),

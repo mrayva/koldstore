@@ -52,6 +52,19 @@ PostgreSQL operation keeps its normal semantics across both tiers.
 - `wait_for_async_mirror()` fences commits up to a captured WAL boundary. Call
   it before acquiring a fixed `REPEATABLE READ` or `SERIALIZABLE` snapshot; it
   cannot advance an existing snapshot or decode the caller's uncommitted work.
+- A managed table a data-modifying statement only *reads* -- the source of
+  `INSERT ... SELECT`, the `FROM` of an `UPDATE`, the `USING` of a `DELETE` or
+  `MERGE`, an `IN (SELECT ...)` / `EXISTS` sub-select, a CTE inlined into the
+  statement -- is read hot + cold. Until 2026-12-25 it was read hot-only, without an
+  error: `INSERT INTO archive SELECT * FROM managed` copied no cold rows, and an
+  `UPDATE ... FROM managed` skipped the rows whose match was cold
+  (`tests/sql/write_statement_sources.sql`). Such a source is planned as a sub-query
+  of its own: conditions on it still prune cold segments when they are leakproof
+  (comparisons of integers, text, dates and the like), but it cannot be the inner
+  side of a parameterized nested loop, so a large source joined on a few keys is read
+  in full (or as far as its own conditions prune it) and hashed. A re-check after a
+  concurrent update of the target row (`READ COMMITTED`) uses the source row the
+  statement read, as PostgreSQL does for a sub-query.
 - A plain `UPDATE`, `DELETE` or `MERGE` only sees the hot heap, so it can never
   change a row that exists only in cold storage
   ([#122](https://github.com/kalamdb/koldstore/issues/122)). Instead of silently
