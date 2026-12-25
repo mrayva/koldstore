@@ -1,8 +1,10 @@
 -- A merged read over cold segments whose key ranges overlap keeps every key it has seen, so an
 -- older version in another segment can be masked. That set used to live in memory only (with a
 -- fail-closed cap, default 1M keys). It now holds 128-bit key fingerprints and spills to temporary
--- files past work_mem x hash_mem_multiplier, bounded by temp_file_limit; EXPLAIN ANALYZE reports
--- "Seen Keys Spilled". The default cap is now 0 (none).
+-- files past work_mem x hash_mem_multiplier, bounded by koldstore.max_merge_seen_key_spill (default
+-- 10GB) and temp_file_limit; EXPLAIN ANALYZE reports "Seen Keys Spilled". The default key cap is now
+-- 0 (none). The files go to temp_tablespaces like PostgreSQL's own, and are counted in the
+-- database's temporary-file statistics (and logged per log_temp_files).
 --
 -- The flush order column n is a scrambled permutation of the key, so every segment spans almost the
 -- whole key range. Oracle: an unmanaged copy of the table.
@@ -55,6 +57,7 @@ SELECT count(*) >= 20 AS many_segments FROM koldstore.cold_segments
  WHERE table_oid = 'sqlreg.sp'::regclass AND status = 'active';
 
 SHOW koldstore.max_merge_seen_keys;
+SHOW koldstore.max_merge_seen_key_spill;
 
 -- Ample memory: nothing spills.
 SET work_mem = '64MB';
@@ -81,10 +84,41 @@ SELECT sqlreg.sp_explain($$SELECT v.i, (SELECT count(*) FROM sqlreg.sp t WHERE t
 -- The spill files are unlinked when created: nothing is left in pgsql_tmp.
 SELECT count(*) AS leftover_files FROM pg_ls_dir('base/pgsql_tmp', true, false) f WHERE f LIKE '%koldstore_seen%';
 
--- temp_file_limit bounds the spill files.
+-- Spill files count in the database's temporary-file statistics.
+CREATE TEMP TABLE sp_stats AS
+  SELECT temp_files, temp_bytes FROM pg_stat_database WHERE datname = current_database();
+SELECT count(*) > 0 AS scanned FROM sqlreg.sp;
+SELECT pg_stat_force_next_flush();
+SELECT pg_stat_clear_snapshot();
+SELECT d.temp_files > s.temp_files AS temp_files_counted, d.temp_bytes - s.temp_bytes >= 16 * 1024 AS temp_bytes_counted
+  FROM pg_stat_database d, sp_stats s WHERE d.datname = current_database();
+
+-- The tighter of koldstore.max_merge_seen_key_spill and temp_file_limit bounds the spill files,
+-- and the error names it.
+SET koldstore.max_merge_seen_key_spill = '100kB';
+SELECT count(*) FROM sqlreg.sp;
+SET temp_file_limit = '80kB';
+SELECT count(*) FROM sqlreg.sp;
+RESET temp_file_limit;
+SET koldstore.max_merge_seen_key_spill = -1;
 SET temp_file_limit = '100kB';
 SELECT count(*) FROM sqlreg.sp;
 RESET temp_file_limit;
+SELECT count(*) AS rows_without_spill_cap FROM sqlreg.sp;
+RESET koldstore.max_merge_seen_key_spill;
+
+-- With temp_tablespaces set, the files go to that tablespace's pgsql_tmp (created on first use).
+SET allow_in_place_tablespaces = on;
+CREATE TABLESPACE sp_temp_space LOCATION '';
+RESET allow_in_place_tablespaces;
+SELECT (pg_stat_file(format('pg_tblspc/%s', (SELECT oid FROM pg_tablespace WHERE spcname = 'sp_temp_space')))).isdir AS tablespace_dir;
+SET temp_tablespaces = sp_temp_space;
+SELECT count(*) AS rows_via_temp_tablespace FROM sqlreg.sp;
+SELECT count(*) AS temp_dirs FROM pg_ls_dir(format('pg_tblspc/%s', (SELECT oid FROM pg_tablespace WHERE spcname = 'sp_temp_space'))) v,
+  LATERAL pg_ls_dir(format('pg_tblspc/%s/%s', (SELECT oid FROM pg_tablespace WHERE spcname = 'sp_temp_space'), v)) d
+ WHERE d = 'pgsql_tmp';
+SELECT count(*) AS leftover_files FROM pg_ls_tmpdir((SELECT oid FROM pg_tablespace WHERE spcname = 'sp_temp_space'));
+RESET temp_tablespaces;
 
 -- The cap still applies when set.
 SET koldstore.max_merge_seen_keys = 5000;
@@ -94,5 +128,6 @@ RESET work_mem;
 RESET hash_mem_multiplier;
 
 SELECT koldstore.unmanage_table('sqlreg.sp'::regclass) IS NOT NULL AS unmanaged;
-DROP TABLE sqlreg.sp, sqlreg.sp_ctl;
+DROP TABLE sqlreg.sp, sqlreg.sp_ctl, sp_stats;
+DROP TABLESPACE sp_temp_space;
 DROP FUNCTION sqlreg.sp_digest(regclass), sqlreg.sp_explain(text, text);

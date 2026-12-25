@@ -11,6 +11,9 @@ pub const DEFAULT_MAX_OPEN_PARQUET_READERS: i32 = 32;
 /// temporary files past `work_mem` x `hash_mem_multiplier`, so a large scan no longer
 /// needs the cap to keep backend memory bounded; set one to fail such scans instead.
 pub const DEFAULT_MAX_MERGE_SEEN_KEYS: i32 = 0;
+/// Default cap on one merge scan's seen-key spill files, in kB (10 GB). `-1` leaves only
+/// `temp_file_limit`.
+pub const DEFAULT_MAX_MERGE_SEEN_KEY_SPILL_KB: i32 = 10 * 1024 * 1024;
 /// Default ObjectStore / Parquet operation timeout (30 seconds).
 pub const DEFAULT_OBJECT_STORE_TIMEOUT_MS: i32 = 30_000;
 /// Default extension log level.
@@ -24,6 +27,10 @@ pub const MAX_CONCURRENCY_LIMIT: i32 = 1024;
 pub const MIN_MAX_MERGE_SEEN_KEYS: i32 = 0;
 /// Hard cap for `koldstore.max_merge_seen_keys`.
 pub const MAX_MAX_MERGE_SEEN_KEYS: i32 = 100_000_000;
+/// Minimum seen-key spill cap (`-1` = no koldstore cap).
+pub const MIN_MAX_MERGE_SEEN_KEY_SPILL_KB: i32 = -1;
+/// Hard cap for `koldstore.max_merge_seen_key_spill` (the GUC's own kB range).
+pub const MAX_MAX_MERGE_SEEN_KEY_SPILL_KB: i32 = i32::MAX;
 /// Minimum object-store timeout (`0` = disabled).
 pub const MIN_OBJECT_STORE_TIMEOUT_MS: i32 = 0;
 /// Hard cap for `koldstore.object_store_timeout_ms` (10 minutes).
@@ -33,6 +40,7 @@ pub const MAX_OBJECT_STORE_TIMEOUT_MS: i32 = 600_000;
 pub const COLD_READS_GUC: &str = "koldstore.cold_reads";
 pub const MAX_OPEN_PARQUET_READERS_GUC: &str = "koldstore.max_open_parquet_readers";
 pub const MAX_MERGE_SEEN_KEYS_GUC: &str = "koldstore.max_merge_seen_keys";
+pub const MAX_MERGE_SEEN_KEY_SPILL_GUC: &str = "koldstore.max_merge_seen_key_spill";
 /// Wall-clock budget for one ObjectStore / Parquet segment operation.
 pub const OBJECT_STORE_TIMEOUT_MS_GUC: &str = "koldstore.object_store_timeout_ms";
 pub const LOG_LEVEL_GUC: &str = "koldstore.log_level";

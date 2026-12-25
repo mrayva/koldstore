@@ -659,24 +659,68 @@ fn seen_key_limit_error(error: koldstore_merge::SeenKeyError) -> String {
 /// cluster's `base/pgsql_tmp`, named like PostgreSQL's own temporary files so a restart after a
 /// crash removes any leftover, and bounded by `temp_file_limit`.
 fn seen_key_spill() -> Option<koldstore_merge::SeenSpill> {
-    // SAFETY: plain reads of backend globals, set before any query runs.
-    let (data_dir, pid, memory_bytes, temp_file_limit_kb) = unsafe {
+    // SAFETY: reads of backend globals set before any query runs, and the temp-tablespace lookup
+    // PostgreSQL's own temporary files use (this runs inside a transaction, in the executor).
+    let (data_dir, pid, memory_bytes, temp_file_limit_kb, tablespace_dir) = unsafe {
         if pgrx::pg_sys::DataDir.is_null() {
             return None;
         }
+        // Like OpenTemporaryFile(): the next of temp_tablespaces, else the database's tablespace.
+        pgrx::pg_sys::PrepareTempTablespaces();
+        let mut tablespace = pgrx::pg_sys::GetNextTempTableSpace();
+        if tablespace == pgrx::pg_sys::InvalidOid {
+            tablespace = if pgrx::pg_sys::MyDatabaseTableSpace != pgrx::pg_sys::InvalidOid {
+                pgrx::pg_sys::MyDatabaseTableSpace
+            } else {
+                pgrx::pg_sys::Oid::from(pgrx::pg_sys::DEFAULTTABLESPACE_OID)
+            };
+        }
+        let mut path = [0 as std::ffi::c_char; pgrx::pg_sys::MAXPGPATH as usize];
+        pgrx::pg_sys::TempTablespacePath(path.as_mut_ptr(), tablespace);
         (
             std::ffi::CStr::from_ptr(pgrx::pg_sys::DataDir).to_string_lossy().into_owned(),
             pgrx::pg_sys::MyProcPid,
             pgrx::pg_sys::get_hash_memory_limit(),
             pgrx::pg_sys::temp_file_limit,
+            std::ffi::CStr::from_ptr(path.as_ptr()).to_string_lossy().into_owned(),
         )
     };
+    // The tighter of temp_file_limit and koldstore.max_merge_seen_key_spill.
+    let limits = [
+        (u64::try_from(temp_file_limit_kb).ok(), "temp_file_limit"),
+        (
+            crate::guc::max_merge_seen_key_spill_kb(),
+            crate::settings::MAX_MERGE_SEEN_KEY_SPILL_GUC,
+        ),
+    ];
+    let (max_disk_bytes, limit_setting) = limits
+        .into_iter()
+        .filter_map(|(kb, name)| kb.map(|kb| (kb.saturating_mul(1024), name)))
+        .min_by_key(|(bytes, _)| *bytes)
+        .map_or((None, "temp_file_limit"), |(bytes, name)| (Some(bytes), name));
     Some(koldstore_merge::SeenSpill {
-        dir: std::path::Path::new(&data_dir).join("base").join("pgsql_tmp"),
+        // A relative path (base/pgsql_tmp, pg_tblspc/...) is relative to the data directory.
+        dir: std::path::Path::new(&data_dir).join(tablespace_dir),
         file_prefix: format!("pgsql_tmp{pid}.koldstore_seen"),
         memory_bytes,
-        max_disk_bytes: u64::try_from(temp_file_limit_kb).ok().map(|kb| kb * 1024),
+        max_disk_bytes,
+        limit_setting: limit_setting.to_string(),
+        on_file_closed: Some(std::sync::Arc::new(report_seen_key_spill_file)),
     })
+}
+
+/// Reports a closed seen-key spill file the way PostgreSQL reports its own temporary files
+/// (ReportTemporaryFileUsage): in the database's temp-file statistics, and in the log when it is
+/// at least log_temp_files kB.
+fn report_seen_key_spill_file(path: &str, bytes: u64) {
+    // SAFETY: the merge scan runs on the backend thread; these only bump counters and read a GUC.
+    let log_temp_files_kb = unsafe {
+        pgrx::pg_sys::pgstat_report_tempfile(bytes as usize);
+        pgrx::pg_sys::log_temp_files
+    };
+    if log_temp_files_kb >= 0 && bytes / 1024 >= log_temp_files_kb as u64 {
+        pgrx::log!("temporary file: path \"{path}\", size {bytes}");
+    }
 }
 
 fn hot_row_as_resolved(row: koldstore_common::HotRow) -> ResolvedRow {

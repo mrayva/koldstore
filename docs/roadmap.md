@@ -127,7 +127,8 @@ than embedding large values in row storage.
   spillable exact winner state and broader planner pushdown. Cold payloads
   stream by non-overlapping sequence-range groups, and mixed-scan hot JSON is
   paged in SPI batches instead of being retained for the full scan. The exact
-  PK seen-set remains in RAM (compact, payload-free) until spill lands. See
+  PK seen-set holds 128-bit fingerprints and spills to temporary files past
+  `work_mem` x `hash_mem_multiplier` (since 2026-12-24). See
   [performance](performance.md).
 
 Built-in row-limit auto-flush scheduling is available via ephemeral maintenance

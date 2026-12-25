@@ -19,6 +19,9 @@ static MAX_OPEN_PARQUET_READERS: GucSetting<i32> =
 static MAX_MERGE_SEEN_KEYS: GucSetting<i32> =
     GucSetting::<i32>::new(settings::DEFAULT_MAX_MERGE_SEEN_KEYS);
 #[cfg(feature = "pg")]
+static MAX_MERGE_SEEN_KEY_SPILL: GucSetting<i32> =
+    GucSetting::<i32>::new(settings::DEFAULT_MAX_MERGE_SEEN_KEY_SPILL_KB);
+#[cfg(feature = "pg")]
 static OBJECT_STORE_TIMEOUT_MS: GucSetting<i32> =
     GucSetting::<i32>::new(settings::DEFAULT_OBJECT_STORE_TIMEOUT_MS);
 #[cfg(feature = "pg")]
@@ -173,6 +176,16 @@ pub fn define_gucs() {
         settings::MAX_MAX_MERGE_SEEN_KEYS,
         GucContext::Userset,
         flags,
+    );
+    GucRegistry::define_int_guc(
+        c"koldstore.max_merge_seen_key_spill",
+        c"Maximum temporary-file space one KoldMergeScan's seen-key set may use.",
+        c"The seen-key set spills to temporary files past work_mem x hash_mem_multiplier; a scan that would need more than this fails. temp_file_limit, when set, applies too. -1 removes this cap.",
+        &MAX_MERGE_SEEN_KEY_SPILL,
+        settings::MIN_MAX_MERGE_SEEN_KEY_SPILL_KB,
+        settings::MAX_MAX_MERGE_SEEN_KEY_SPILL_KB,
+        GucContext::Userset,
+        flags | GucFlags::UNIT_KB,
     );
     GucRegistry::define_int_guc(
         c"koldstore.object_store_timeout_ms",
@@ -779,7 +792,12 @@ pub const fn definitions() -> &'static [GucDefinition] {
         GucDefinition {
             name: settings::MAX_MERGE_SEEN_KEYS_GUC,
             internal: false,
-            default_value: "1000000",
+            default_value: "0",
+        },
+        GucDefinition {
+            name: settings::MAX_MERGE_SEEN_KEY_SPILL_GUC,
+            internal: false,
+            default_value: "10GB",
         },
         GucDefinition {
             name: settings::OBJECT_STORE_TIMEOUT_MS_GUC,
@@ -1379,6 +1397,20 @@ pub fn max_merge_seen_keys() -> i32 {
     #[cfg(not(feature = "pg"))]
     {
         settings::DEFAULT_MAX_MERGE_SEEN_KEYS
+    }
+}
+
+/// Cap on one merge scan's seen-key spill files in kB (`None` = no koldstore cap).
+#[must_use]
+pub fn max_merge_seen_key_spill_kb() -> Option<u64> {
+    #[cfg(feature = "pg")]
+    {
+        u64::try_from(MAX_MERGE_SEEN_KEY_SPILL.get()).ok()
+    }
+
+    #[cfg(not(feature = "pg"))]
+    {
+        u64::try_from(settings::DEFAULT_MAX_MERGE_SEEN_KEY_SPILL_KB).ok()
     }
 }
 

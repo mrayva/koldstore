@@ -29,7 +29,12 @@ fn guc_definitions_include_public_and_internal_settings() {
         .iter()
         .any(|guc| guc.name == "koldstore.max_merge_seen_keys"
             && !guc.internal
-            && guc.default_value == "1000000"));
+            && guc.default_value == "0"));
+    assert!(gucs
+        .iter()
+        .any(|guc| guc.name == "koldstore.max_merge_seen_key_spill"
+            && !guc.internal
+            && guc.default_value == "10GB"));
     assert!(gucs
         .iter()
         .any(|guc| guc.name == "koldstore.object_store_timeout_ms"

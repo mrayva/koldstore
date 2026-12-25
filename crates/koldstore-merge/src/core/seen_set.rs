@@ -21,6 +21,7 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Approximate memory per fingerprint in the in-memory set (16-byte value, control byte, load
 /// factor).
@@ -35,8 +36,12 @@ const BLOOM_HASHES: u64 = 7;
 
 static SPILL_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Called with a spill file's name and size when the set closes it (the file was unlinked at
+/// creation, so this is when its space is freed).
+pub type SpillFileClosed = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 /// Where and when the seen-key set spills to disk.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SeenSpill {
     /// Directory for the temporary files (created when missing).
     pub dir: PathBuf,
@@ -46,6 +51,23 @@ pub struct SeenSpill {
     pub memory_bytes: usize,
     /// Fail once the live runs would hold more than this many bytes (`None` = no limit).
     pub max_disk_bytes: Option<u64>,
+    /// The setting that sets `max_disk_bytes`, named in the error when it is reached.
+    pub limit_setting: String,
+    /// Reports each closed file (temporary-file statistics and logging).
+    pub on_file_closed: Option<SpillFileClosed>,
+}
+
+impl std::fmt::Debug for SeenSpill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeenSpill")
+            .field("dir", &self.dir)
+            .field("file_prefix", &self.file_prefix)
+            .field("memory_bytes", &self.memory_bytes)
+            .field("max_disk_bytes", &self.max_disk_bytes)
+            .field("limit_setting", &self.limit_setting)
+            .field("on_file_closed", &self.on_file_closed.is_some())
+            .finish()
+    }
 }
 
 /// Hasher for fingerprints, which are already uniformly random.
@@ -107,13 +129,29 @@ impl Bloom {
 }
 
 /// One sorted run of fingerprints in an (already unlinked) temporary file.
-#[derive(Debug)]
 struct Run {
     file: File,
+    /// Path the file had before it was unlinked.
+    path: String,
+    on_closed: Option<SpillFileClosed>,
     keys: usize,
     /// First fingerprint of each block.
     fences: Vec<u128>,
     bloom: Bloom,
+}
+
+impl std::fmt::Debug for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Run").field("path", &self.path).field("keys", &self.keys).finish()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(on_closed) = &self.on_closed {
+            on_closed(&self.path, self.bytes());
+        }
+    }
 }
 
 impl Run {
@@ -196,6 +234,8 @@ impl RunReader<'_> {
 /// Writes ascending fingerprints into a new run.
 struct RunWriter {
     file: File,
+    path: String,
+    on_closed: Option<SpillFileClosed>,
     writer: BufWriter<File>,
     keys: usize,
     fences: Vec<u128>,
@@ -221,6 +261,8 @@ impl RunWriter {
         let writer = BufWriter::with_capacity(64 * BLOCK_BYTES, file.try_clone()?);
         Ok(Self {
             file,
+            path: path.to_string_lossy().into_owned(),
+            on_closed: spill.on_file_closed.clone(),
             writer,
             keys: 0,
             fences: Vec::with_capacity(expected_keys.div_ceil(KEYS_PER_BLOCK)),
@@ -243,6 +285,8 @@ impl RunWriter {
         drop(self.writer);
         Ok(Run {
             file: self.file,
+            path: self.path,
+            on_closed: self.on_closed,
             keys: self.keys,
             fences: self.fences,
             bloom: self.bloom,
@@ -418,7 +462,8 @@ impl SeenSet {
         let live = self.runs.iter().map(Run::bytes).sum::<u64>();
         if live + additional > limit {
             return Err(io::Error::other(format!(
-                "seen-key spill files would exceed temp_file_limit ({} kB)",
+                "seen-key spill files would exceed {} ({} kB)",
+                spill.limit_setting,
                 limit / 1024
             )));
         }
@@ -436,6 +481,8 @@ mod tests {
             file_prefix: "seen-test".to_string(),
             memory_bytes: memory_keys * MEM_BYTES_PER_KEY,
             max_disk_bytes: None,
+            limit_setting: "test_limit".to_string(),
+            on_file_closed: None,
         }
     }
 
@@ -517,7 +564,43 @@ mod tests {
                 break;
             }
         }
-        assert!(failed.unwrap().contains("temp_file_limit"));
+        assert!(failed.unwrap().contains("test_limit (39 kB)"));
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_closed_file_is_reported_once_with_its_size() {
+        use std::sync::Mutex;
+        let dir = scratch_dir("reported");
+        let closed = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        let mut config = spill(1024, &dir);
+        let sink = Arc::clone(&closed);
+        config.on_file_closed = Some(Arc::new(move |path: &str, bytes: u64| {
+            sink.lock().unwrap().push((path.to_string(), bytes));
+        }));
+        let mut set = SeenSet::default();
+        set.set_spill(Some(config));
+        for key in 0..20_000u64 {
+            let fingerprint = set.fingerprint(&key);
+            set.insert_new(fingerprint).unwrap();
+        }
+        let live_bytes = set.runs.iter().map(Run::bytes).sum::<u64>();
+        let live_paths = set.runs.iter().map(|run| run.path.clone()).collect::<Vec<_>>();
+        // Runs merged away so far were reported when they closed; the live ones were not yet.
+        let merged = closed.lock().unwrap().clone();
+        assert!(!merged.is_empty());
+        assert!(merged.iter().all(|(path, bytes)| *bytes > 0
+            && path.contains("seen-test")
+            && !live_paths.contains(path)));
+        drop(set);
+        let all = closed.lock().unwrap().clone();
+        assert_eq!(all.len(), merged.len() + live_paths.len());
+        let reported_live = all[merged.len()..].iter().map(|(_, bytes)| bytes).sum::<u64>();
+        assert_eq!(reported_live, live_bytes);
+        let mut paths = all.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), all.len(), "a file was reported twice");
         std::fs::remove_dir(&dir).unwrap();
     }
 

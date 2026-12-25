@@ -391,6 +391,8 @@ fn spilling_resolver_matches_in_memory_resolution() {
         file_prefix: "seen".to_string(),
         memory_bytes: 1024 * 20,
         max_disk_bytes: None,
+        limit_setting: "temp_file_limit".to_string(),
+        on_file_closed: None,
     };
     let run = |mut resolver: NewestFirstWinnerResolver| {
         let mut out = Vec::new();

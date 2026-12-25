@@ -76,7 +76,7 @@ by the total number of rows moved cold.
 | SPI mirror page | ≤ **4096** decoded rows | Per page |
 | Arrow row group | **1024** rows (writer default) | After each row group flush |
 | Async apply staging | ≤ **8192** rows per batch | Per batch |
-| Merge-scan seen-key set | 128-bit fingerprints, ~20 bytes per key in memory up to `work_mem` x `hash_mem_multiplier`, then spilled to sorted runs in `base/pgsql_tmp` (16 bytes per key on disk, plus ~1.3 bytes per spilled key of in-memory Bloom filter and block index), bounded by `temp_file_limit`; EXPLAIN ANALYZE shows `Seen Keys Spilled` (since 2026-12-24; before, every key was held in memory up to `koldstore.max_merge_seen_keys`, default 1M, now default 0, no cap); none for cold keys when the scan reads one segment or the segments' key ranges are disjoint; for a single integer primary key on an unscoped table, none for hot keys outside the cold key range | Per scan (fail-closed when exceeded) |
+| Merge-scan seen-key set | 128-bit fingerprints, ~20 bytes per key in memory up to `work_mem` x `hash_mem_multiplier`, then spilled to sorted runs in the temporary-file directory (`temp_tablespaces`, else `base/pgsql_tmp`; 16 bytes per key on disk, plus ~1.3 bytes per spilled key of in-memory Bloom filter and block index), bounded by `koldstore.max_merge_seen_key_spill` (default 10GB) and `temp_file_limit`, counted in `pg_stat_database.temp_files`/`temp_bytes` and logged per `log_temp_files`; EXPLAIN ANALYZE shows `Seen Keys Spilled` (since 2026-12-24; before, every key was held in memory up to `koldstore.max_merge_seen_keys`, default 1M, now default 0, no cap); none for cold keys when the scan reads one segment or the segments' key ranges are disjoint; for a single integer primary key on an unscoped table, none for hot keys outside the cold key range | Per scan (fail-closed when exceeded) |
 
 Docker/`ps` RSS that looks like “~200 MiB and not freeing” after a flush workload
 is usually **`shared_buffers` still mapped**, plus a small private anon heap —
@@ -127,7 +127,7 @@ throughput demos, **not** recommended defaults for low-RAM hosts.
 5. Lower **`shared_buffers`** on tiny demo containers (for example 32–64 MB);
    otherwise idle Docker RSS stays ~150–250 MiB even with a quiet extension.
 6. The merge seen-key set spills to disk past **`work_mem`** x **`hash_mem_multiplier`**,
-   so lower `work_mem` to bound it on small RAM (and `temp_file_limit` to bound its files);
+   so lower `work_mem` to bound it on small RAM (and `koldstore.max_merge_seen_key_spill` or `temp_file_limit` to bound its files);
    set **`koldstore.max_merge_seen_keys`** to make very large scans fail instead. Lower **`koldstore.max_open_parquet_readers`** (for example 4–8) if cold
    scans compete with flush.
 7. Prefer narrower hot columns; wide `text`/`jsonb` inflates each SPI page and
