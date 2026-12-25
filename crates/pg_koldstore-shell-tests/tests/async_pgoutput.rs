@@ -113,10 +113,22 @@ fn rejects_truncated_and_unknown_messages() {
 
 #[test]
 fn handles_truncate_origin_type_and_message_tags() {
-    for tag in *b"TYM" {
+    // Type and logical-decoding messages are skipped.
+    for tag in *b"YM" {
         let message = decode_message(&[tag]).unwrap();
         assert_eq!(message, PgOutputMessage::Ignored { tag });
     }
+
+    // Truncate is decoded (TRUNCATE of managed tables): relation count, options, relation ids.
+    let mut truncate = vec![b'T'];
+    truncate.extend_from_slice(&1_i32.to_be_bytes());
+    truncate.push(0);
+    truncate.extend_from_slice(&42_u32.to_be_bytes());
+    assert_eq!(
+        decode_message(&truncate),
+        Ok(PgOutputMessage::Truncate { relation_ids: vec![42] })
+    );
+    assert!(decode_message(&[b'T']).is_err());
 
     let mut origin = vec![b'O'];
     origin.extend_from_slice(&100_u64.to_be_bytes());

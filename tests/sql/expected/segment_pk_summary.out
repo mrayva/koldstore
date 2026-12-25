@@ -7,6 +7,11 @@ INSERT 0 1200
  t
 (1 row)
 
+ sps_caught_up
+---------------
+ t
+(1 row)
+
  sps_flushed
 -------------
  t
@@ -14,36 +19,66 @@ INSERT 0 1200
 
 SET
 UPDATE 3
+ round1_caught_up
+------------------
+ t
+(1 row)
+
  round1
 --------
  t
 (1 row)
 
 UPDATE 3
+ round2_caught_up
+------------------
+ t
+(1 row)
+
  round2
 --------
  t
 (1 row)
 
 UPDATE 3
+ round3_caught_up
+------------------
+ t
+(1 row)
+
  round3
 --------
  t
 (1 row)
 
 UPDATE 3
+ round4_caught_up
+------------------
+ t
+(1 row)
+
  round4
 --------
  t
 (1 row)
 
 UPDATE 3
+ round5_caught_up
+------------------
+ t
+(1 row)
+
  round5
 --------
  t
 (1 row)
 
 UPDATE 3
+ round6_caught_up
+------------------
+ t
+(1 row)
+
  round6
 --------
  t
@@ -81,7 +116,7 @@ RESET
 (1 row)
 
 BEGIN
-UPDATE 7
+UPDATE 8
  no_summary_prunes_less
 ------------------------
  t

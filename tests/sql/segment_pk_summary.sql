@@ -49,22 +49,31 @@ SELECT koldstore.manage_table(
   table_name => 'sqlreg.sps'::regclass, storage => 'sqlreg_fs', hot_row_limit => 5,
   min_flush_rows => 1, max_rows_per_file => 1000, migration_order_by => 'id', auto_flush => false
 ) IS NOT NULL AS sps_managed;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS sps_caught_up;
 SELECT sqlreg.flush_table('sqlreg.sps'::regclass) IS NOT NULL AS sps_flushed;
 
 -- Churn: hydrate a few scattered keys, then flush them back, six times. Each round adds a tiny
--- segment whose keys span the whole range, so its min/max cannot rule it out.
+-- segment whose keys span the whole range, so its min/max cannot rule it out. An inline flush does
+-- not drain the async mirror itself, so each round waits for it first: otherwise an update still in
+-- flight is left for a later round, and the round writes no segment.
 SET koldstore.hydrate_on_write = on;
 UPDATE sqlreg.sps SET v = v + 1 WHERE id IN (3, 590, 1177);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round1_caught_up;
 SELECT sqlreg.flush_table('sqlreg.sps'::regclass) IS NOT NULL AS round1;
 UPDATE sqlreg.sps SET v = v + 1 WHERE id IN (41, 700, 1100);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round2_caught_up;
 SELECT sqlreg.flush_table('sqlreg.sps'::regclass) IS NOT NULL AS round2;
 UPDATE sqlreg.sps SET v = v + 1 WHERE id IN (88, 512, 1199);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round3_caught_up;
 SELECT sqlreg.flush_table('sqlreg.sps'::regclass) IS NOT NULL AS round3;
 UPDATE sqlreg.sps SET v = v + 1 WHERE id IN (150, 640, 930);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round4_caught_up;
 SELECT sqlreg.flush_table('sqlreg.sps'::regclass) IS NOT NULL AS round4;
 UPDATE sqlreg.sps SET v = v + 1 WHERE id IN (222, 480, 1050);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round5_caught_up;
 SELECT sqlreg.flush_table('sqlreg.sps'::regclass) IS NOT NULL AS round5;
 UPDATE sqlreg.sps SET v = v + 1 WHERE id IN (333, 777, 1001);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round6_caught_up;
 SELECT sqlreg.flush_table('sqlreg.sps'::regclass) IS NOT NULL AS round6;
 RESET koldstore.hydrate_on_write;
 
