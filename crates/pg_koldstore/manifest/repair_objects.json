@@ -17,37 +17,6 @@
             "foreign_keys": [
             ]
         },
-        "table_prefix_pins": {
-            "create": "CREATE TABLE koldstore.table_prefix_pins (table_oid oid NOT NULL, prefix text NOT NULL)",
-            "indexes": [
-            ],
-            "constraints": [
-                "ALTER TABLE koldstore.table_prefix_pins ADD CONSTRAINT table_prefix_pins_pkey PRIMARY KEY (table_oid)"
-            ],
-            "foreign_keys": [
-            ]
-        },
-        "reinserted_keys": {
-            "create": "CREATE TABLE koldstore.reinserted_keys (table_oid oid NOT NULL, key jsonb NOT NULL)",
-            "indexes": [
-            ],
-            "constraints": [
-                "ALTER TABLE koldstore.reinserted_keys ADD CONSTRAINT reinserted_keys_pkey PRIMARY KEY (table_oid, key)"
-            ],
-            "foreign_keys": [
-            ]
-        },
-        "pending_cold_masks": {
-            "create": "CREATE TABLE koldstore.pending_cold_masks (table_oid oid NOT NULL, key jsonb NOT NULL, source_xid bigint NOT NULL, seq_bound bigint NOT NULL)",
-            "indexes": [
-                "CREATE INDEX pending_cold_masks_table_idx ON koldstore.pending_cold_masks USING btree (table_oid)",
-                "CREATE INDEX pending_cold_masks_xid_idx ON koldstore.pending_cold_masks USING btree (source_xid)"
-            ],
-            "constraints": [
-            ],
-            "foreign_keys": [
-            ]
-        },
         "backups": {
             "create": "CREATE TABLE koldstore.backups (name text NOT NULL, taken_at timestamp with time zone DEFAULT now() NOT NULL, registered_at timestamp with time zone DEFAULT now() NOT NULL)",
             "indexes": [
@@ -135,6 +104,16 @@
             "foreign_keys": [
             ]
         },
+        "reinserted_keys": {
+            "create": "CREATE TABLE koldstore.reinserted_keys (table_oid oid NOT NULL, key jsonb NOT NULL)",
+            "indexes": [
+            ],
+            "constraints": [
+                "ALTER TABLE koldstore.reinserted_keys ADD CONSTRAINT reinserted_keys_pkey PRIMARY KEY (table_oid, key)"
+            ],
+            "foreign_keys": [
+            ]
+        },
         "spock_reconciled": {
             "create": "CREATE TABLE koldstore.spock_reconciled (item_key text NOT NULL, status text NOT NULL, detail text, reconciled_at timestamp with time zone DEFAULT now() NOT NULL)",
             "indexes": [
@@ -142,6 +121,16 @@
             "constraints": [
                 "ALTER TABLE koldstore.spock_reconciled ADD CONSTRAINT spock_reconciled_pkey PRIMARY KEY (item_key)",
                 "ALTER TABLE koldstore.spock_reconciled ADD CONSTRAINT spock_reconciled_status_check CHECK ((status = ANY (ARRAY['replayed'::text, 'skipped'::text, 'failed'::text])))"
+            ],
+            "foreign_keys": [
+            ]
+        },
+        "table_prefix_pins": {
+            "create": "CREATE TABLE koldstore.table_prefix_pins (table_oid oid NOT NULL, prefix text NOT NULL)",
+            "indexes": [
+            ],
+            "constraints": [
+                "ALTER TABLE koldstore.table_prefix_pins ADD CONSTRAINT table_prefix_pins_pkey PRIMARY KEY (table_oid)"
             ],
             "foreign_keys": [
             ]
@@ -171,6 +160,17 @@
             ],
             "foreign_keys": [
                 "ALTER TABLE koldstore.cold_segment_index ADD CONSTRAINT cold_segment_index_segment_id_fkey FOREIGN KEY (segment_id) REFERENCES koldstore.cold_segments(segment_id) ON DELETE CASCADE"
+            ]
+        },
+        "pending_cold_masks": {
+            "create": "CREATE TABLE koldstore.pending_cold_masks (table_oid oid NOT NULL, key jsonb NOT NULL, source_xid bigint NOT NULL, seq_bound bigint NOT NULL)",
+            "indexes": [
+                "CREATE INDEX pending_cold_masks_table_idx ON koldstore.pending_cold_masks USING btree (table_oid)",
+                "CREATE INDEX pending_cold_masks_xid_idx ON koldstore.pending_cold_masks USING btree (source_xid)"
+            ],
+            "constraints": [
+            ],
+            "foreign_keys": [
             ]
         },
         "partition_templates": {
@@ -295,54 +295,6 @@
             "unsupported": false,
             "needs_default": false
         },
-        "column table_prefix_pins.table_oid oid not null": {
-            "add": "ALTER TABLE koldstore.table_prefix_pins ADD COLUMN table_oid oid",
-            "table": "table_prefix_pins",
-            "unsupported": false,
-            "needs_default": true
-        },
-        "column table_prefix_pins.prefix text not null": {
-            "add": "ALTER TABLE koldstore.table_prefix_pins ADD COLUMN prefix text",
-            "table": "table_prefix_pins",
-            "unsupported": false,
-            "needs_default": true
-        },
-        "column pending_cold_masks.table_oid oid not null": {
-            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN table_oid oid",
-            "table": "pending_cold_masks",
-            "unsupported": false,
-            "needs_default": true
-        },
-        "column pending_cold_masks.key jsonb not null": {
-            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN key jsonb",
-            "table": "pending_cold_masks",
-            "unsupported": false,
-            "needs_default": true
-        },
-        "column pending_cold_masks.source_xid bigint not null": {
-            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN source_xid bigint",
-            "table": "pending_cold_masks",
-            "unsupported": false,
-            "needs_default": true
-        },
-        "column pending_cold_masks.seq_bound bigint not null": {
-            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN seq_bound bigint",
-            "table": "pending_cold_masks",
-            "unsupported": false,
-            "needs_default": true
-        },
-        "column reinserted_keys.table_oid oid not null": {
-            "add": "ALTER TABLE koldstore.reinserted_keys ADD COLUMN table_oid oid",
-            "table": "reinserted_keys",
-            "unsupported": false,
-            "needs_default": true
-        },
-        "column reinserted_keys.key jsonb not null": {
-            "add": "ALTER TABLE koldstore.reinserted_keys ADD COLUMN key jsonb",
-            "table": "reinserted_keys",
-            "unsupported": false,
-            "needs_default": true
-        },
         "column backups.name text not null": {
             "add": "ALTER TABLE koldstore.backups ADD COLUMN name text",
             "table": "backups",
@@ -351,12 +303,6 @@
         },
         "column cold_segments.pass_id uuid": {
             "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN pass_id uuid",
-            "table": "cold_segments",
-            "unsupported": false,
-            "needs_default": false
-        },
-        "column cold_segments.retired_generation bigint": {
-            "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN retired_generation bigint",
             "table": "cold_segments",
             "unsupported": false,
             "needs_default": false
@@ -481,12 +427,6 @@
             "unsupported": false,
             "needs_default": false
         },
-        "column manifest.history_floor_seq bigint not null": {
-            "add": "ALTER TABLE koldstore.manifest ADD COLUMN history_floor_seq bigint DEFAULT 0 NOT NULL",
-            "table": "manifest",
-            "unsupported": false,
-            "needs_default": false
-        },
         "column manifest.max_seq bigint not null": {
             "add": "ALTER TABLE koldstore.manifest ADD COLUMN max_seq bigint DEFAULT 0 NOT NULL",
             "table": "manifest",
@@ -550,6 +490,12 @@
         "column cold_segments.status text not null": {
             "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN status text",
             "table": "cold_segments",
+            "unsupported": false,
+            "needs_default": true
+        },
+        "column reinserted_keys.key jsonb not null": {
+            "add": "ALTER TABLE koldstore.reinserted_keys ADD COLUMN key jsonb",
+            "table": "reinserted_keys",
             "unsupported": false,
             "needs_default": true
         },
@@ -649,6 +595,12 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column pending_cold_masks.key jsonb not null": {
+            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN key jsonb",
+            "table": "pending_cold_masks",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column spock_reconciled.status text not null": {
             "add": "ALTER TABLE koldstore.spock_reconciled ADD COLUMN status text",
             "table": "spock_reconciled",
@@ -679,6 +631,12 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column reinserted_keys.table_oid oid not null": {
+            "add": "ALTER TABLE koldstore.reinserted_keys ADD COLUMN table_oid oid",
+            "table": "reinserted_keys",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column schemas.indexed_columns jsonb not null": {
             "add": "ALTER TABLE koldstore.schemas ADD COLUMN indexed_columns jsonb DEFAULT '[]'::jsonb NOT NULL",
             "table": "schemas",
@@ -697,11 +655,23 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column table_prefix_pins.prefix text not null": {
+            "add": "ALTER TABLE koldstore.table_prefix_pins ADD COLUMN prefix text",
+            "table": "table_prefix_pins",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column cold_segments.byte_size bigint not null": {
             "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN byte_size bigint",
             "table": "cold_segments",
             "unsupported": false,
             "needs_default": true
+        },
+        "column cold_segments.retired_generation bigint": {
+            "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN retired_generation bigint",
+            "table": "cold_segments",
+            "unsupported": false,
+            "needs_default": false
         },
         "column cold_segments.row_count bigint not null": {
             "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN row_count bigint",
@@ -775,6 +745,12 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column table_prefix_pins.table_oid oid not null": {
+            "add": "ALTER TABLE koldstore.table_prefix_pins ADD COLUMN table_oid oid",
+            "table": "table_prefix_pins",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column cold_segment_index.table_oid oid not null": {
             "add": "ALTER TABLE koldstore.cold_segment_index ADD COLUMN table_oid oid",
             "table": "cold_segment_index",
@@ -793,9 +769,21 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column pending_cold_masks.table_oid oid not null": {
+            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN table_oid oid",
+            "table": "pending_cold_masks",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column cold_segment_index.scope_key text not null": {
             "add": "ALTER TABLE koldstore.cold_segment_index ADD COLUMN scope_key text DEFAULT ''::text NOT NULL",
             "table": "cold_segment_index",
+            "unsupported": false,
+            "needs_default": false
+        },
+        "column manifest.history_floor_seq bigint not null": {
+            "add": "ALTER TABLE koldstore.manifest ADD COLUMN history_floor_seq bigint DEFAULT 0 NOT NULL",
+            "table": "manifest",
             "unsupported": false,
             "needs_default": false
         },
@@ -841,6 +829,12 @@
             "unsupported": false,
             "needs_default": true
         },
+        "column pending_cold_masks.seq_bound bigint not null": {
+            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN seq_bound bigint",
+            "table": "pending_cold_masks",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column table_cancel_requests.table_oid oid not null": {
             "add": "ALTER TABLE koldstore.table_cancel_requests ADD COLUMN table_oid oid",
             "table": "table_cancel_requests",
@@ -858,6 +852,12 @@
             "table": "partition_templates",
             "unsupported": false,
             "needs_default": false
+        },
+        "column pending_cold_masks.source_xid bigint not null": {
+            "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN source_xid bigint",
+            "table": "pending_cold_masks",
+            "unsupported": false,
+            "needs_default": true
         },
         "column async_mirror_state.applied_lsn pg_lsn not null": {
             "add": "ALTER TABLE koldstore.async_mirror_state ADD COLUMN applied_lsn pg_lsn",
@@ -1149,6 +1149,12 @@
             "create": "CREATE OR REPLACE FUNCTION public.koldstore_version()\n RETURNS text\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$koldstore_version_wrapper$function$\n",
             "revoke_public": false
         },
+        "function metrics() returns text security definer [metrics_pg_wrapper]": {
+            "add": "koldstore.metrics()",
+            "name": "metrics",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.metrics()\n RETURNS text\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$metrics_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function spock_tuple_object(tup jsonb) returns jsonb [sql:32488385049f]": {
             "add": "koldstore.spock_tuple_object(tup jsonb)",
             "name": "spock_tuple_object",
@@ -1197,6 +1203,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.internal_attach_insert_guards()\n RETURNS bigint\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$internal_attach_insert_guards_wrapper$function$\n",
             "revoke_public": false
         },
+        "function purge_where(table_name regclass, predicate text) returns jsonb [purge_where_pg_wrapper]": {
+            "add": "koldstore.purge_where(table_name regclass, predicate text)",
+            "name": "purge_where",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.purge_where(table_name regclass, predicate text)\n RETURNS jsonb\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$purge_where_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function table_status(table_name regclass) returns jsonb security definer [table_status_pg_wrapper]": {
             "add": "koldstore.table_status(table_name regclass)",
             "name": "table_status",
@@ -1215,23 +1227,11 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.unregister_backup(name text)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$unregister_backup_pg_wrapper$function$\n",
             "revoke_public": false
         },
-        "function export_table_metadata(table_name regclass) returns jsonb security definer [export_table_metadata_pg_wrapper]": {
-            "add": "koldstore.export_table_metadata(table_name regclass)",
-            "name": "export_table_metadata",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.export_table_metadata(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$export_table_metadata_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function import_table_metadata(table_name regclass, metadata jsonb) returns bigint security definer [import_table_metadata_pg_wrapper]": {
-            "add": "koldstore.import_table_metadata(table_name regclass, metadata jsonb)",
-            "name": "import_table_metadata",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.import_table_metadata(table_name regclass, metadata jsonb)\n RETURNS bigint\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$import_table_metadata_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
         "function internal_ensure_manifest_row(p_table_oid oid) returns void security definer [sql:456fd88ef614]": {
             "add": "koldstore.internal_ensure_manifest_row(p_table_oid oid)",
             "name": "internal_ensure_manifest_row",
             "create": "CREATE OR REPLACE FUNCTION koldstore.internal_ensure_manifest_row(p_table_oid oid)\n RETURNS void\n LANGUAGE sql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'koldstore'\nAS $function$\n  INSERT INTO koldstore.manifest (\n    table_oid,\n    scope_key,\n    sync_state\n  )\n  VALUES (p_table_oid, '', 'pending_write')\n  ON CONFLICT (table_oid, scope_key) DO NOTHING;\n$function$\n",
-            "revoke_public": false
+            "revoke_public": true
         },
         "function hydrate_pk(table_name regclass, pk jsonb) returns jsonb security definer [hydrate_pk_pg_wrapper]": {
             "add": "koldstore.hydrate_pk(table_name regclass, pk jsonb)",
@@ -1239,10 +1239,46 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.hydrate_pk(table_name regclass, pk jsonb)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$hydrate_pk_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function sync_from_leader(table_name regclass) returns jsonb security definer [sync_from_leader_pg_wrapper]": {
+            "add": "koldstore.sync_from_leader(table_name regclass)",
+            "name": "sync_from_leader",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.sync_from_leader(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$sync_from_leader_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function cancel_table_jobs(table_name regclass) returns bigint security definer [cancel_table_jobs_pg_wrapper]": {
             "add": "koldstore.cancel_table_jobs(table_name regclass)",
             "name": "cancel_table_jobs",
             "create": "CREATE OR REPLACE FUNCTION koldstore.cancel_table_jobs(table_name regclass)\n RETURNS bigint\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$cancel_table_jobs_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function rebuild_table(table_name regclass, ddl text) returns uuid security definer [rebuild_table_pg_wrapper]": {
+            "add": "koldstore.rebuild_table(table_name regclass, ddl text)",
+            "name": "rebuild_table",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.rebuild_table(table_name regclass, ddl text)\n RETURNS uuid\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$rebuild_table_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function prune_follower_hot(table_name regclass) returns jsonb security definer [prune_follower_hot_pg_wrapper]": {
+            "add": "koldstore.prune_follower_hot(table_name regclass)",
+            "name": "prune_follower_hot",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.prune_follower_hot(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$prune_follower_hot_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function renew_leader_lease(table_name regclass) returns jsonb security definer [renew_leader_lease_pg_wrapper]": {
+            "add": "koldstore.renew_leader_lease(table_name regclass)",
+            "name": "renew_leader_lease",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.renew_leader_lease(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$renew_leader_lease_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function leader_lease_status(table_name regclass) returns jsonb security definer [leader_lease_status_pg_wrapper]": {
+            "add": "koldstore.leader_lease_status(table_name regclass)",
+            "name": "leader_lease_status",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.leader_lease_status(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$leader_lease_status_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function prepare_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [prepare_dump_pg_wrapper]": {
+            "add": "koldstore.prepare_dump(tables text[])",
+            "name": "prepare_dump",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.prepare_dump(tables text[] DEFAULT NULL::text[])\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$prepare_dump_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function internal_run_flush_scheduler_tick() returns boolean security definer [run_flush_scheduler_tick_pg_wrapper]": {
@@ -1255,6 +1291,30 @@
             "add": "koldstore.purge_old_jobs(batch_limit integer)",
             "name": "purge_old_jobs",
             "create": "CREATE OR REPLACE FUNCTION koldstore.purge_old_jobs(batch_limit integer DEFAULT 100)\n RETURNS bigint\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$purge_old_jobs_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function export_table_metadata(table_name regclass) returns jsonb security definer [export_table_metadata_pg_wrapper]": {
+            "add": "koldstore.export_table_metadata(table_name regclass)",
+            "name": "export_table_metadata",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.export_table_metadata(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$export_table_metadata_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function publish_for_followers(table_name regclass) returns jsonb security definer [publish_for_followers_pg_wrapper]": {
+            "add": "koldstore.publish_for_followers(table_name regclass)",
+            "name": "publish_for_followers",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.publish_for_followers(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$publish_for_followers_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function release_leader_lease(table_name regclass) returns boolean security definer [release_leader_lease_pg_wrapper]": {
+            "add": "koldstore.release_leader_lease(table_name regclass)",
+            "name": "release_leader_lease",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.release_leader_lease(table_name regclass)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$release_leader_lease_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function publish_leader_catalog(table_name regclass) returns jsonb security definer [publish_leader_catalog_pg_wrapper]": {
+            "add": "koldstore.publish_leader_catalog(table_name regclass)",
+            "name": "publish_leader_catalog",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.publish_leader_catalog(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$publish_leader_catalog_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function reconcile_spock_conflicts(max_items integer DEFAULT 200) returns jsonb security definer [plpgsql:8ec024afd2c8]": {
@@ -1275,6 +1335,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.spock_replay_operation(rel regclass, op text, new_obj jsonb, old_obj jsonb)\n RETURNS text\n LANGUAGE plpgsql\n SET search_path TO 'pg_catalog', 'koldstore'\nAS $function$\nDECLARE\n  managed boolean := EXISTS (SELECT 1 FROM koldstore.schemas s WHERE s.table_oid = rel::oid AND s.active);\n  key_obj jsonb := koldstore.spock_pk_object(rel, coalesce(old_obj, new_obj));\n  patch jsonb;\n  n bigint;\n  outcome jsonb;\nBEGIN\n  IF op = 'INSERT' THEN\n    EXECUTE format('INSERT INTO %s SELECT * FROM jsonb_populate_record(NULL::%s, $1) ON CONFLICT DO NOTHING', rel, rel)\n      USING new_obj;\n    GET DIAGNOSTICS n = ROW_COUNT;\n    RETURN CASE WHEN n > 0 THEN 'applied' ELSE 'skipped' END;\n  ELSIF op = 'UPDATE' THEN\n    patch := new_obj - ARRAY(SELECT jsonb_object_keys(koldstore.spock_pk_object(rel, new_obj)));\n    IF patch = '{}'::jsonb THEN RETURN 'skipped'; END IF;\n    IF managed THEN\n      outcome := koldstore.update_row(rel, key_obj, patch);\n      RETURN CASE WHEN (outcome ->> 'updated')::boolean THEN 'applied' ELSE 'skipped' END;\n    END IF;\n    EXECUTE format('UPDATE %s t SET %s FROM jsonb_populate_record(NULL::%s, $1) r WHERE %s', rel,\n      (SELECT string_agg(format('%I = r.%I', k, k), ', ') FROM jsonb_object_keys(patch) k), rel,\n      (SELECT string_agg(format('t.%I = r.%I', k, k), ' AND ') FROM jsonb_object_keys(key_obj) k))\n      USING new_obj;\n    GET DIAGNOSTICS n = ROW_COUNT;\n    RETURN CASE WHEN n > 0 THEN 'applied' ELSE 'skipped' END;\n  ELSIF op = 'DELETE' THEN\n    IF managed THEN\n      outcome := koldstore.delete_row(rel, key_obj);\n      RETURN CASE WHEN (outcome ->> 'deleted')::boolean THEN 'applied' ELSE 'skipped' END;\n    END IF;\n    EXECUTE format('DELETE FROM %s t USING jsonb_populate_record(NULL::%s, $1) r WHERE %s', rel, rel,\n      (SELECT string_agg(format('t.%I = r.%I', k, k), ' AND ') FROM jsonb_object_keys(key_obj) k))\n      USING key_obj;\n    GET DIAGNOSTICS n = ROW_COUNT;\n    RETURN CASE WHEN n > 0 THEN 'applied' ELSE 'skipped' END;\n  END IF;\n  RETURN 'skipped';\nEND\n$function$\n",
             "revoke_public": false
         },
+        "function clear_table_statistics(table_name regclass) returns boolean security definer [clear_table_statistics_pg_wrapper]": {
+            "add": "koldstore.clear_table_statistics(table_name regclass)",
+            "name": "clear_table_statistics",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.clear_table_statistics(table_name regclass)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$clear_table_statistics_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function restore_from_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [restore_from_dump_pg_wrapper]": {
             "add": "koldstore.restore_from_dump(tables text[])",
             "name": "restore_from_dump",
@@ -1293,28 +1359,16 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.flush_table(table_name regclass, force boolean DEFAULT false)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$flush_table_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function set_table_leader(table_name regclass, enabled boolean) returns boolean security definer [set_table_leader_pg_wrapper]": {
+            "add": "koldstore.set_table_leader(table_name regclass, enabled boolean)",
+            "name": "set_table_leader",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.set_table_leader(table_name regclass, enabled boolean)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$set_table_leader_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function _cold_insert_guard_check(table_oid oid, \"row\" jsonb, table_name text) returns void [cold_insert_guard_check_pg_wrapper]": {
             "add": "koldstore._cold_insert_guard_check(table_oid oid, \"row\" jsonb, table_name text)",
             "name": "_cold_insert_guard_check",
             "create": "CREATE OR REPLACE FUNCTION koldstore._cold_insert_guard_check(table_oid oid, \"row\" jsonb, table_name text)\n RETURNS void\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$cold_insert_guard_check_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function _cold_fk_parent_guard_check(child_oid oid, parent_oid oid, fk_cols jsonb, ref_cols jsonb, old_row jsonb, new_row jsonb, constraint_name text) returns void [cold_fk_parent_guard_check_pg_wrapper]": {
-            "add": "koldstore._cold_fk_parent_guard_check(child_oid oid, parent_oid oid, fk_cols jsonb, ref_cols jsonb, old_row jsonb, new_row jsonb, constraint_name text)",
-            "name": "_cold_fk_parent_guard_check",
-            "create": "CREATE OR REPLACE FUNCTION koldstore._cold_fk_parent_guard_check(child_oid oid, parent_oid oid, fk_cols jsonb, ref_cols jsonb, old_row jsonb, new_row jsonb, constraint_name text)\n RETURNS void\n LANGUAGE c\nAS '$libdir/koldstore', $function$cold_fk_parent_guard_check_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function _cold_fk_child_hydrate(parent_oid oid, fk_cols jsonb, ref_cols jsonb, new_row jsonb) returns void [cold_fk_child_hydrate_pg_wrapper]": {
-            "add": "koldstore._cold_fk_child_hydrate(parent_oid oid, fk_cols jsonb, ref_cols jsonb, new_row jsonb)",
-            "name": "_cold_fk_child_hydrate",
-            "create": "CREATE OR REPLACE FUNCTION koldstore._cold_fk_child_hydrate(parent_oid oid, fk_cols jsonb, ref_cols jsonb, new_row jsonb)\n RETURNS void\n LANGUAGE c\nAS '$libdir/koldstore', $function$cold_fk_child_hydrate_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function _cold_unique_guard_check(table_oid oid, new_row jsonb, old_row jsonb, specs jsonb, table_name text) returns void [cold_unique_guard_check_pg_wrapper]": {
-            "add": "koldstore._cold_unique_guard_check(table_oid oid, new_row jsonb, old_row jsonb, specs jsonb, table_name text)",
-            "name": "_cold_unique_guard_check",
-            "create": "CREATE OR REPLACE FUNCTION koldstore._cold_unique_guard_check(table_oid oid, new_row jsonb, old_row jsonb, specs jsonb, table_name text)\n RETURNS void\n LANGUAGE c\nAS '$libdir/koldstore', $function$cold_unique_guard_check_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function backup_manifest(table_name regclass DEFAULT NULL::regclass) returns jsonb security definer [backup_manifest_pg_wrapper]": {
@@ -1323,10 +1377,28 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.backup_manifest(table_name regclass DEFAULT NULL::regclass)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$backup_manifest_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function sync_table_metadata(table_name regclass, metadata jsonb) returns jsonb security definer [sync_table_metadata_pg_wrapper]": {
+            "add": "koldstore.sync_table_metadata(table_name regclass, metadata jsonb)",
+            "name": "sync_table_metadata",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.sync_table_metadata(table_name regclass, metadata jsonb)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$sync_table_metadata_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function set_table_follower(table_name regclass, enabled boolean) returns boolean security definer [set_table_follower_pg_wrapper]": {
+            "add": "koldstore.set_table_follower(table_name regclass, enabled boolean)",
+            "name": "set_table_follower",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.set_table_follower(table_name regclass, enabled boolean)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$set_table_follower_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function alter_storage_credentials(name text, credentials jsonb) returns void security definer [alter_storage_credentials_pg_wrapper]": {
             "add": "koldstore.alter_storage_credentials(name text, credentials jsonb)",
             "name": "alter_storage_credentials",
             "create": "CREATE OR REPLACE FUNCTION koldstore.alter_storage_credentials(name text, credentials jsonb)\n RETURNS void\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$alter_storage_credentials_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function import_table_metadata(table_name regclass, metadata jsonb) returns bigint security definer [import_table_metadata_pg_wrapper]": {
+            "add": "koldstore.import_table_metadata(table_name regclass, metadata jsonb)",
+            "name": "import_table_metadata",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.import_table_metadata(table_name regclass, metadata jsonb)\n RETURNS bigint\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$import_table_metadata_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function set_table_auto_flush(table_name regclass, enabled boolean) returns boolean security definer [set_table_auto_flush_pg_wrapper]": {
@@ -1347,100 +1419,10 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.sync_sql_objects(dry_run boolean DEFAULT true, drop_unexpected boolean DEFAULT false)\n RETURNS jsonb\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$sync_sql_objects_pg_wrapper$function$\n",
             "revoke_public": false
         },
-        "function sync_table_metadata(table_name regclass, metadata jsonb) returns jsonb security definer [sync_table_metadata_pg_wrapper]": {
-            "add": "koldstore.sync_table_metadata(table_name regclass, metadata jsonb)",
-            "name": "sync_table_metadata",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.sync_table_metadata(table_name regclass, metadata jsonb)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$sync_table_metadata_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function publish_for_followers(table_name regclass) returns jsonb security definer [publish_for_followers_pg_wrapper]": {
-            "add": "koldstore.publish_for_followers(table_name regclass)",
-            "name": "publish_for_followers",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.publish_for_followers(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$publish_for_followers_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function publish_leader_catalog(table_name regclass) returns jsonb security definer [publish_leader_catalog_pg_wrapper]": {
-            "add": "koldstore.publish_leader_catalog(table_name regclass)",
-            "name": "publish_leader_catalog",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.publish_leader_catalog(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$publish_leader_catalog_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function set_table_follower(table_name regclass, enabled boolean) returns boolean security definer [set_table_follower_pg_wrapper]": {
-            "add": "koldstore.set_table_follower(table_name regclass, enabled boolean)",
-            "name": "set_table_follower",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.set_table_follower(table_name regclass, enabled boolean)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$set_table_follower_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function set_table_leader(table_name regclass, enabled boolean) returns boolean security definer [set_table_leader_pg_wrapper]": {
-            "add": "koldstore.set_table_leader(table_name regclass, enabled boolean)",
-            "name": "set_table_leader",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.set_table_leader(table_name regclass, enabled boolean)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$set_table_leader_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function prune_follower_hot(table_name regclass) returns jsonb security definer [prune_follower_hot_pg_wrapper]": {
-            "add": "koldstore.prune_follower_hot(table_name regclass)",
-            "name": "prune_follower_hot",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.prune_follower_hot(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$prune_follower_hot_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function acquire_leader_lease(table_name regclass, ttl_seconds integer DEFAULT 30) returns jsonb security definer [acquire_leader_lease_pg_wrapper]": {
-            "add": "koldstore.acquire_leader_lease(table_name regclass, ttl_seconds integer)",
-            "name": "acquire_leader_lease",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.acquire_leader_lease(table_name regclass, ttl_seconds integer DEFAULT 30)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$acquire_leader_lease_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function leader_lease_status(table_name regclass) returns jsonb security definer [leader_lease_status_pg_wrapper]": {
-            "add": "koldstore.leader_lease_status(table_name regclass)",
-            "name": "leader_lease_status",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.leader_lease_status(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$leader_lease_status_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function prepare_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [prepare_dump_pg_wrapper]": {
-            "add": "koldstore.prepare_dump(tables text[])",
-            "name": "prepare_dump",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.prepare_dump(tables text[] DEFAULT NULL::text[])\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$prepare_dump_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function release_leader_lease(table_name regclass) returns boolean security definer [release_leader_lease_pg_wrapper]": {
-            "add": "koldstore.release_leader_lease(table_name regclass)",
-            "name": "release_leader_lease",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.release_leader_lease(table_name regclass)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$release_leader_lease_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function renew_leader_lease(table_name regclass) returns jsonb security definer [renew_leader_lease_pg_wrapper]": {
-            "add": "koldstore.renew_leader_lease(table_name regclass)",
-            "name": "renew_leader_lease",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.renew_leader_lease(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$renew_leader_lease_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function wait_for_publication(table_name regclass, publication bigint, timeout_ms integer DEFAULT 10000) returns jsonb security definer [wait_for_publication_pg_wrapper]": {
-            "add": "koldstore.wait_for_publication(table_name regclass, publication bigint, timeout_ms integer)",
-            "name": "wait_for_publication",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.wait_for_publication(table_name regclass, publication bigint, timeout_ms integer DEFAULT 10000)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$wait_for_publication_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function wait_for_replication(table_name regclass, lsn text, timeout_ms integer DEFAULT 10000, spock_node_id text DEFAULT NULL::text) returns jsonb security definer [wait_for_replication_pg_wrapper]": {
-            "add": "koldstore.wait_for_replication(table_name regclass, lsn text, timeout_ms integer, spock_node_id text)",
-            "name": "wait_for_replication",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.wait_for_replication(table_name regclass, lsn text, timeout_ms integer DEFAULT 10000, spock_node_id text DEFAULT NULL::text)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$wait_for_replication_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function sync_from_leader(table_name regclass) returns jsonb security definer [sync_from_leader_pg_wrapper]": {
-            "add": "koldstore.sync_from_leader(table_name regclass)",
-            "name": "sync_from_leader",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.sync_from_leader(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$sync_from_leader_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
         "function delete_row(table_name regclass, pk jsonb, lookup_cold boolean DEFAULT true) returns jsonb security definer [delete_row_pg_wrapper]": {
             "add": "koldstore.delete_row(table_name regclass, pk jsonb, lookup_cold boolean)",
             "name": "delete_row",
             "create": "CREATE OR REPLACE FUNCTION koldstore.delete_row(table_name regclass, pk jsonb, lookup_cold boolean DEFAULT true)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$delete_row_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function purge_where(table_name regclass, predicate text) returns jsonb [purge_where_pg_wrapper]": {
-            "add": "koldstore.purge_where(table_name regclass, predicate text)",
-            "name": "purge_where",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.purge_where(table_name regclass, predicate text)\n RETURNS jsonb\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$purge_where_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function recover_segments(table_name regclass, dry_run boolean DEFAULT false) returns bigint security definer [recover_segments_pg_wrapper]": {
@@ -1449,10 +1431,22 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.recover_segments(table_name regclass, dry_run boolean DEFAULT false)\n RETURNS bigint\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$recover_segments_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function _cold_fk_child_hydrate(parent_oid oid, fk_cols jsonb, ref_cols jsonb, new_row jsonb) returns void [cold_fk_child_hydrate_pg_wrapper]": {
+            "add": "koldstore._cold_fk_child_hydrate(parent_oid oid, fk_cols jsonb, ref_cols jsonb, new_row jsonb)",
+            "name": "_cold_fk_child_hydrate",
+            "create": "CREATE OR REPLACE FUNCTION koldstore._cold_fk_child_hydrate(parent_oid oid, fk_cols jsonb, ref_cols jsonb, new_row jsonb)\n RETURNS void\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$cold_fk_child_hydrate_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function internal_set_async_mirror_ensure_paused(paused boolean) returns boolean security definer [set_async_mirror_ensure_paused_pg_wrapper]": {
             "add": "koldstore.internal_set_async_mirror_ensure_paused(paused boolean)",
             "name": "internal_set_async_mirror_ensure_paused",
             "create": "CREATE OR REPLACE FUNCTION koldstore.internal_set_async_mirror_ensure_paused(paused boolean)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$set_async_mirror_ensure_paused_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function analyze_table(table_name regclass, sample_rows integer DEFAULT NULL::integer) returns jsonb security definer [analyze_table_pg_wrapper]": {
+            "add": "koldstore.analyze_table(table_name regclass, sample_rows integer)",
+            "name": "analyze_table",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.analyze_table(table_name regclass, sample_rows integer DEFAULT NULL::integer)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$analyze_table_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function set_partition_auto_manage(table_name regclass, enabled boolean) returns boolean security definer [set_partition_auto_manage_pg_wrapper]": {
@@ -1465,13 +1459,19 @@
             "add": "koldstore.internal_bump_row_counts(p_table_oid oid, p_hot_delta bigint, p_mirror_delta bigint)",
             "name": "internal_bump_row_counts",
             "create": "CREATE OR REPLACE FUNCTION koldstore.internal_bump_row_counts(p_table_oid oid, p_hot_delta bigint, p_mirror_delta bigint)\n RETURNS void\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'koldstore'\nAS $function$\nBEGIN\n  -- Used by commit-time counter flush and maintenance paths. DML capture triggers should call\n  -- koldstore.internal_record_row_count_delta instead (in-memory, no per-row manifest IO).\n  -- After a successful flush (`in_sync`), subsequent DML dirties the catalog sync_state to\n  -- `pending_write` so operators and flush eligibility see hot changes.\n  PERFORM koldstore.internal_ensure_manifest_row(p_table_oid);\n  UPDATE koldstore.manifest\n  SET\n    hot_row_count = GREATEST(0, hot_row_count + p_hot_delta),\n    mirror_row_count = GREATEST(0, mirror_row_count + p_mirror_delta),\n    sync_state = CASE\n      WHEN sync_state = 'in_sync' THEN 'pending_write'\n      ELSE sync_state\n    END,\n    updated_at = now()\n  WHERE table_oid = p_table_oid\n    AND scope_key = '';\nEND;\n$function$\n",
+            "revoke_public": true
+        },
+        "function acquire_leader_lease(table_name regclass, ttl_seconds integer DEFAULT 30) returns jsonb security definer [acquire_leader_lease_pg_wrapper]": {
+            "add": "koldstore.acquire_leader_lease(table_name regclass, ttl_seconds integer)",
+            "name": "acquire_leader_lease",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.acquire_leader_lease(table_name regclass, ttl_seconds integer DEFAULT 30)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$acquire_leader_lease_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function internal_refresh_row_counts(p_table_oid oid, p_hot_rows bigint, p_mirror_rows bigint) returns void security definer [plpgsql:2a7409791ece]": {
             "add": "koldstore.internal_refresh_row_counts(p_table_oid oid, p_hot_rows bigint, p_mirror_rows bigint)",
             "name": "internal_refresh_row_counts",
             "create": "CREATE OR REPLACE FUNCTION koldstore.internal_refresh_row_counts(p_table_oid oid, p_hot_rows bigint, p_mirror_rows bigint)\n RETURNS void\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'koldstore'\nAS $function$\nBEGIN\n  PERFORM koldstore.internal_ensure_manifest_row(p_table_oid);\n  UPDATE koldstore.manifest\n  SET\n    hot_row_count = GREATEST(0, p_hot_rows),\n    mirror_row_count = GREATEST(0, p_mirror_rows),\n    updated_at = now()\n  WHERE table_oid = p_table_oid\n    AND scope_key = '';\nEND;\n$function$\n",
-            "revoke_public": false
+            "revoke_public": true
         },
         "function internal_record_row_count_delta(table_oid oid, hot_delta bigint, mirror_delta bigint) returns void [internal_record_row_count_delta_wrapper]": {
             "add": "koldstore.internal_record_row_count_delta(table_oid oid, hot_delta bigint, mirror_delta bigint)",
@@ -1491,10 +1491,22 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.reap_compacted_segments(table_name regclass, grace_seconds integer DEFAULT 600)\n RETURNS bigint\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$reap_compacted_segments_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function _cold_unique_guard_check(table_oid oid, new_row jsonb, old_row jsonb, specs jsonb, table_name text) returns void [cold_unique_guard_check_pg_wrapper]": {
+            "add": "koldstore._cold_unique_guard_check(table_oid oid, new_row jsonb, old_row jsonb, specs jsonb, table_name text)",
+            "name": "_cold_unique_guard_check",
+            "create": "CREATE OR REPLACE FUNCTION koldstore._cold_unique_guard_check(table_oid oid, new_row jsonb, old_row jsonb, specs jsonb, table_name text)\n RETURNS void\n LANGUAGE c\nAS '$libdir/koldstore', $function$cold_unique_guard_check_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function register_backup(name text, taken_at timestamp with time zone DEFAULT now()) returns timestamp with time zone security definer [register_backup_pg_wrapper]": {
             "add": "koldstore.register_backup(name text, taken_at timestamp with time zone)",
             "name": "register_backup",
             "create": "CREATE OR REPLACE FUNCTION koldstore.register_backup(name text, taken_at timestamp with time zone DEFAULT now())\n RETURNS timestamp with time zone\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$register_backup_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function import_table(table_name regclass, storage text, prefix text, on_conflict text DEFAULT 'error'::text) returns jsonb security definer [import_table_pg_wrapper]": {
+            "add": "koldstore.import_table(table_name regclass, storage text, prefix text, on_conflict text)",
+            "name": "import_table",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.import_table(table_name regclass, storage text, prefix text, on_conflict text DEFAULT 'error'::text)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$import_table_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function alter_storage_location(name text, base_path text, config jsonb, \"check\" boolean DEFAULT true) returns text security definer [alter_storage_location_pg_wrapper]": {
@@ -1515,11 +1527,17 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.validate_cold_storage(table_name regclass DEFAULT NULL::regclass, deep boolean DEFAULT false)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$validate_cold_storage_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function wait_for_publication(table_name regclass, publication bigint, timeout_ms integer DEFAULT 10000) returns jsonb security definer [wait_for_publication_pg_wrapper]": {
+            "add": "koldstore.wait_for_publication(table_name regclass, publication bigint, timeout_ms integer)",
+            "name": "wait_for_publication",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.wait_for_publication(table_name regclass, publication bigint, timeout_ms integer DEFAULT 10000)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$wait_for_publication_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function internal_apply_flush_row_counts(p_table_oid oid, p_mirror_pruned bigint, p_hot_pruned bigint, p_cold_rows_added bigint) returns void security definer [plpgsql:1f5183cbcf0b]": {
             "add": "koldstore.internal_apply_flush_row_counts(p_table_oid oid, p_mirror_pruned bigint, p_hot_pruned bigint, p_cold_rows_added bigint)",
             "name": "internal_apply_flush_row_counts",
             "create": "CREATE OR REPLACE FUNCTION koldstore.internal_apply_flush_row_counts(p_table_oid oid, p_mirror_pruned bigint, p_hot_pruned bigint, p_cold_rows_added bigint)\n RETURNS void\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'koldstore'\nAS $function$\nBEGIN\n  PERFORM koldstore.internal_ensure_manifest_row(p_table_oid);\n  UPDATE koldstore.manifest\n  SET\n    mirror_row_count = GREATEST(0, mirror_row_count - p_mirror_pruned),\n    hot_row_count = GREATEST(0, hot_row_count - p_hot_pruned),\n    cold_row_count = GREATEST(0, cold_row_count + p_cold_rows_added),\n    updated_at = now()\n  WHERE table_oid = p_table_oid\n    AND scope_key = '';\nEND;\n$function$\n",
-            "revoke_public": false
+            "revoke_public": true
         },
         "function unmanage_table(table_name regclass, rehydrate boolean DEFAULT NULL::boolean, drop_cold boolean DEFAULT NULL::boolean) returns bigint security definer [unmanage_table_pg_wrapper]": {
             "add": "koldstore.unmanage_table(table_name regclass, rehydrate boolean, drop_cold boolean)",
@@ -1533,40 +1551,28 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.list_jobs(statuses jsonb DEFAULT NULL::jsonb, job_types jsonb DEFAULT NULL::jsonb, table_name regclass DEFAULT NULL::regclass)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$list_jobs_pg_wrapper$function$\n",
             "revoke_public": false
         },
-        "function rebuild_segment_summaries(table_name regclass DEFAULT NULL::regclass, dry_run boolean DEFAULT false, max_segments integer DEFAULT 100) returns jsonb security definer [rebuild_segment_summaries_pg_wrapper]": {
-            "add": "koldstore.rebuild_segment_summaries(table_name regclass, dry_run boolean, max_segments integer)",
-            "name": "rebuild_segment_summaries",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.rebuild_segment_summaries(table_name regclass DEFAULT NULL::regclass, dry_run boolean DEFAULT false, max_segments integer DEFAULT 100)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$rebuild_segment_summaries_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
-        "function alter_table(table_name regclass, hot_row_limit bigint DEFAULT NULL::bigint, min_flush_rows bigint DEFAULT NULL::bigint, max_rows_per_file bigint DEFAULT NULL::bigint, auto_flush boolean DEFAULT NULL::boolean) returns jsonb security definer [alter_table_pg_wrapper]": {
-            "add": "koldstore.alter_table(table_name regclass, hot_row_limit bigint, min_flush_rows bigint, max_rows_per_file bigint, auto_flush boolean)",
-            "name": "alter_table",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.alter_table(table_name regclass, hot_row_limit bigint DEFAULT NULL::bigint, min_flush_rows bigint DEFAULT NULL::bigint, max_rows_per_file bigint DEFAULT NULL::bigint, auto_flush boolean DEFAULT NULL::boolean)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$alter_table_pg_wrapper$function$\n",
-            "revoke_public": false
-        },
         "function export_table(table_name regclass, storage text, prefix text DEFAULT NULL::text, max_rows_per_file bigint DEFAULT NULL::bigint) returns jsonb security definer [export_table_pg_wrapper]": {
             "add": "koldstore.export_table(table_name regclass, storage text, prefix text, max_rows_per_file bigint)",
             "name": "export_table",
             "create": "CREATE OR REPLACE FUNCTION koldstore.export_table(table_name regclass, storage text, prefix text DEFAULT NULL::text, max_rows_per_file bigint DEFAULT NULL::bigint)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$export_table_pg_wrapper$function$\n",
             "revoke_public": false
         },
-        "function import_table(table_name regclass, storage text, prefix text, on_conflict text DEFAULT 'error'::text) returns jsonb security definer [import_table_pg_wrapper]": {
-            "add": "koldstore.import_table(table_name regclass, storage text, prefix text, on_conflict text)",
-            "name": "import_table",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.import_table(table_name regclass, storage text, prefix text, on_conflict text DEFAULT 'error'::text)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$import_table_pg_wrapper$function$\n",
+        "function wait_for_replication(table_name regclass, lsn text, timeout_ms integer DEFAULT 10000, spock_node_id text DEFAULT NULL::text) returns jsonb security definer [wait_for_replication_pg_wrapper]": {
+            "add": "koldstore.wait_for_replication(table_name regclass, lsn text, timeout_ms integer, spock_node_id text)",
+            "name": "wait_for_replication",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.wait_for_replication(table_name regclass, lsn text, timeout_ms integer DEFAULT 10000, spock_node_id text DEFAULT NULL::text)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$wait_for_replication_pg_wrapper$function$\n",
             "revoke_public": false
         },
-        "function metrics() returns text security definer [metrics_pg_wrapper]": {
-            "add": "koldstore.metrics()",
-            "name": "metrics",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.metrics()\n RETURNS text\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$metrics_pg_wrapper$function$\n",
+        "function _cold_fk_parent_guard_check(child_oid oid, parent_oid oid, fk_cols jsonb, ref_cols jsonb, old_row jsonb, new_row jsonb, constraint_name text) returns void [cold_fk_parent_guard_check_pg_wrapper]": {
+            "add": "koldstore._cold_fk_parent_guard_check(child_oid oid, parent_oid oid, fk_cols jsonb, ref_cols jsonb, old_row jsonb, new_row jsonb, constraint_name text)",
+            "name": "_cold_fk_parent_guard_check",
+            "create": "CREATE OR REPLACE FUNCTION koldstore._cold_fk_parent_guard_check(child_oid oid, parent_oid oid, fk_cols jsonb, ref_cols jsonb, old_row jsonb, new_row jsonb, constraint_name text)\n RETURNS void\n LANGUAGE c\nAS '$libdir/koldstore', $function$cold_fk_parent_guard_check_pg_wrapper$function$\n",
             "revoke_public": false
         },
-        "function rebuild_table(table_name regclass, ddl text) returns uuid security definer [rebuild_table_pg_wrapper]": {
-            "add": "koldstore.rebuild_table(table_name regclass, ddl text)",
-            "name": "rebuild_table",
-            "create": "CREATE OR REPLACE FUNCTION koldstore.rebuild_table(table_name regclass, ddl text)\n RETURNS uuid\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$rebuild_table_pg_wrapper$function$\n",
+        "function rebuild_segment_summaries(table_name regclass DEFAULT NULL::regclass, dry_run boolean DEFAULT false, max_segments integer DEFAULT 100) returns jsonb security definer [rebuild_segment_summaries_pg_wrapper]": {
+            "add": "koldstore.rebuild_segment_summaries(table_name regclass, dry_run boolean, max_segments integer)",
+            "name": "rebuild_segment_summaries",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.rebuild_segment_summaries(table_name regclass DEFAULT NULL::regclass, dry_run boolean DEFAULT false, max_segments integer DEFAULT 100)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$rebuild_segment_summaries_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function register_storage(name text, storage_type text, base_path text, credentials jsonb, config jsonb, \"check\" boolean DEFAULT true) returns text security definer [register_storage_pg_with_default_templates_wrapper]": {
@@ -1585,6 +1591,12 @@
             "add": "koldstore.register_storage(name text, storage_type text, base_path text, credentials jsonb, config jsonb, regular_path_tmpl text, scoped_path_tmpl text, \"check\" boolean)",
             "name": "register_storage",
             "create": "CREATE OR REPLACE FUNCTION koldstore.register_storage(name text, storage_type text, base_path text, credentials jsonb, config jsonb, regular_path_tmpl text, scoped_path_tmpl text, \"check\" boolean DEFAULT true)\n RETURNS text\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$register_storage_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function alter_table(table_name regclass, hot_row_limit bigint DEFAULT NULL::bigint, min_flush_rows bigint DEFAULT NULL::bigint, max_rows_per_file bigint DEFAULT NULL::bigint, auto_flush boolean DEFAULT NULL::boolean) returns jsonb security definer [alter_table_pg_wrapper]": {
+            "add": "koldstore.alter_table(table_name regclass, hot_row_limit bigint, min_flush_rows bigint, max_rows_per_file bigint, auto_flush boolean)",
+            "name": "alter_table",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.alter_table(table_name regclass, hot_row_limit bigint DEFAULT NULL::bigint, min_flush_rows bigint DEFAULT NULL::bigint, max_rows_per_file bigint DEFAULT NULL::bigint, auto_flush boolean DEFAULT NULL::boolean)\n RETURNS jsonb\n LANGUAGE c\n SECURITY DEFINER\nAS '$libdir/koldstore', $function$alter_table_pg_wrapper$function$\n",
             "revoke_public": false
         },
         "function changes_since(table_name regclass, since_seq bigint DEFAULT 0, limit_rows integer DEFAULT 1000, last_rows integer DEFAULT NULL::integer) returns TABLE(seq bigint, op smallint, pk jsonb, deleted boolean, row_image jsonb, source text) security definer [changes_since_pg_wrapper]": {

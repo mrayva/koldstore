@@ -1,0 +1,187 @@
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 20000
+CREATE TABLE
+INSERT 0 2000
+ANALYZE
+ cst_managed
+-------------
+ t
+(1 row)
+
+ cst_caught_up
+---------------
+ t
+(1 row)
+
+ cst_flushed
+-------------
+ t
+(1 row)
+
+INSERT 0 20
+ANALYZE
+ cst_cold_rows
+---------------
+         20000
+(1 row)
+
+ groups_capped_by_hot_rows
+---------------------------
+ t
+(1 row)
+
+ hot_only_distinct_cat
+-----------------------
+                     1
+(1 row)
+
+ sampled_rows | sample_fraction | statistics_table_named
+--------------+-----------------+------------------------
+ 20020        | 1.0             | t
+(1 row)
+
+ groups
+--------
+   2000
+(1 row)
+
+ distinct_cat
+--------------
+            8
+(1 row)
+
+ common_about_90_percent
+-------------------------
+ t
+(1 row)
+
+ rare1_about_286
+-----------------
+ t
+(1 row)
+
+ note_null_about_half
+----------------------
+ t
+(1 row)
+
+ join_about_10
+---------------
+ t
+(1 row)
+
+ total_rows | groups_seen
+------------+-------------
+      20020 |        2000
+(1 row)
+
+CREATE ROLE
+GRANT
+GRANT
+ statistics_rows_stored
+------------------------
+                      1
+(1 row)
+
+SET
+ visible_statistics
+--------------------
+                  0
+(1 row)
+
+psql:<PATH>: ERROR:  must be owner of relation or superuser to analyze table
+ groups_as_reader
+------------------
+             2000
+(1 row)
+
+RESET
+ANALYZE
+ groups_after_database_analyze
+-------------------------------
+                          2000
+(1 row)
+
+SET
+ groups_capped_with_setting_off
+--------------------------------
+ t
+(1 row)
+
+RESET
+ALTER TABLE
+ groups_of_new_column
+----------------------
+                  200
+(1 row)
+
+ groups_after_add_column
+-------------------------
+                    2000
+(1 row)
+
+ small_sample_drawn | grp_scaled_up
+--------------------+---------------
+ t                  | t
+(1 row)
+
+ unique_column_scaled
+----------------------
+ t
+(1 row)
+
+ groups_from_small_sample
+--------------------------
+ t
+(1 row)
+
+ cleared
+---------
+ t
+(1 row)
+
+ cleared_again
+---------------
+ f
+(1 row)
+
+ groups_capped_after_clear
+---------------------------
+ t
+(1 row)
+
+ analyzed_again
+----------------
+ t
+(1 row)
+
+ statistics_tables
+-------------------
+                 1
+(1 row)
+
+BEGIN
+DROP TABLE
+ statistics_tables_in_drop
+---------------------------
+                         0
+(1 row)
+
+ROLLBACK
+ statistics_tables_after_rollback
+----------------------------------
+                                1
+(1 row)
+
+DROP TABLE
+ statistics_tables_after_drop
+------------------------------
+                            0
+(1 row)
+
+psql:<PATH>: ERROR:  analyze table failed: table is not managed by koldstore
+DROP TABLE
+REVOKE
+DROP ROLE
+DROP FUNCTION

@@ -352,22 +352,27 @@ that has cold min/max bounds (the primary key and indexed columns) is
 interpolated between those bounds, assuming evenly spread values; every other
 clause gets PostgreSQL's no-statistics default (an equality 0.5%, an open range
 a third). The hot heap's statistics are deliberately not used for the cold
-side, since hot rows are usually the recent ones. Still estimated roughly:
+side, since hot rows are usually the recent ones. Still estimated roughly, unless
+`koldstore.analyze_table()` has stored statistics for the table (below):
 equality and `IN` on cold data (no cold distinct counts), skewed cold
 distributions, non-indexed columns, and generic plans whose bounds are
 parameters
 ([#124](https://github.com/kalamdb/koldstore/issues/124)).
 
-koldstore keeps no per-column statistics for cold rows (distinct counts, most common
-values, histograms), and `ANALYZE` samples only the hot heap: a table whose rows are
-all cold analyzes as empty. Wherever PostgreSQL reads column statistics directly
-rather than through the scan's row estimate, it therefore sees the hot rows only.
-The visible effect is on group and join sizing: `GROUP BY` / `DISTINCT` result
-sizes, and join selectivity on a column of a mostly-cold table, can be badly
+`ANALYZE` samples only the hot heap: a table whose rows are all cold analyzes as
+empty. Wherever PostgreSQL reads column statistics directly rather than through the
+scan's row estimate, it therefore sees the hot rows only: `GROUP BY` / `DISTINCT`
+result sizes, and join selectivity on a column of a mostly-cold table, can be badly
 underestimated (on a 20-row all-cold table, `SELECT DISTINCT` on a text column was
 estimated at 1 group for 20). On large mostly-cold tables that can steer the planner
-into nested loops or undersized hash tables. Building and storing per-segment column
-statistics and feeding them to the planner is not done.
+into nested loops or undersized hash tables.
+
+Since 2026-12-25 `koldstore.analyze_table()` ([SQL API](sql-api.md)) stores statistics
+over the whole table, cold rows included, and the planner uses them for the table's
+columns, for the cold side of `KoldMergeScan`'s estimate, and for the table size. They
+are a snapshot taken by a full read of the table and are not refreshed automatically;
+`shared` tables only, and not for partitioned parents. Without them, everything above
+still applies.
 
 ## Exporting with `pg_duckdb`
 
@@ -791,7 +796,7 @@ and a small-host checklist.
 | Feature | Hot rows | Cold rows |
 |---------|----------|-----------|
 | Supported `SELECT` shapes | Yes | Yes, through `KoldMergeScan` |
-| Planner column statistics (`ANALYZE`) | Yes | No (row counts and cold min/max only) |
+| Planner column statistics (`ANALYZE`) | Yes | With `koldstore.analyze_table()` (a snapshot, refreshed by calling it again); otherwise row counts and cold min/max only |
 | Primary key enforcement | Yes | Yes (the insert guard refuses a key that exists hot or cold; reads return the newest version) |
 | `UNIQUE` (non-PK) | Yes | Yes (write guard, including partial and expression indexes) |
 | Foreign keys | Yes | Yes (outbound, inbound, managed or not; onto the PK or a non-PK unique key) |

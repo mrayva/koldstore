@@ -29,6 +29,8 @@ static LOG_LEVEL: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::n
 #[cfg(feature = "pg")]
 static ENABLE_MERGE_SCAN: GucSetting<bool> = GucSetting::<bool>::new(true);
 #[cfg(feature = "pg")]
+static USE_COLD_STATISTICS: GucSetting<bool> = GucSetting::<bool>::new(true);
+#[cfg(feature = "pg")]
 static ALLOW_SAME_TXN_COLD_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 #[cfg(feature = "pg")]
 static GUARD_SCAN_WRITES: GucSetting<bool> = GucSetting::<bool>::new(true);
@@ -210,6 +212,14 @@ pub fn define_gucs() {
         c"Enables KoldStore merge scans.",
         c"Required for managed-table SELECT. When off, KoldMergeScan errors instead of allowing an incorrect heap-only read.",
         &ENABLE_MERGE_SCAN,
+        GucContext::Userset,
+        flags,
+    );
+    GucRegistry::define_bool_guc(
+        c"koldstore.use_cold_statistics",
+        c"Plans managed tables with the statistics from koldstore.analyze_table.",
+        c"koldstore.analyze_table samples hot and cold rows and stores column statistics for the whole table. When on (default), the planner uses them in place of the table's own hot-only statistics and counts the cold rows in the table's size. Tables never analyzed that way are unaffected. Turn off to plan with the hot-only statistics again.",
+        &USE_COLD_STATISTICS,
         GucContext::Userset,
         flags,
     );
@@ -1285,6 +1295,20 @@ pub fn reject_serializable_cold_reads() -> bool {
     #[cfg(feature = "pg")]
     {
         REJECT_SERIALIZABLE_COLD_READS.get()
+    }
+
+    #[cfg(not(feature = "pg"))]
+    {
+        false
+    }
+}
+
+/// Whether the planner uses the statistics from `koldstore.analyze_table`.
+#[must_use]
+pub fn use_cold_statistics() -> bool {
+    #[cfg(feature = "pg")]
+    {
+        USE_COLD_STATISTICS.get()
     }
 
     #[cfg(not(feature = "pg"))]

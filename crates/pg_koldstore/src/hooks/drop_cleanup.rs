@@ -95,6 +95,9 @@ fn cleanup_one_managed_table_before_drop(
         cancelled
     );
 
+    // Its planner statistics (`koldstore.analyze_table`) go with it, in the same transaction.
+    crate::sql::cold_stats::drop_statistics_table(table_oid)?;
+
     let relation = crate::catalog::resolve::relation_context(table_oid)?;
     let storage = crate::catalog::resolve::active_flush_storage_context(table_oid)?;
     let mirror = crate::catalog::resolve::mirror_relation_by_table_oid(table_oid)?;

@@ -53,6 +53,8 @@ pub(super) fn unmanage_table_pg_impl(
     };
 
     execute_demigration_locks(&plan)?;
+    // An unmanaged table is planned from its own statistics again.
+    crate::sql::cold_stats::drop_statistics_table(table_oid)?;
     // Rehydrate's own final step re-INSERTs every row (hot or cold) back
     // into the real heap via `plan_rehydrate_heap` -- a legitimate internal
     // write that must not trip this table's own cold-DML insert guard (see

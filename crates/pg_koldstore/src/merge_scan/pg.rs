@@ -687,6 +687,7 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
     let actual_clauses = pg_sys::extract_actual_clauses((*rel).baserestrictinfo, false);
     let exact_full_primary_key_equality =
         qual::quals_cover_primary_key(rti, actual_clauses, &primary_key_attnums);
+    let cold_total = cold_row_count;
     // The cold rows the `WHERE` clauses may match (`cold_selectivity`): open ranges against
     // the cold min/max bounds, other clauses without the hot heap's column statistics.
     let cold_row_count = cold_selectivity::estimated_cold_matches(
@@ -739,6 +740,16 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
     // across hot+cold, so the native estimate (already ~1) is correct as-is.
     if !exact_full_primary_key_equality && cold_row_count > 0.0 {
         (*rel).rows = pg_sys::clamp_row_est((*rel).rows + cold_row_count);
+    }
+
+    // With statistics from `koldstore.analyze_table`, `rel->tuples` counts the cold rows too.
+    // The distinct counts those statistics carry are read against it: a proportional
+    // `n_distinct` is multiplied by it, and `estimate_num_groups` caps a `GROUP BY`/`DISTINCT`
+    // estimate at it, so with the hot row count alone a mostly-cold table could never report
+    // more groups than it has hot rows. Every path above is already costed, so no hot child's
+    // cost changes (see the comment on `rel->rows`).
+    if cold_total > 0.0 && cold_selectivity::cold_statistics_active(table_oid) {
+        (*rel).tuples = (*rel).tuples.max(0.0) + cold_total;
     }
 }
 

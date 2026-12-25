@@ -53,6 +53,11 @@ Use `EXPLAIN (ANALYZE)` on managed SELECTs and inspect KoldMergeScan properties
 (`Parquet segment` `read_ms`, row-group selection, bloom mode, PK probe) to
 separate footer-open cost from merge/SPI overhead.
 
+If row estimates on a mostly-cold table are far off (a `GROUP BY` or `DISTINCT`
+estimated at a few groups, nested loops over large joins), run
+`koldstore.analyze_table()` so the planner has statistics that include cold rows;
+plain `ANALYZE` sees only the hot heap ([SQL API](sql-api.md)).
+
 ## Investigation Workflow
 
 Start with heap baseline comparison, then inspect PostgreSQL plans, row-group

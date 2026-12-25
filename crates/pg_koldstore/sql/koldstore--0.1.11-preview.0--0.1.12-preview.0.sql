@@ -675,6 +675,23 @@ SECURITY DEFINER
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'rebuild_segment_summaries_pg_wrapper';
 
+-- Planner statistics covering cold rows (stored in koldstore_stats, created on first use).
+CREATE FUNCTION koldstore."analyze_table"(
+	"table_name" regclass,
+	"sample_rows" INT DEFAULT NULL
+) RETURNS jsonb
+SECURITY DEFINER
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'analyze_table_pg_wrapper';
+
+CREATE FUNCTION koldstore."clear_table_statistics"(
+	"table_name" regclass
+) RETURNS bool
+STRICT
+SECURITY DEFINER
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'clear_table_statistics_pg_wrapper';
+
 CREATE FUNCTION koldstore."sync_sql_objects"(
 	"dry_run" bool DEFAULT true,
 	"drop_unexpected" bool DEFAULT false

@@ -74,10 +74,149 @@ unsafe extern "C-unwind" fn relation_stats_hook(
         (*vardata).freefunc = None;
         return true;
     }
+    if let Some(statistics) = cold_statistics_tuple(root, rte, attnum) {
+        (*vardata).statsTuple = statistics.tuple;
+        (*vardata).freefunc = if statistics.tuple.is_null() {
+            None
+        } else {
+            Some(release_statistics_tuple)
+        };
+        (*vardata).acl_ok = statistics.acl_ok;
+        return true;
+    }
     match PREVIOUS_RELATION_STATS_HOOK {
         Some(previous) => previous(root, rte, attnum, vardata),
         None => false,
     }
+}
+
+thread_local! {
+    /// Set while [`cold_statistics_tuple`] looks a relation up: the lookup may plan catalog
+    /// queries, whose own statistics lookups must not recurse into it.
+    static IN_COLD_STATISTICS_LOOKUP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A statistics row from `koldstore.analyze_table` for one column (null when the table was
+/// analyzed but the column has none, which then reads as "no statistics").
+struct ColdStatistics {
+    tuple: pg_sys::HeapTuple,
+    acl_ok: bool,
+}
+
+/// True when `koldstore.use_cold_statistics` is on and `table_oid` has statistics from
+/// `koldstore.analyze_table`.
+pub(super) fn cold_statistics_active(table_oid: pg_sys::Oid) -> bool {
+    crate::guc::use_cold_statistics()
+        && crate::sql::cold_stats::statistics_relation(table_oid).is_some()
+}
+
+/// The `koldstore.analyze_table` statistics of a managed table's column, which replace the
+/// table's own hot-only `pg_statistic` row. Columns are matched by name and type, so a column
+/// added, retyped or renamed since the table was analyzed has none. `None` leaves the lookup to
+/// PostgreSQL (or the next hook).
+unsafe fn cold_statistics_tuple(
+    root: *mut pg_sys::PlannerInfo,
+    rte: *mut pg_sys::RangeTblEntry,
+    attnum: pg_sys::AttrNumber,
+) -> Option<ColdStatistics> {
+    if rte.is_null()
+        || (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION
+        || (*rte).inh
+        || attnum <= 0
+        || !crate::guc::use_cold_statistics()
+        || IN_COLD_STATISTICS_LOOKUP.with(Cell::get)
+    {
+        return None;
+    }
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            IN_COLD_STATISTICS_LOOKUP.with(|flag| flag.set(false));
+        }
+    }
+    IN_COLD_STATISTICS_LOOKUP.with(|flag| flag.set(true));
+    let _leave = Leave;
+
+    let table_oid = (*rte).relid;
+    if !super::with_hook_disabled(|| crate::catalog::cache::is_managed_relation(table_oid)) {
+        return None;
+    }
+    let statistics_oid = crate::sql::cold_stats::statistics_relation(table_oid)?;
+    let none = ColdStatistics {
+        tuple: std::ptr::null_mut(),
+        acl_ok: true,
+    };
+    let name = pg_sys::get_attname(table_oid, attnum, true);
+    if name.is_null() {
+        return Some(none);
+    }
+    let statistics_attnum = pg_sys::get_attnum(statistics_oid, name);
+    if statistics_attnum <= 0 {
+        return Some(none);
+    }
+    if column_type(table_oid, attnum) != column_type(statistics_oid, statistics_attnum) {
+        return Some(none);
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let tuple = pg_sys::SearchSysCache3(
+        pg_sys::SysCacheIdentifier::STATRELATTINH as i32,
+        pg_sys::Datum::from(statistics_oid),
+        pg_sys::Datum::from(statistics_attnum),
+        pg_sys::Datum::from(false),
+    );
+    if tuple.is_null() {
+        return Some(none);
+    }
+    Some(ColdStatistics {
+        tuple,
+        acl_ok: all_rows_selectable(root, rte, attnum),
+    })
+}
+
+/// `vardata->freefunc` for a tuple from [`cold_statistics_tuple`].
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn release_statistics_tuple(tuple: pg_sys::HeapTuple) {
+    pg_sys::ReleaseSysCache(tuple);
+}
+
+unsafe fn column_type(relation: pg_sys::Oid, attnum: pg_sys::AttrNumber) -> pg_sys::Oid {
+    let mut type_oid = pg_sys::InvalidOid;
+    let mut typmod = -1;
+    let mut collation = pg_sys::InvalidOid;
+    pg_sys::get_atttypetypmodcoll(relation, attnum, &mut type_oid, &mut typmod, &mut collation);
+    type_oid
+}
+
+/// Whether the user may read every row of the column, as PostgreSQL decides for its own
+/// `pg_statistic` rows; when not, only leakproof operators see the statistics.
+#[cfg(any(feature = "pg18", feature = "pg19"))]
+unsafe fn all_rows_selectable(
+    root: *mut pg_sys::PlannerInfo,
+    rte: *mut pg_sys::RangeTblEntry,
+    attnum: pg_sys::AttrNumber,
+) -> bool {
+    if root.is_null() || (*root).simple_rte_array.is_null() {
+        return false;
+    }
+    for index in 1..(*root).simple_rel_array_size {
+        if *(*root).simple_rte_array.add(index as usize) == rte {
+            let columns = pg_sys::bms_make_singleton(
+                i32::from(attnum) - pg_sys::FirstLowInvalidHeapAttributeNumber,
+            );
+            return pg_sys::all_rows_selectable(root, index as pg_sys::Index, columns);
+        }
+    }
+    false
+}
+
+/// Before PostgreSQL 18 there is no exported check: only leakproof operators see the statistics.
+#[cfg(not(any(feature = "pg18", feature = "pg19")))]
+unsafe fn all_rows_selectable(
+    _root: *mut pg_sys::PlannerInfo,
+    _rte: *mut pg_sys::RangeTblEntry,
+    _attnum: pg_sys::AttrNumber,
+) -> bool {
+    false
 }
 
 /// Reports "no statistics" for expression indexes while a relation is hidden. Only the
@@ -123,6 +262,18 @@ pub(super) unsafe fn estimated_cold_matches(
     let clauses = pg_sys::extract_actual_clauses((*rel).baserestrictinfo, false);
     if clauses.is_null() {
         return cold_row_count;
+    }
+    // With statistics from `koldstore.analyze_table`, which describe hot and cold rows alike,
+    // the clauses are estimated against them (the statistics hook supplies them).
+    if cold_statistics_active(table_oid) {
+        let selectivity = pg_sys::clauselist_selectivity(
+            root,
+            clauses,
+            0,
+            pg_sys::JoinType::JOIN_INNER,
+            std::ptr::null_mut(),
+        );
+        return cold_row_count * selectivity.clamp(0.0, 1.0);
     }
     let (range_selectivity, rest) = match manifest_generation {
         Some(generation) => cold_range_selectivity((*rel).relid, table_oid, generation, clauses),

@@ -76,6 +76,7 @@ by the normal PostgreSQL reload rules for the chosen scope.
 | `koldstore.cold_reads` | string | `auto` | `auto`: cold eligible by catalog/cost; `on`: cold eligible without forcing unnecessary object reads; `off`: hot-only and ERROR when correctness requires cold segments. |
 | `koldstore.enable_merge_scan` | bool | `on` | Required for managed-table SELECT. When `off`, `KoldMergeScan` errors at execution instead of allowing an incorrect heap-only read. |
 | `koldstore.explain_pipeline` | bool | `off` | When `on`, `EXPLAIN (FORMAT JSON)` includes the nested `KoldStore Pipeline` diagnostic tree. `EXPLAIN … VERBOSE` also enables it for JSON. Default keeps concise Custom Scan properties plus real `Plans` children. |
+| `koldstore.use_cold_statistics` | bool | `on` | Plan managed tables from the statistics `koldstore.analyze_table()` stored (2026-12-25). When `off`, the planner sees the hot heap's own statistics, as before. Tables never analyzed this way are unaffected either way. |
 | `koldstore.allow_same_txn_cold_reads` | bool | `off` | Only matters in a database without `koldstore.pending_cold_masks` (created by `sync_sql_objects()`); with it, same-transaction reads are exact and allowed (2026-12-18). There: when `off`, a read that must consult cold data of a managed table fails if the current transaction already modified that table (a cold row for a changed key could otherwise come back stale, because the async mirror only sees committed WAL; upstream #121). It also makes a range, non-key, join or unverifiable `UPDATE`/`DELETE` after an earlier write to the table fail rather than skip the cold rows it matches. `on` accepts the stale-read risk and restores the silent skip. |
 | `koldstore.guard_scan_writes` | bool | `on` | After an `UPDATE`/`DELETE` on a managed table with cold data whose `WHERE` clause is not an exact primary key, count the cold-only rows the clause matches and reject the statement if there are any (a plain statement cannot reach them; upstream #122). Also rejects a `MERGE` that changes target rows through a multi-row join. Costs a cold read for such statements; `off` accepts silently partial writes. |
 | `koldstore.hydrating` | bool | `off` | Set to `on` by KoldStore around the hydration `INSERT` (`hydrate_pk`, `update_row`, `delete_row`, hydrate-on-write), together with `session_replication_role = replica` so ordinary user triggers do not fire for it. A trigger marked `ENABLE ALWAYS` can test `current_setting('koldstore.hydrating', true) = 'on'`. Not meant to be set by applications. |
@@ -984,6 +985,41 @@ are left alone (see [limitations](limitations.md), `tests/sql/text_form_codec_ve
 
 Owner or superuser. When it stores anything it invalidates every session's cached segment lists for the table,
 so the new summaries prune from the next statement on.
+
+### `koldstore.analyze_table`
+
+```sql
+SELECT koldstore.analyze_table('public.events'::regclass);
+SELECT koldstore.analyze_table('public.events'::regclass, sample_rows => 100000);
+SELECT koldstore.clear_table_statistics('public.events'::regclass);
+```
+
+Gives the planner column statistics (null fraction, distinct count, most common values, histogram,
+correlation) that cover the cold rows too (2026-12-25). A plain `ANALYZE` samples only the hot heap, so on a
+mostly-cold table `GROUP BY` / `DISTINCT` sizes, join selectivity and equality estimates came from a handful of
+recent rows; a `GROUP BY` estimate could not even exceed the hot row count.
+
+It reads a random sample of the table through the ordinary merged read (so superseded and deleted cold
+versions are not counted), stores it in `koldstore_stats.s<table oid>`, runs `ANALYZE` on that, scales the
+distinct counts from the sample up to the whole table (the Duj1 estimator `ANALYZE` itself uses) and empties
+it again: only its `pg_statistic` rows are kept. From then on the planner reads those statistics for the
+table's columns (matched by name and type), and counts the cold rows in the table size that distinct
+fractions and group counts are scaled by. `sample_rows` defaults to 300 x `default_statistics_target` (a
+column's own `SET STATISTICS` target is honoured); the sample is drawn with `random()` from a full read of
+the table, so it costs one full scan, cold storage included. **Returns:** `jsonb` `{table,
+statistics_table, sampled_rows, sample_fraction, estimated_rows, hot_rows_estimate, cold_rows,
+rescaled_distinct[]}`.
+
+The statistics are a snapshot: run it again after large changes (nothing refreshes them automatically yet).
+A plain or database-wide `ANALYZE` leaves them alone. A column added later has no statistics until the
+next call (the planner then uses its defaults, not the hot rows' statistics). Only `shared` tables; a
+`user`-scoped table is refused, since statistics over every scope's rows would show one user's values
+(most common values, histogram bounds) to plans run by another. Owner or superuser. The statistics table
+is created and read as the extension owner, so other roles cannot read it or see it in `pg_stats`.
+
+`koldstore.clear_table_statistics(table)` drops them and returns whether there were any;
+`unmanage_table` and `DROP TABLE` drop them too. `koldstore.use_cold_statistics = off` ignores them
+for a session. Partitioned parents are not covered (`tests/sql/cold_statistics.sql`).
 
 ### `koldstore.sync_sql_objects`
 
