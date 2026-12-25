@@ -527,6 +527,8 @@ fn stream_write_flush_batches(
                     &mut pending_segments,
                     chunk,
                     started,
+                    // A flush prints the rows' text now.
+                    &|_| koldstore_sortkey::printed_text_codec(crate::catalog::pg_major()),
                 )
             },
         )
@@ -623,6 +625,7 @@ pub(super) fn write_streamed_chunk(
     pending_segments: &mut Vec<PendingFlushSegmentRef>,
     chunk: FlushWriteChunk,
     started: std::time::Instant,
+    printed_text_codec: &dyn Fn(i16) -> i16,
 ) -> Result<(), String> {
     // Per-chunk budget check: a single pass over a very large force flush can
     // stream many chunks before the outer per-pass check in
@@ -671,6 +674,14 @@ pub(super) fn write_streamed_chunk(
                     .unwrap_or(0),
             },
             &written,
+            &ctx
+                .catalog
+                .primary_key
+                .columns
+                .iter()
+                .map(|key| key.column_id.get())
+                .collect::<Vec<_>>(),
+            printed_text_codec,
         )?;
         crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::AfterPendingSegment)?;
         Ok(())

@@ -9,6 +9,44 @@ use uuid::Uuid;
 /// persisted bytes without an intentional codec bump.
 pub const CODEC_VERSION: i16 = 1;
 
+/// Base of the codec versions of index rows over a column stored as its PostgreSQL output text
+/// ([`is_printed_text_type`]): such a row's bounds and value summary are over text one PostgreSQL
+/// major version printed, and a later one may print the same value differently, so the row's codec
+/// version is this base plus that major ([`printed_text_codec`]), and a reader only uses rows of its
+/// own major. The base itself marks text of unknown origin (a compaction of segments printed by
+/// different majors): it matches no reader, so such a row never prunes.
+pub const PRINTED_TEXT_CODEC_BASE: i16 = 1000;
+
+/// Whether a column of this type is stored as text its output function prints with formatting
+/// choices (addresses, times, ranges), rather than as raw text (`text`, `char(n)`, `name`) or digits
+/// (`oid`, `bit`, `varbit`). Only these get version-tagged index rows.
+#[must_use]
+pub const fn is_printed_text_type(type_oid: u32) -> bool {
+    matches!(
+        type_oid,
+        869 | 650 | 829 | 774 | 1083 | 1266 | 3904 | 3926 | 3912 | 3908
+    )
+}
+
+/// The codec version of index rows over printed text written under PostgreSQL major `pg_major`.
+#[must_use]
+pub const fn printed_text_codec(pg_major: u32) -> i16 {
+    PRINTED_TEXT_CODEC_BASE + (pg_major % 1000) as i16
+}
+
+/// The codec version an index row of a column of `type_oid` carries when PostgreSQL major
+/// `pg_major` writes it: [`printed_text_codec`] for a printed-text non-key column, else
+/// [`CODEC_VERSION`]. Key columns keep [`CODEC_VERSION`]: the merge matches rows by the key's text,
+/// so a printed-text key is assumed to print the same across majors (see the limitations).
+#[must_use]
+pub const fn index_codec_version(type_oid: u32, is_key: bool, pg_major: u32) -> i16 {
+    if !is_key && is_printed_text_type(type_oid) {
+        printed_text_codec(pg_major)
+    } else {
+        CODEC_VERSION
+    }
+}
+
 /// Days from the Unix epoch (1970-01-01) to the PostgreSQL epoch (2000-01-01).
 pub const PG_EPOCH_DAYS_FROM_UNIX: i32 = 10_957;
 

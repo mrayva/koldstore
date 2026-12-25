@@ -405,10 +405,17 @@ pub(super) struct FlushSegmentWriterIdentity {
 ///
 /// Returns an error when SQL statement metadata cannot be prepared or SPI
 /// execution fails.
+///
+/// An index row of a printed-text non-key column (`koldstore_sortkey::is_printed_text_type`) is
+/// written with `printed_text_codec(column_id)`: the codec of the major that printed the column's
+/// text in the segment, or `PRINTED_TEXT_CODEC_BASE` when that is not one major (see
+/// `koldstore_sortkey::index_codec_version`).
 pub(super) fn persist_flush_segments_batch(
     table_oid: pgrx::pg_sys::Oid,
     writer: FlushSegmentWriterIdentity,
     segments: &[WrittenFlushSegment],
+    key_column_ids: &[i16],
+    printed_text_codec: &dyn Fn(i16) -> i16,
 ) -> Result<(), String> {
     use pgrx::datum::DatumWithOid;
 
@@ -499,7 +506,15 @@ pub(super) fn persist_flush_segments_batch(
             } else {
                 pgrx::pg_sys::Oid::from(bound.type_oid)
             });
-            index_codec_versions.push(bound.codec_version);
+            index_codec_versions.push(
+                if !key_column_ids.contains(&bound.column_id.get())
+                    && koldstore_sortkey::is_printed_text_type(bound.type_oid)
+                {
+                    printed_text_codec(bound.column_id.get())
+                } else {
+                    bound.codec_version
+                },
+            );
             index_min_values.push(bound.min_value.clone());
             index_max_values.push(bound.max_value.clone());
             index_value_summaries.push(bound.value_summary.clone());
@@ -570,8 +585,16 @@ pub(super) fn persist_flush_segment(
     table_oid: pgrx::pg_sys::Oid,
     writer: FlushSegmentWriterIdentity,
     segment: &WrittenFlushSegment,
+    key_column_ids: &[i16],
+    printed_text_codec: &dyn Fn(i16) -> i16,
 ) -> Result<(), String> {
-    persist_flush_segments_batch(table_oid, writer, std::slice::from_ref(segment))
+    persist_flush_segments_batch(
+        table_oid,
+        writer,
+        std::slice::from_ref(segment),
+        key_column_ids,
+        printed_text_codec,
+    )
 }
 
 /// Activates pending flush segments and CAS-bumps `manifest.generation`.

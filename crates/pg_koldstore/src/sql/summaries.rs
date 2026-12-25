@@ -278,6 +278,57 @@ fn segments_without_column_summary(
 /// that could not be encoded, no non-null value, or a column added after it was written, which reads
 /// as its default) gets a summary with every bit set: it never prunes, and records that the segment
 /// was looked at, so later calls move on. `Null` when the table has no such column.
+/// Index rows of a printed-text column (`koldstore_sortkey::is_printed_text_type`) written before
+/// such rows were tagged with the PostgreSQL major that printed them carry the plain codec, which
+/// readers no longer use for these columns. Tags them with this server's major (`codec`): their text
+/// is taken to be printed by the running major, which holds unless the cluster was upgraded to a new
+/// major (pg_upgrade) after they were flushed. `None` for a column that is not printed text; else the
+/// rows tagged (with `dry_run`, the rows that would be).
+fn retag_printed_text_rows(
+    table_oid: pgrx::pg_sys::Oid,
+    column: &SummaryColumn,
+    codec: i16,
+    dry_run: bool,
+) -> Result<Option<i64>, String> {
+    if !koldstore_sortkey::is_printed_text_type(column.type_oid) {
+        return Ok(None);
+    }
+    let args = [
+        DatumWithOid::from(table_oid),
+        DatumWithOid::from(column.column_id),
+        DatumWithOid::from(i64::from(column.type_oid)),
+        DatumWithOid::from(koldstore_sortkey::CODEC_VERSION),
+        DatumWithOid::from(codec),
+    ];
+    let sql = if dry_run {
+        "SELECT count(*) FROM koldstore.cold_segment_index
+         WHERE table_oid = $1 AND column_id = $2::smallint AND type_oid = $3::bigint::oid
+           AND codec_version = $4::smallint AND $5::smallint IS NOT NULL"
+    } else {
+        "WITH tagged AS (
+            UPDATE koldstore.cold_segment_index SET codec_version = $5::smallint
+            WHERE table_oid = $1 AND column_id = $2::smallint AND type_oid = $3::bigint::oid
+              AND codec_version = $4::smallint
+            RETURNING 1)
+         SELECT count(*) FROM tagged"
+    };
+    pgrx::Spi::connect_mut(|client| {
+        client
+            .update(sql, None, &args)?
+            .first()
+            .get_one::<i64>()
+    })
+    .map_err(|error| format!("retag printed-text index rows of {}: {error}", column.name))
+    .map(|count| {
+        let count = count.unwrap_or(0);
+        if count > 0 && !dry_run {
+            // Sessions that cached candidates while the rows were unused reload them, and prune.
+            crate::catalog::cache::invalidate_table_globally(table_oid);
+        }
+        Some(count)
+    })
+}
+
 fn rebuild_column_summaries_table(
     oid: pgrx::pg_sys::Oid,
     dry_run: bool,
@@ -287,7 +338,6 @@ fn rebuild_column_summaries_table(
     if columns.is_empty() {
         return Ok(Value::Null);
     }
-    let codec = i16::try_from(koldstore_sortkey::CODEC_VERSION).unwrap_or(1);
     let target = table_target(oid)?;
     let table = format!("{}.{}", target.namespace, target.name);
     let client = if dry_run {
@@ -306,9 +356,16 @@ fn rebuild_column_summaries_table(
     let mut reports = Vec::new();
     let mut rebuilt_total = 0_i64;
     for column in &columns {
+        // Summary columns are never key columns.
+        let codec = crate::catalog::index_codec(column.type_oid, false);
+        let retagged = retag_printed_text_rows(oid, column, codec, dry_run)?;
         let missing_before = count_without_column_summary(oid, column, codec)?;
         let Some(client) = client.as_ref() else {
-            reports.push(json!({"column": column.name, "segments_without_summary": missing_before}));
+            let mut report = json!({"column": column.name, "segments_without_summary": missing_before});
+            if let Some(untagged) = retagged {
+                report["untagged_printed_text_rows"] = json!(untagged);
+            }
+            reports.push(report);
             continue;
         };
         let (mut rebuilt, mut never_prunes) = (0_i64, 0_i64);
@@ -401,14 +458,18 @@ fn rebuild_column_summaries_table(
             rebuilt += 1;
         }
         rebuilt_total += rebuilt;
-        reports.push(json!({
+        let mut report = json!({
             "column": column.name,
             "segments_without_summary_before": missing_before,
             "rebuilt": rebuilt,
             "cannot_prune": never_prunes,
             "failed": failed,
             "remaining": count_without_column_summary(oid, column, codec)?,
-        }));
+        });
+        if let Some(retagged) = retagged {
+            report["retagged_printed_text_rows"] = json!(retagged);
+        }
+        reports.push(report);
     }
     Ok(json!({"rebuilt": rebuilt_total, "columns": reports}))
 }

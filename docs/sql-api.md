@@ -975,6 +975,12 @@ column added after the segment was written) one with every bit set, which never 
 (`tests/sql/rebuild_column_summaries.sql`). It also fills in term filters and `vector` sketches (`term_filters`)
 and composite-key tuple bounds (`key_bounds`).
 
+For a printed-text column (`inet`, `cidr`, `macaddr`, `macaddr8`, `time`, `timetz`, the ranges) it first tags
+statistics rows written before they recorded the PostgreSQL major that printed them with the running major, so
+they prune again (`retagged_printed_text_rows` per column; a dry run reports `untagged_printed_text_rows`). It
+takes the running major as the printer, so run it before upgrading to a new major; rows a different major printed
+are left alone (see [limitations](limitations.md), `tests/sql/text_form_codec_version.sql`).
+
 Owner or superuser. When it stores anything it invalidates every session's cached segment lists for the table,
 so the new summaries prune from the next statement on.
 

@@ -430,6 +430,15 @@ fn compact_unit(
     stream_slice_rows: Option<i64>,
 ) -> Result<Option<UnitOutcome>, String> {
     let catalog = &ctx.catalog;
+    let unknown_printed = compacted_unknown_printed_columns(ctx, members)?;
+    let current_codec = koldstore_sortkey::printed_text_codec(crate::catalog::pg_major());
+    let printed_text_codec = |column_id: i16| {
+        if unknown_printed.contains(&column_id) {
+            koldstore_sortkey::PRINTED_TEXT_CODEC_BASE
+        } else {
+            current_codec
+        }
+    };
     let hints: Vec<SegmentStatsHint> = members.iter().map(|segment| segment.hint.clone()).collect();
     let read_members = |hints: &[SegmentStatsHint]| {
         crate::merge_scan::pg::read_clean_rows_of_segments(
@@ -546,6 +555,7 @@ fn compact_unit(
                     &mut pending,
                     chunk,
                     started,
+                    &printed_text_codec,
                 )
             },
         )?;
@@ -837,6 +847,48 @@ fn cmp_cells(left: &CellValue, right: &CellValue) -> std::cmp::Ordering {
 }
 
 /// Lists the active shared-scope segments (key order) and how many active scoped segments exist.
+/// The codec each printed-text non-key column's index rows get in the output (see
+/// `persist_flush_segments_batch`). A compaction copies the members' stored text rather than printing
+/// it again, so a column keeps the members' printing major: this server's, when every member has an
+/// index row of this server's major for it; otherwise `PRINTED_TEXT_CODEC_BASE` (unknown origin,
+/// never prunes). A member without such a row (written by another major, before the rows were
+/// version-tagged, or before the column had statistics) holds text of unknown origin. Returns the
+/// columns of unknown origin; the rest get this server's codec.
+fn compacted_unknown_printed_columns(
+    ctx: &FlushPreparedContext,
+    members: &[&ListedSegment],
+) -> Result<Vec<i16>, String> {
+    let current = koldstore_sortkey::printed_text_codec(crate::catalog::pg_major());
+    let printed_columns: Vec<i16> = ctx
+        .indexed_columns
+        .iter()
+        .filter_map(|indexed| ctx.catalog.column_by_id(indexed.column_id))
+        .filter(|column| {
+            !column.is_primary_key && koldstore_sortkey::is_printed_text_type(column.pg_type.type_oid())
+        })
+        .map(|column| column.column_id.get())
+        .collect();
+    if printed_columns.is_empty() || members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let segment_ids: Vec<pgrx::Uuid> = members
+        .iter()
+        .map(|segment| crate::spi::uuid_to_pgrx(segment.segment_id))
+        .collect();
+    let unknown = crate::catalog::owner::with_extension_owner(|| {
+        pgrx::Spi::get_one_with_args::<Vec<i16>>(
+            "SELECT coalesce(array_agg(DISTINCT c.column_id), '{}')
+             FROM unnest($1::uuid[]) m(segment_id) CROSS JOIN unnest($2::smallint[]) c(column_id)
+             WHERE NOT EXISTS (SELECT 1 FROM koldstore.cold_segment_index i
+                               WHERE i.segment_id = m.segment_id AND i.column_id = c.column_id
+                                 AND i.codec_version = $3::smallint)",
+            &[segment_ids.into(), printed_columns.into(), i32::from(current).into()],
+        )
+        .map_err(|error| error.to_string())
+    })??;
+    Ok(unknown.unwrap_or_default())
+}
+
 fn list_active_segments(
     table_oid: pgrx::pg_sys::Oid,
     ctx: &FlushPreparedContext,

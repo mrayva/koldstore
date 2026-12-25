@@ -766,6 +766,8 @@ WHERE csi.table_oid = $1::oid
   AND csi.scope_key = $2::text
   AND csi.segment_id = ANY($3::uuid[])
   AND csi.column_id = ANY($4::smallint[])
+  -- $5[i]: the codec the reader expects for column $4[i]
+  AND csi.codec_version = ($5::smallint[])[array_position($4::smallint[], csi.column_id)]
   AND cs.status = 'active'
 ORDER BY csi.segment_id, csi.column_id
 "#,
@@ -773,6 +775,7 @@ ORDER BY csi.segment_id, csi.column_id
             SqlParamType::Oid,
             SqlParamType::Text,
             SqlParamType::UuidArray,
+            SqlParamType::SmallIntArray,
             SqlParamType::SmallIntArray,
         ],
     )
@@ -1650,12 +1653,16 @@ mod tests {
         assert!(!packed.sql.contains("encode("));
         assert!(packed.sql.contains("csi.row_group_null_counts"));
         assert!(packed.sql.contains("csi.segment_id = ANY($3::uuid[])"));
+        assert!(packed
+            .sql
+            .contains("csi.codec_version = ($5::smallint[])[array_position($4::smallint[], csi.column_id)]"));
         assert_eq!(
             packed.param_types,
             vec![
                 SqlParamType::Oid,
                 SqlParamType::Text,
                 SqlParamType::UuidArray,
+                SqlParamType::SmallIntArray,
                 SqlParamType::SmallIntArray,
             ]
         );
