@@ -125,6 +125,16 @@
             "foreign_keys": [
             ]
         },
+        "table_statistics": {
+            "create": "CREATE TABLE koldstore.table_statistics (table_oid oid NOT NULL, analyzed_at timestamp with time zone DEFAULT now() NOT NULL, sample_rows integer, total_rows double precision NOT NULL, change_count bigint NOT NULL)",
+            "indexes": [
+            ],
+            "constraints": [
+                "ALTER TABLE koldstore.table_statistics ADD CONSTRAINT table_statistics_pkey PRIMARY KEY (table_oid)"
+            ],
+            "foreign_keys": [
+            ]
+        },
         "table_prefix_pins": {
             "create": "CREATE TABLE koldstore.table_prefix_pins (table_oid oid NOT NULL, prefix text NOT NULL)",
             "indexes": [
@@ -559,6 +569,12 @@
             "unsupported": false,
             "needs_default": true
         },
+        "column table_statistics.sample_rows integer": {
+            "add": "ALTER TABLE koldstore.table_statistics ADD COLUMN sample_rows integer",
+            "table": "table_statistics",
+            "unsupported": false,
+            "needs_default": false
+        },
         "column cold_segments.max_seq bigint not null": {
             "add": "ALTER TABLE koldstore.cold_segments ADD COLUMN max_seq bigint",
             "table": "cold_segments",
@@ -721,6 +737,12 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column table_statistics.table_oid oid not null": {
+            "add": "ALTER TABLE koldstore.table_statistics ADD COLUMN table_oid oid",
+            "table": "table_statistics",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column cold_segment_index.type_oid oid not null": {
             "add": "ALTER TABLE koldstore.cold_segment_index ADD COLUMN type_oid oid",
             "table": "cold_segment_index",
@@ -856,6 +878,12 @@
         "column pending_cold_masks.source_xid bigint not null": {
             "add": "ALTER TABLE koldstore.pending_cold_masks ADD COLUMN source_xid bigint",
             "table": "pending_cold_masks",
+            "unsupported": false,
+            "needs_default": true
+        },
+        "column table_statistics.change_count bigint not null": {
+            "add": "ALTER TABLE koldstore.table_statistics ADD COLUMN change_count bigint",
+            "table": "table_statistics",
             "unsupported": false,
             "needs_default": true
         },
@@ -1021,6 +1049,12 @@
             "unsupported": false,
             "needs_default": false
         },
+        "column table_statistics.total_rows double precision not null": {
+            "add": "ALTER TABLE koldstore.table_statistics ADD COLUMN total_rows double precision",
+            "table": "table_statistics",
+            "unsupported": false,
+            "needs_default": true
+        },
         "column cold_segment_order_index.bounds_exact boolean not null": {
             "add": "ALTER TABLE koldstore.cold_segment_order_index ADD COLUMN bounds_exact boolean",
             "table": "cold_segment_order_index",
@@ -1078,6 +1112,12 @@
         "column dump_metadata.prepared_at timestamp with time zone not null": {
             "add": "ALTER TABLE koldstore.dump_metadata ADD COLUMN prepared_at timestamp with time zone DEFAULT now() NOT NULL",
             "table": "dump_metadata",
+            "unsupported": false,
+            "needs_default": false
+        },
+        "column table_statistics.analyzed_at timestamp with time zone not null": {
+            "add": "ALTER TABLE koldstore.table_statistics ADD COLUMN analyzed_at timestamp with time zone DEFAULT now() NOT NULL",
+            "table": "table_statistics",
             "unsupported": false,
             "needs_default": false
         },

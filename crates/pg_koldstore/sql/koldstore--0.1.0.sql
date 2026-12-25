@@ -243,6 +243,18 @@ SELECT pg_catalog.pg_extension_config_dump(
   'WHERE pg_catalog.current_setting(''koldstore.dump_cold_as_metadata'', true) = ''on'''
 );
 
+-- One row per table koldstore.analyze_table() has stored planner statistics for: what the
+-- maintenance worker compares against to decide when to refresh them. Not dumped: after a restore
+-- the statistics tables have no row here and are dropped (table oids change).
+CREATE TABLE IF NOT EXISTS koldstore.table_statistics (
+  table_oid oid PRIMARY KEY,
+  analyzed_at timestamptz NOT NULL DEFAULT now(),
+  sample_rows integer,
+  total_rows double precision NOT NULL,
+  change_count bigint NOT NULL
+);
+REVOKE ALL ON koldstore.table_statistics FROM PUBLIC;
+
 CREATE TABLE IF NOT EXISTS koldstore.cold_segments (
   segment_id uuid PRIMARY KEY,
   table_oid oid NOT NULL,

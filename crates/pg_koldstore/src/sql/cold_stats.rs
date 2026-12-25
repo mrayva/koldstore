@@ -20,7 +20,8 @@
 //! [`statistics_relation`]).
 //!
 //! The sample is drawn with a full merged read of the table, so its cost is that of a
-//! `SELECT count(*)`: run it after large flushes or on a schedule, not per statement.
+//! `SELECT count(*)`. The maintenance worker repeats it for a table once enough of the table has
+//! changed since ([`refresh_tick`], what it compares against kept in `koldstore.table_statistics`).
 
 use std::ffi::CString;
 
@@ -91,6 +92,15 @@ pub fn clear_table_statistics_pg(table_name: pgrx::PgRelation) -> bool {
 ///
 /// Returns an error when the `DROP TABLE` fails.
 pub(crate) fn drop_statistics_table(table_oid: pg_sys::Oid) -> Result<(), String> {
+    if state_table_exists()? {
+        crate::catalog::owner::with_extension_owner(|| {
+            pgrx::Spi::run_with_args(
+                "DELETE FROM koldstore.table_statistics WHERE table_oid = $1",
+                &[DatumWithOid::from(table_oid)],
+            )
+            .map_err(|error| error.to_string())
+        })??;
+    }
     if statistics_relation(table_oid).is_none() {
         return Ok(());
     }
@@ -125,7 +135,6 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     let shape = json_query(
         "SELECT jsonb_build_object(
              'relation', format('%I.%I', n.nspname, c.relname),
-             'hot_rows', GREATEST(COALESCE(s.n_live_tup, 0), 0),
              'statistics_target', current_setting('default_statistics_target')::int,
              'columns', COALESCE((
                  SELECT jsonb_agg(jsonb_build_object(
@@ -138,7 +147,6 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
          )::text
          FROM pg_class c
          JOIN pg_namespace n ON n.oid = c.relnamespace
-         LEFT JOIN pg_stat_all_tables s ON s.relid = c.oid
          WHERE c.oid = $1",
         &[DatumWithOid::from(table)],
     )?;
@@ -147,9 +155,9 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     if columns.is_empty() {
         return Err("table has no columns".to_string());
     }
-    let hot_rows = shape["hot_rows"].as_f64().unwrap_or(0.0);
+    let hot_rows = hot_row_estimate(table)?;
     let cold_rows = crate::catalog::cache::cached_cold_row_count_hint(table).unwrap_or(0) as f64;
-    let estimated_rows = (hot_rows + cold_rows).max(1.0);
+    let estimated_rows = estimated_total_rows(table)?;
     let target = shape["statistics_target"].as_i64().unwrap_or(100).max(1);
     let sample_target = match sample_rows {
         Some(rows) if rows > 0 => f64::from(rows),
@@ -210,6 +218,7 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     };
     crate::catalog::owner::with_extension_owner(|| run(&format!("TRUNCATE {statistics_table}")))??;
     crate::catalog::cache::invalidate_table_globally(table);
+    record_state(table, sample_rows, estimated_rows)?;
 
     Ok(json!({
         "table": relation,
@@ -223,6 +232,140 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     }))
 }
 
+/// True when `koldstore.table_statistics` exists (a database whose extension predates it gets it
+/// from `koldstore.sync_sql_objects`; without it statistics are never refreshed automatically).
+fn state_table_exists() -> Result<bool, String> {
+    Ok(crate::spi::select_one_sql::<bool>("SELECT to_regclass('koldstore.table_statistics') IS NOT NULL", &[])
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false))
+}
+
+/// The hot heap's cumulative inserted plus updated row count (PostgreSQL's activity statistics).
+fn hot_change_count(table: pg_sys::Oid) -> Result<i64, String> {
+    Ok(crate::spi::select_one_sql::<i64>(
+        "SELECT COALESCE(n_tup_ins + n_tup_upd, 0)::bigint FROM pg_stat_all_tables WHERE relid = $1",
+        &[DatumWithOid::from(table)],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or(0))
+}
+
+/// The hot heap's row count as koldstore keeps it (`koldstore.manifest`, updated at commit and by
+/// each flush); PostgreSQL's `n_live_tup` when there is none. `n_live_tup` lags: a backend
+/// publishes its counts only a second or so after it goes idle, so right after a flush it still
+/// counts the rows the flush moved out.
+fn hot_row_estimate(table: pg_sys::Oid) -> Result<f64, String> {
+    let rows = crate::spi::select_one_sql::<i64>(
+        "SELECT COALESCE( \
+           (SELECT GREATEST(hot_row_count, 0) FROM koldstore.manifest WHERE table_oid = $1), \
+           (SELECT GREATEST(n_live_tup, 0) FROM pg_stat_all_tables WHERE relid = $1), 0)::bigint",
+        &[DatumWithOid::from(table)],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or(0);
+    Ok(rows.max(0) as f64)
+}
+
+/// The table's live row estimate: the hot heap's plus the cold rows'. Recorded at analyze time
+/// and compared with the same estimate later, so the two never differ for want of changes.
+fn estimated_total_rows(table: pg_sys::Oid) -> Result<f64, String> {
+    let cold = crate::catalog::cache::cached_cold_row_count_hint(table).unwrap_or(0).max(0);
+    Ok((hot_row_estimate(table)? + cold as f64).max(1.0))
+}
+
+/// Records what the statistics of `table` were computed from, for [`refresh_tick`].
+fn record_state(table: pg_sys::Oid, sample_rows: Option<i32>, total_rows: f64) -> Result<(), String> {
+    if !state_table_exists()? {
+        return Ok(());
+    }
+    let change_count = hot_change_count(table)?;
+    crate::catalog::owner::with_extension_owner(|| {
+        pgrx::Spi::run_with_args(
+            "INSERT INTO koldstore.table_statistics (table_oid, analyzed_at, sample_rows, total_rows, change_count) \
+             VALUES ($1, now(), $2, $3, $4) \
+             ON CONFLICT (table_oid) DO UPDATE SET analyzed_at = EXCLUDED.analyzed_at, \
+               sample_rows = EXCLUDED.sample_rows, total_rows = EXCLUDED.total_rows, \
+               change_count = EXCLUDED.change_count",
+            &[
+                DatumWithOid::from(table),
+                DatumWithOid::from(sample_rows.filter(|rows| *rows > 0)),
+                DatumWithOid::from(total_rows),
+                DatumWithOid::from(change_count),
+            ],
+        )
+        .map_err(|error| error.to_string())
+    })?
+}
+
+/// Rows changed since `table` was last analyzed: inserted or updated rows of the hot heap (a
+/// flush moves rows without adding any), or the change in the table's row count (deletes,
+/// imports), whichever is larger. Activity statistics that were reset count in full.
+fn changes_since_analyze(table: pg_sys::Oid, total_then: f64, changes_then: i64) -> Result<f64, String> {
+    let changes_now = hot_change_count(table)?;
+    let written = if changes_now >= changes_then { changes_now - changes_then } else { changes_now };
+    let total_now = estimated_total_rows(table)?;
+    Ok((written as f64).max((total_now - total_then).abs()))
+}
+
+/// One pass of the maintenance worker: refreshes the statistics of the analyzed table that is
+/// most out of date, if any has changed by more than `koldstore.cold_statistics_refresh_threshold`
+/// plus `koldstore.cold_statistics_refresh_scale_factor` times its rows. One table per pass, since
+/// each refresh reads the whole table. Also drops statistics left without their table.
+///
+/// # Errors
+///
+/// Returns an error when the catalog cannot be read or the refresh fails.
+pub(crate) fn refresh_tick() -> Result<Option<Value>, String> {
+    if !crate::guc::cold_statistics_auto_refresh() || !state_table_exists()? {
+        return Ok(None);
+    }
+    let has_statistics_schema = crate::spi::select_one_sql::<bool>(
+        "SELECT to_regnamespace($1) IS NOT NULL",
+        &[DatumWithOid::from(STATISTICS_SCHEMA)],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or(false);
+    if !has_statistics_schema {
+        return Ok(None);
+    }
+    crate::catalog::owner::with_extension_owner(drop_orphaned_statistics_tables)??;
+
+    let rows = json_query(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                 'table_oid', table_oid::bigint, 'sample_rows', sample_rows,
+                 'total_rows', total_rows, 'change_count', change_count)
+                 ORDER BY analyzed_at), '[]'::jsonb)::text
+         FROM koldstore.table_statistics",
+        &[],
+    )?;
+    let (threshold, scale_factor) = crate::guc::cold_statistics_refresh_limits();
+    let mut stalest: Option<(f64, pg_sys::Oid, Option<i32>, f64)> = None;
+    for row in rows.as_array().into_iter().flatten() {
+        let Some(oid) = row["table_oid"].as_u64().and_then(|value| u32::try_from(value).ok()) else {
+            continue;
+        };
+        let table = pg_sys::Oid::from(oid);
+        let total_then = row["total_rows"].as_f64().unwrap_or(0.0).max(0.0);
+        let changes_then = row["change_count"].as_i64().unwrap_or(0);
+        let changed = changes_since_analyze(table, total_then, changes_then)?;
+        let limit = threshold + scale_factor * total_then;
+        if changed <= limit {
+            continue;
+        }
+        let over = changed / limit.max(1.0);
+        if stalest.as_ref().is_none_or(|(best, ..)| over > *best) {
+            let sample_rows = row["sample_rows"].as_i64().and_then(|value| i32::try_from(value).ok());
+            stalest = Some((over, table, sample_rows, changed));
+        }
+    }
+    let Some((_, table, sample_rows, changed)) = stalest else {
+        return Ok(None);
+    };
+    let mut report = analyze_value(table, sample_rows)?;
+    report["changed_rows"] = json!(changed.round());
+    Ok(Some(report))
+}
+
 fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -230,14 +373,35 @@ fn quote_literal(text: &str) -> String {
 /// Drops statistics tables whose managed table is gone or no longer managed (for example after
 /// a dump and restore gave the table a new OID).
 fn drop_orphaned_statistics_tables() -> Result<(), String> {
+    // With `koldstore.table_statistics` present a statistics table also needs its row there:
+    // that table is not dumped, so after a restore (new table oids, a statistics table possibly
+    // named after an unrelated table's oid) none has one.
+    let with_state = state_table_exists()?;
+    let state_condition = if with_state {
+        " OR NOT EXISTS (SELECT 1 FROM koldstore.table_statistics t \
+                         WHERE t.table_oid::text = substr(c.relname, 2))"
+    } else {
+        ""
+    };
     let orphans = json_query(
-        "SELECT COALESCE(jsonb_agg(format('%I.%I', n.nspname, c.relname)), '[]'::jsonb)::text
-         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-         WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relname ~ '^s[0-9]+$'
-           AND NOT EXISTS (SELECT 1 FROM koldstore.schemas s
-                           WHERE s.active AND s.table_oid::text = substr(c.relname, 2))",
+        &format!(
+            "SELECT COALESCE(jsonb_agg(format('%I.%I', n.nspname, c.relname)), '[]'::jsonb)::text
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relname ~ '^s[0-9]+$'
+               AND (NOT EXISTS (SELECT 1 FROM koldstore.schemas s
+                                WHERE s.active AND s.table_oid::text = substr(c.relname, 2)){state_condition})"
+        ),
         &[DatumWithOid::from(STATISTICS_SCHEMA)],
     )?;
+    if with_state {
+        run(&format!(
+            "DELETE FROM koldstore.table_statistics t WHERE NOT EXISTS ( \
+               SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+               WHERE n.nspname = {} AND c.relname = 's' || t.table_oid::text) \
+             OR NOT EXISTS (SELECT 1 FROM koldstore.schemas s WHERE s.active AND s.table_oid = t.table_oid)",
+            quote_literal(STATISTICS_SCHEMA)
+        ))?;
+    }
     for orphan in orphans.as_array().into_iter().flatten() {
         if let Some(name) = orphan.as_str() {
             run(&format!("DROP TABLE IF EXISTS {name}"))?;

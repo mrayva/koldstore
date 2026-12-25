@@ -675,6 +675,18 @@ SECURITY DEFINER
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'rebuild_segment_summaries_pg_wrapper';
 
+-- One row per table koldstore.analyze_table() has stored planner statistics for: what the
+-- maintenance worker compares against to decide when to refresh them. Not dumped: after a restore
+-- the statistics tables have no row here and are dropped (table oids change).
+CREATE TABLE IF NOT EXISTS koldstore.table_statistics (
+  table_oid oid PRIMARY KEY,
+  analyzed_at timestamptz NOT NULL DEFAULT now(),
+  sample_rows integer,
+  total_rows double precision NOT NULL,
+  change_count bigint NOT NULL
+);
+REVOKE ALL ON koldstore.table_statistics FROM PUBLIC;
+
 -- Planner statistics covering cold rows (stored in koldstore_stats, created on first use).
 CREATE FUNCTION koldstore."analyze_table"(
 	"table_name" regclass,

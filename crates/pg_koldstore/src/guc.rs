@@ -31,6 +31,12 @@ static ENABLE_MERGE_SCAN: GucSetting<bool> = GucSetting::<bool>::new(true);
 #[cfg(feature = "pg")]
 static USE_COLD_STATISTICS: GucSetting<bool> = GucSetting::<bool>::new(true);
 #[cfg(feature = "pg")]
+static COLD_STATISTICS_AUTO_REFRESH: GucSetting<bool> = GucSetting::<bool>::new(true);
+#[cfg(feature = "pg")]
+static COLD_STATISTICS_REFRESH_THRESHOLD: GucSetting<i32> = GucSetting::<i32>::new(1000);
+#[cfg(feature = "pg")]
+static COLD_STATISTICS_REFRESH_SCALE_FACTOR: GucSetting<f64> = GucSetting::<f64>::new(0.1);
+#[cfg(feature = "pg")]
 static ALLOW_SAME_TXN_COLD_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 #[cfg(feature = "pg")]
 static GUARD_SCAN_WRITES: GucSetting<bool> = GucSetting::<bool>::new(true);
@@ -221,6 +227,34 @@ pub fn define_gucs() {
         c"koldstore.analyze_table samples hot and cold rows and stores column statistics for the whole table. When on (default), the planner uses them in place of the table's own hot-only statistics and counts the cold rows in the table's size. Tables never analyzed that way are unaffected. Turn off to plan with the hot-only statistics again.",
         &USE_COLD_STATISTICS,
         GucContext::Userset,
+        flags,
+    );
+    GucRegistry::define_bool_guc(
+        c"koldstore.cold_statistics_auto_refresh",
+        c"Refreshes the statistics koldstore.analyze_table() stored, from the maintenance worker.",
+        c"On (default). Each database's maintenance worker re-runs koldstore.analyze_table() (with the sample size last used) for one analyzed table per pass whose rows changed by more than koldstore.cold_statistics_refresh_threshold plus koldstore.cold_statistics_refresh_scale_factor times its row count since it was last analyzed. Tables never analyzed are left alone.",
+        &COLD_STATISTICS_AUTO_REFRESH,
+        GucContext::Sighup,
+        flags,
+    );
+    GucRegistry::define_int_guc(
+        c"koldstore.cold_statistics_refresh_threshold",
+        c"Changed rows, besides the scale factor, before cold statistics are refreshed.",
+        c"Like autovacuum_analyze_threshold. Changed rows are the rows inserted or updated since the last koldstore.analyze_table(), or the change in the table's row count when that is larger.",
+        &COLD_STATISTICS_REFRESH_THRESHOLD,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        flags,
+    );
+    GucRegistry::define_float_guc(
+        c"koldstore.cold_statistics_refresh_scale_factor",
+        c"Fraction of a table's rows that must change before its cold statistics are refreshed.",
+        c"Like autovacuum_analyze_scale_factor; 0.1 (default) is 10% of the rows counted at the last koldstore.analyze_table().",
+        &COLD_STATISTICS_REFRESH_SCALE_FACTOR,
+        0.0,
+        100.0,
+        GucContext::Sighup,
         flags,
     );
     GucRegistry::define_bool_guc(
@@ -1305,6 +1339,35 @@ pub fn reject_serializable_cold_reads() -> bool {
 
 /// Whether the planner uses the statistics from `koldstore.analyze_table`.
 #[must_use]
+/// `koldstore.cold_statistics_auto_refresh`.
+pub fn cold_statistics_auto_refresh() -> bool {
+    #[cfg(feature = "pg")]
+    {
+        COLD_STATISTICS_AUTO_REFRESH.get()
+    }
+
+    #[cfg(not(feature = "pg"))]
+    {
+        false
+    }
+}
+
+/// `koldstore.cold_statistics_refresh_threshold` and `..._scale_factor`.
+pub fn cold_statistics_refresh_limits() -> (f64, f64) {
+    #[cfg(feature = "pg")]
+    {
+        (
+            f64::from(COLD_STATISTICS_REFRESH_THRESHOLD.get().max(0)),
+            COLD_STATISTICS_REFRESH_SCALE_FACTOR.get().max(0.0),
+        )
+    }
+
+    #[cfg(not(feature = "pg"))]
+    {
+        (1000.0, 0.1)
+    }
+}
+
 pub fn use_cold_statistics() -> bool {
     #[cfg(feature = "pg")]
     {

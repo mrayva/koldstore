@@ -383,7 +383,8 @@ into nested loops or undersized hash tables.
 Since 2026-12-25 `koldstore.analyze_table()` ([SQL API](sql-api.md)) stores statistics
 over the whole table, cold rows included, and the planner uses them for the table's
 columns, for the cold side of `KoldMergeScan`'s estimate, and for the table size. They
-are a snapshot taken by a full read of the table and are not refreshed automatically;
+are taken by a full read of the table, and the maintenance worker repeats that read once
+enough of the table has changed (one table per pass);
 `shared` tables only, and not for partitioned parents. Without them, everything above
 still applies.
 
@@ -809,7 +810,7 @@ and a small-host checklist.
 | Feature | Hot rows | Cold rows |
 |---------|----------|-----------|
 | Supported `SELECT` shapes | Yes | Yes, through `KoldMergeScan` |
-| Planner column statistics (`ANALYZE`) | Yes | With `koldstore.analyze_table()` (a snapshot, refreshed by calling it again); otherwise row counts and cold min/max only |
+| Planner column statistics (`ANALYZE`) | Yes | With `koldstore.analyze_table()` (refreshed by the maintenance worker as the table changes); otherwise row counts and cold min/max only |
 | Primary key enforcement | Yes | Yes (the insert guard refuses a key that exists hot or cold; reads return the newest version) |
 | `UNIQUE` (non-PK) | Yes | Yes (write guard, including partial and expression indexes) |
 | Foreign keys | Yes | Yes (outbound, inbound, managed or not; onto the PK or a non-PK unique key) |

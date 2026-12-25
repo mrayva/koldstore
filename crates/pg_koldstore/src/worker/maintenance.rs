@@ -220,6 +220,20 @@ fn run_auto_purge(database_oid: u32) {
             "koldstore maintenance worker db={database_oid}: compacted segment reap deferred: {error}"
         ),
     }
+    // Statistics from `koldstore.analyze_table` that the table's changes have made stale (see
+    // `sql::cold_stats::refresh_tick`); at most one table per pass.
+    match super::txn::run_recoverable("cold statistics refresh", crate::sql::cold_stats::refresh_tick) {
+        Ok(Some(report)) => pgrx::log!(
+            "koldstore maintenance worker db={database_oid}: refreshed statistics of {} (changed_rows={} sampled_rows={})",
+            report["table"].as_str().unwrap_or("?"),
+            report["changed_rows"],
+            report["sampled_rows"]
+        ),
+        Ok(None) => {}
+        Err(error) => pgrx::warning!(
+            "koldstore maintenance worker db={database_oid}: cold statistics refresh deferred: {error}"
+        ),
+    }
 }
 
 fn maintenance_due(database_oid: u32) -> bool {

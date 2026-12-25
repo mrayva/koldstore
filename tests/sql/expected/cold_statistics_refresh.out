@@ -1,0 +1,145 @@
+ALTER SYSTEM
+ALTER SYSTEM
+ALTER SYSTEM
+ reloaded
+----------
+ t
+(1 row)
+
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 1000
+ csr_managed
+-------------
+ t
+(1 row)
+
+ csr_caught_up
+---------------
+ t
+(1 row)
+
+ csr_flushed
+-------------
+ t
+(1 row)
+
+ counters_published
+--------------------
+ f
+(1 row)
+
+ sampled
+---------
+ 1000
+(1 row)
+
+ sample_rows | total_recorded | changes_recorded
+-------------+----------------+------------------
+       50000 |           1000 | t
+(1 row)
+
+ groups_at_first
+-----------------
+             100
+(1 row)
+
+INSERT 0 50
+ pg_sleep
+----------
+
+(1 row)
+
+ unchanged_under_threshold
+---------------------------
+ t
+(1 row)
+
+INSERT 0 500
+ refreshed
+-----------
+ t
+(1 row)
+
+ sample_kept | total_updated
+-------------+---------------
+       50000 |          1550
+(1 row)
+
+ groups_after_refresh
+----------------------
+                 1367
+(1 row)
+
+DELETE 1
+DO
+ orphan_dropped
+----------------
+ t
+(1 row)
+
+ back_to_hot_statistics
+------------------------
+ t
+(1 row)
+
+ analyzed_again
+----------------
+ t
+(1 row)
+
+ rows_after_analyze
+--------------------
+                  1
+(1 row)
+
+ cleared
+---------
+ t
+(1 row)
+
+ rows_after_clear
+------------------
+                0
+(1 row)
+
+ALTER SYSTEM
+ reloaded_off
+--------------
+ t
+(1 row)
+
+ analyzed_for_off
+------------------
+ t
+(1 row)
+
+INSERT 0 500
+ pg_sleep
+----------
+
+(1 row)
+
+ not_refreshed_when_off
+------------------------
+ t
+(1 row)
+
+DROP TABLE
+ rows_after_drop
+-----------------
+               0
+(1 row)
+
+DROP FUNCTION
+DROP FUNCTION
+ALTER SYSTEM
+ALTER SYSTEM
+ALTER SYSTEM
+ALTER SYSTEM
+ reset
+-------
+ t
+(1 row)
+
