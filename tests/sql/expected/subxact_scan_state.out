@@ -1,0 +1,123 @@
+CREATE TABLE
+INSERT 0 10
+ sxs_managed
+-------------
+ t
+(1 row)
+
+ sxs_caught_up
+---------------
+ t
+(1 row)
+
+ sxs_flushed
+-------------
+ t
+(1 row)
+
+INSERT 0 1
+ sxs_caught_up_2
+-----------------
+ t
+(1 row)
+
+ sxs_cold_rows
+---------------
+            10
+(1 row)
+
+CREATE FUNCTION
+ rows_with_caught_error | cold_rows_with_caught_error
+------------------------+-----------------------------
+                     11 |                          10
+(1 row)
+
+ ids_with_caught_error
+-----------------------
+ 1,2,9,10,11
+(1 row)
+
+CREATE FUNCTION
+ scan_in_rolled_back_block
+---------------------------
+                        11
+(1 row)
+
+CREATE FUNCTION
+ reset_seen
+------------
+ t
+(1 row)
+
+ outer_rows
+------------
+         11
+(1 row)
+
+ inner_counts
+--------------
+ 6
+(1 row)
+
+ id | later_rows
+----+------------
+  9 |          2
+ 10 |          1
+ 11 |          0
+(3 rows)
+
+CREATE FUNCTION
+ rows_with_nested_failing_scan
+-------------------------------
+                            11
+(1 row)
+
+CREATE FUNCTION
+ cursor_across_failed_block
+----------------------------
+ 1 caught then 2
+(1 row)
+
+CREATE FUNCTION
+ error_in_scan
+---------------
+ caught
+(1 row)
+
+ rows_after_error_in_scan | cold_after_error_in_scan
+--------------------------+--------------------------
+                       11 |                       10
+(1 row)
+
+CREATE FUNCTION
+                 cursor_fetch_fails
+-----------------------------------------------------
+ fetch failed, then: portal "<portal>" cannot be run
+(1 row)
+
+ rows_after_cursor_failure
+---------------------------
+                        11
+(1 row)
+
+BEGIN
+SAVEPOINT
+ in_savepoint
+--------------
+           11
+(1 row)
+
+ROLLBACK
+ after_rollback_to_savepoint
+-----------------------------
+                          11
+(1 row)
+
+COMMIT
+ sxs_unmanaged
+---------------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

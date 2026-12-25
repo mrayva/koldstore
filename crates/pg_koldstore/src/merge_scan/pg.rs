@@ -71,11 +71,57 @@ const PRIVATE_KNN_ROWS_INDEX: i32 = 9;
 const PRIVATE_KNN_QUERY_INDEX: i32 = 10;
 
 thread_local! {
-    static SCAN_STATES: RefCell<HashMap<usize, ScanExecutionState>> = RefCell::new(HashMap::new());
+    static SCAN_STATES: RefCell<HashMap<usize, ScanSlot>> = RefCell::new(HashMap::new());
     static DISABLE_HOOK: RefCell<bool> = const { RefCell::new(false) };
+    /// Planner-hook state saved as each subtransaction starts, restored if it aborts (see
+    /// [`merge_scan_subxact_callback`]).
+    static SUBXACT_HOOK_STATE: RefCell<Vec<SavedHookState>> = const { RefCell::new(Vec::new()) };
     /// Managed relations whose scans must stay plain heap scans (no KoldMergeScan
     /// path), while every other managed relation is still read hot + cold.
     static HOT_ONLY_RELATIONS: RefCell<Vec<pg_sys::Oid>> = const { RefCell::new(Vec::new()) };
+}
+
+/// [`DISABLE_HOOK`] and the length of [`HOT_ONLY_RELATIONS`] when subtransaction `subxact` started.
+///
+/// Both are set and restored by guards on the Rust stack. A PostgreSQL ERROR raised under one
+/// (in a scan's child plan, reached through a raw function pointer) longjmps past it to the
+/// nearest catch, so the guard never restores. When that catch is a subtransaction (a PL/pgSQL
+/// EXCEPTION block), aborting it restores the values saved here. Before 2026-12-24 nothing did:
+/// an error caught that way left the hook off for the rest of the session, which then planned
+/// every read of a managed table as a plain heap scan and silently saw only hot rows.
+struct SavedHookState {
+    subxact: pg_sys::SubTransactionId,
+    hook_disabled: bool,
+    hot_only_len: usize,
+}
+
+/// A [`SCAN_STATES`] entry.
+struct ScanSlot {
+    /// Subtransaction the executor initialized the node in.
+    subxact: pg_sys::SubTransactionId,
+    /// Set while [`next_scan_tuple`] runs the scan, to the subtransaction it started in. Still set
+    /// after an abort means an ERROR longjmped out of the fetch.
+    fetching: Option<pg_sys::SubTransactionId>,
+    /// Boxed so its address holds while the fetch runs without the map borrowed: the fetch runs
+    /// the child plan, whose quals can call functions that start other merge scans.
+    state: Box<RefCell<ScanExecutionState>>,
+}
+
+impl ScanSlot {
+    fn new(subxact: pg_sys::SubTransactionId, state: ScanExecutionState) -> Self {
+        Self {
+            subxact,
+            fetching: None,
+            state: Box::new(RefCell::new(state)),
+        }
+    }
+
+    /// Whether an abort of `aborted` (`None`: the whole transaction) ends this scan.
+    fn ends_with(&self, aborted: Option<pg_sys::SubTransactionId>) -> bool {
+        aborted.is_none_or(|aborted| {
+            self.subxact >= aborted || self.fetching.is_some_and(|since| since >= aborted)
+        })
+    }
 }
 
 /// Marks `relation` hot-only for planning while alive (restored on drop, so an
@@ -215,6 +261,9 @@ struct KoldMergeScanState {
     /// One-shot slot stashed for exact-PK hits that still need ExecScan projection.
     prefetched_slot: *mut pg_sys::TupleTableSlot,
     eflags: c_int,
+    /// Subtransaction the executor initialized this node in; a [`SCAN_STATES`] entry carries it
+    /// even when it is created later, on the first fetch.
+    init_subxact: pg_sys::SubTransactionId,
 }
 
 /// Allocation-free exact-PK probe lifecycle.
@@ -341,7 +390,15 @@ pub fn register_custom_scan_hooks() {
 /// Portal abort deletes the query AllocSet that [`ScanMemory`] wraps. Disowning
 /// prevents a second `MemoryContextDelete` when the next statement drops the
 /// stale [`SCAN_STATES`] entry (otherwise glibc aborts the backend).
-fn abandon_scan_states_after_abort() {
+///
+/// `from_subxact` `None` (the transaction aborted) abandons every scan. A
+/// subtransaction abort abandons only the scans created in that subtransaction
+/// or one nested in it (subtransaction ids only grow, so those are the ids at or
+/// above it): a scan of an enclosing query is still running. Before 2026-12-24
+/// every scan was abandoned, so a function in a scan's quals that caught an
+/// error (rolling back its own subtransaction) ended that scan silently and
+/// its remaining rows, the cold ones included, were never returned.
+fn abandon_scan_states_after_abort(from_subxact: Option<pg_sys::SubTransactionId>) {
     SCAN_STATES.with(|states| {
         let Ok(mut states) = states.try_borrow_mut() else {
             // A longjmp left a live RefMut; force-clearing would panic under
@@ -349,15 +406,57 @@ fn abandon_scan_states_after_abort() {
             // a later abort with a free borrow still scrubs.
             return;
         };
-        for (_, mut scan) in states.drain() {
-            if let Some(memory) = scan.memory.as_mut() {
-                memory.disown();
+        let abandoned: Vec<usize> = states
+            .iter()
+            .filter(|(_, slot)| slot.ends_with(from_subxact))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in abandoned {
+            if let Some(slot) = states.remove(&key) {
+                // An ERROR that longjmped out of the fetch leaves its RefCell marked borrowed. That
+                // frame is gone; `into_inner` takes the state without checking the flag.
+                let mut scan = slot.state.into_inner();
+                if let Some(memory) = scan.memory.as_mut() {
+                    memory.disown();
+                }
+                // Drop remaining Rust/Arrow state normally.
+                drop(scan);
             }
-            // Drop remaining Rust/Arrow state normally.
-            drop(scan);
         }
     });
-    profile::abandon_completed_explain_states();
+    profile::abandon_completed_explain_states(from_subxact);
+}
+
+/// Restores [`DISABLE_HOOK`] and [`HOT_ONLY_RELATIONS`] after an abort: to their values when
+/// subtransaction `from_subxact` started, or cleared when the transaction aborted (`None`).
+fn reset_hook_state_after_abort(from_subxact: Option<pg_sys::SubTransactionId>) {
+    let restore = SUBXACT_HOOK_STATE.with(|saved| {
+        let Ok(mut saved) = saved.try_borrow_mut() else {
+            return None;
+        };
+        let Some(aborted) = from_subxact else {
+            saved.clear();
+            return Some((false, 0));
+        };
+        let position = saved.iter().position(|state| state.subxact >= aborted)?;
+        let state = &saved[position];
+        let restore = (state.hook_disabled, state.hot_only_len);
+        saved.truncate(position);
+        Some(restore)
+    });
+    let Some((hook_disabled, hot_only_len)) = restore else {
+        return;
+    };
+    DISABLE_HOOK.with(|disabled| {
+        if let Ok(mut disabled) = disabled.try_borrow_mut() {
+            *disabled = hook_disabled;
+        }
+    });
+    HOT_ONLY_RELATIONS.with(|relations| {
+        if let Ok(mut relations) = relations.try_borrow_mut() {
+            relations.truncate(hot_only_len);
+        }
+    });
 }
 
 #[pgrx::pg_guard]
@@ -371,7 +470,8 @@ unsafe extern "C-unwind" fn merge_scan_xact_callback(
     crate::thread_guard::apply_deferred_invalidations();
     match event {
         pg_sys::XactEvent::XACT_EVENT_ABORT | pg_sys::XactEvent::XACT_EVENT_PARALLEL_ABORT => {
-            abandon_scan_states_after_abort();
+            abandon_scan_states_after_abort(None);
+            reset_hook_state_after_abort(None);
             crate::txn_writes::clear();
             crate::hooks::hydrate_on_write::release_locks();
             crate::hooks::hydrate_on_write::clear_covered();
@@ -381,6 +481,11 @@ unsafe extern "C-unwind" fn merge_scan_xact_callback(
         pg_sys::XactEvent::XACT_EVENT_COMMIT
         | pg_sys::XactEvent::XACT_EVENT_PARALLEL_COMMIT
         | pg_sys::XactEvent::XACT_EVENT_PREPARE => {
+            SUBXACT_HOOK_STATE.with(|saved| {
+                if let Ok(mut saved) = saved.try_borrow_mut() {
+                    saved.clear();
+                }
+            });
             crate::txn_writes::clear();
             crate::hooks::hydrate_on_write::release_locks();
             crate::hooks::hydrate_on_write::clear_covered();
@@ -402,12 +507,27 @@ unsafe extern "C-unwind" fn merge_scan_subxact_callback(
         return;
     }
     match event {
+        pg_sys::SubXactEvent::SUBXACT_EVENT_START_SUB => {
+            let hook_disabled = DISABLE_HOOK.with(|disabled| disabled.try_borrow().map(|d| *d).unwrap_or(false));
+            let hot_only_len = HOT_ONLY_RELATIONS.with(|relations| relations.try_borrow().map(|r| r.len()).unwrap_or(0));
+            SUBXACT_HOOK_STATE.with(|saved| {
+                if let Ok(mut saved) = saved.try_borrow_mut() {
+                    saved.push(SavedHookState { subxact: my_subid, hook_disabled, hot_only_len });
+                }
+            });
+        }
         pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB => {
-            abandon_scan_states_after_abort();
+            abandon_scan_states_after_abort(Some(my_subid));
+            reset_hook_state_after_abort(Some(my_subid));
             crate::txn_writes::on_subxact_abort(my_subid);
             crate::hooks::upsert_hydrate::on_subxact_abort(my_subid);
         }
         pg_sys::SubXactEvent::SUBXACT_EVENT_COMMIT_SUB => {
+            SUBXACT_HOOK_STATE.with(|saved| {
+                if let Ok(mut saved) = saved.try_borrow_mut() {
+                    saved.retain(|state| state.subxact < my_subid);
+                }
+            });
             crate::txn_writes::on_subxact_commit(my_subid, parent_subid);
         }
         _ => {}
@@ -876,6 +996,7 @@ unsafe extern "C-unwind" fn create_custom_scan_state(
     (*state).methods = &raw const EXEC_METHODS;
     (*provider).hot_probe = HotProbeState::Disabled;
     (*provider).prefetched_slot = std::ptr::null_mut();
+    (*provider).init_subxact = pg_sys::GetCurrentSubTransactionId();
     #[cfg(not(feature = "pg15"))]
     {
         (*state).slotOps = &raw const pg_sys::TTSOpsVirtual;
@@ -1024,16 +1145,19 @@ unsafe fn store_profiled_hot_hit(
     SCAN_STATES.with(|states| {
         states.borrow_mut().insert(
             node as usize,
-            ScanExecutionState {
-                mode: ScanEmitMode::HotChild {
-                    prefetched: Some(child_slot),
+            ScanSlot::new(
+                (*KoldMergeScanState::from_custom(node)).init_subxact,
+                ScanExecutionState {
+                    mode: ScanEmitMode::HotChild {
+                        prefetched: Some(child_slot),
+                    },
+                    cold_profile,
+                    hot_plan_label,
+                    emit_path: EmitPath::HotChild,
+                    execution,
+                    memory: None,
                 },
-                cold_profile,
-                hot_plan_label,
-                emit_path: EmitPath::HotChild,
-                execution,
-                memory: None,
-            },
+            ),
         );
     });
 }
@@ -1206,14 +1330,17 @@ unsafe fn initialize_fallback_scan(
     SCAN_STATES.with(|states| {
         states.borrow_mut().insert(
             node as usize,
-            ScanExecutionState {
-                mode,
-                cold_profile,
-                hot_plan_label,
-                emit_path,
-                execution,
-                memory: Some(memory),
-            },
+            ScanSlot::new(
+                (*KoldMergeScanState::from_custom(node)).init_subxact,
+                ScanExecutionState {
+                    mode,
+                    cold_profile,
+                    hot_plan_label,
+                    emit_path,
+                    execution,
+                    memory: Some(memory),
+                },
+            ),
         );
     });
 }
@@ -1292,7 +1419,7 @@ unsafe extern "C-unwind" fn exec_custom_scan(
         states
             .borrow()
             .get(&(node as usize))
-            .is_some_and(|scan| matches!(scan.mode, ScanEmitMode::HotChild { .. }))
+            .is_some_and(|slot| matches!(slot.state.borrow().mode, ScanEmitMode::HotChild { .. }))
     });
 
     if use_child {
@@ -1322,15 +1449,29 @@ unsafe extern "C-unwind" fn next_scan_tuple(
         return std::ptr::null_mut();
     }
 
-    // Resolve the Result outside the RefCell borrow so `pgrx::error!` (ereport /
-    // unwind) never longjmps while `SCAN_STATES` is borrowed.
-    let outcome = SCAN_STATES.with(|states| {
+    // The fetch runs the child plan, which can raise an ERROR (a longjmp past this frame) or call
+    // functions that start other merge scans, so it runs without `SCAN_STATES` borrowed: only this
+    // scan's own boxed state is. `fetching` marks the fetch for an abort that interrupts it.
+    let key = node as usize;
+    let fetch_subxact = pg_sys::GetCurrentSubTransactionId();
+    let state = SCAN_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        states
-            .get_mut(&(node as usize))
-            .map(|scan| scan.store_next_row(slot))
+        let slot = states.get_mut(&key)?;
+        slot.fetching = Some(fetch_subxact);
+        Some(&raw const *slot.state)
+    });
+    // SAFETY: the box is freed only by `end_custom_scan` for this node (not while it is being
+    // fetched), by a new scan at this node's address (likewise), or by an abort that ends this
+    // scan, which only follows an ERROR that has already left this frame.
+    let outcome = state.map(|state| (*state).borrow_mut().store_next_row(slot));
+    SCAN_STATES.with(|states| {
+        if let Some(slot) = states.borrow_mut().get_mut(&key) {
+            slot.fetching = None;
+        }
     });
 
+    // Resolved outside every borrow so `pgrx::error!` (ereport / unwind) never longjmps while one
+    // is held.
     match outcome {
         Some(Ok(true)) => stamp_table_oid(node, slot),
         Some(Ok(false)) | None => std::ptr::null_mut(),
@@ -1360,7 +1501,8 @@ unsafe extern "C-unwind" fn end_custom_scan(node: *mut pg_sys::CustomScanState) 
             // ExecClearTuple *after* EndCustomScan.
             clear_custom_scan_slots(node);
             SCAN_STATES.with(|states| {
-                if let Some(mut scan) = states.borrow_mut().remove(&(node as usize)) {
+                let removed = states.borrow_mut().remove(&(node as usize));
+                if let Some(mut scan) = removed.map(|slot| slot.state.into_inner()) {
                     if let Some(mut execution) = scan.execution.take() {
                         if scan.emit_path == EmitPath::HotChild {
                             if let Some(rows) = hot_child_instrumented_rows(node) {
@@ -1458,7 +1600,8 @@ unsafe extern "C-unwind" fn rescan_custom_scan(node: *mut pg_sys::CustomScanStat
         (*provider).hot_probe = HotProbeState::Pending;
     }
     SCAN_STATES.with(|states| {
-        if let Some(scan) = states.borrow_mut().get_mut(&(node as usize)) {
+        if let Some(slot) = states.borrow_mut().get_mut(&(node as usize)) {
+            let scan = slot.state.get_mut();
             match &mut scan.mode {
                 ScanEmitMode::Buffer { next, .. } => *next = 0,
                 ScanEmitMode::Stream { stream, .. } => {
@@ -1512,7 +1655,8 @@ unsafe extern "C-unwind" fn explain_custom_scan(
 
     let execution_meta = if (*es).analyze {
         let active = SCAN_STATES.with(|states| {
-            states.borrow().get(&(node as usize)).map(|scan| {
+            states.borrow().get(&(node as usize)).map(|slot| {
+                let scan = slot.state.borrow();
                 (
                     scan.cold_profile.clone(),
                     scan.hot_plan_label.clone(),
@@ -1630,7 +1774,7 @@ unsafe extern "C-unwind" fn next_hot_child_tuple(
     };
     let prefetched = SCAN_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        let scan = states.get_mut(&(node as usize))?;
+        let scan = states.get_mut(&(node as usize))?.state.get_mut();
         match &mut scan.mode {
             ScanEmitMode::HotChild { prefetched } => prefetched.take(),
             _ => None,
@@ -1724,7 +1868,7 @@ unsafe fn emit_hot_child_from_scan_state(
     }
     let prefetched = SCAN_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        let scan = states.get_mut(&(node as usize))?;
+        let scan = states.get_mut(&(node as usize))?.state.get_mut();
         match &mut scan.mode {
             ScanEmitMode::HotChild { prefetched } => prefetched.take(),
             _ => None,

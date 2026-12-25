@@ -26,7 +26,7 @@ use pgrx::pg_sys;
 use super::hot::HotMergeBatchReader;
 use super::literals::{datum_to_cell_value, unwrap_relabel};
 use super::pg_list::{list_len, list_nth_ptr};
-use super::{exec_proc_node, tuple_slot_is_empty, with_hook_disabled};
+use super::{exec_proc_node, tuple_slot_is_empty};
 
 /// First adaptive page for native ordered hot merge under parent `Limit`.
 pub(super) const NATIVE_HOT_FIRST_BATCH_ROWS: usize = 8;
@@ -128,7 +128,12 @@ impl NativeHotCursor {
         }
         let child = self.child;
         let batch_size = self.batch_size;
-        let rows = with_hook_disabled(|| unsafe {
+        // The planner hook stays on: the child is already planned, so the only planning done while
+        // it runs is by functions in its quals, and their queries on managed tables must read hot
+        // and cold rows like any other. Before 2026-12-24 the hook was off here, so such a query
+        // (a WHERE function counting a managed table's rows) planned a plain heap scan and saw
+        // only hot rows, and PL/pgSQL could keep that plan for the session.
+        let rows = unsafe {
             pull_hot_rows_from_child(
                 child,
                 &self.pk_columns,
@@ -136,7 +141,7 @@ impl NativeHotCursor {
                 &self.slot_attnums,
                 batch_size,
             )
-        })?;
+        }?;
         if rows.len() < batch_size {
             self.exhausted = true;
         } else if self.batch_size < NATIVE_HOT_BATCH_ROWS {

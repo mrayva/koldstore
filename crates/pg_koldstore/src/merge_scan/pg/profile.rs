@@ -280,7 +280,8 @@ pub(super) struct CompletedExplainState {
 }
 
 thread_local! {
-    static COMPLETED_EXPLAIN_STATES: RefCell<HashMap<usize, CompletedExplainState>> =
+    /// Each entry keeps the subtransaction its scan ran in (see [`abandon_completed_explain_states`]).
+    static COMPLETED_EXPLAIN_STATES: RefCell<HashMap<usize, (pgrx::pg_sys::SubTransactionId, CompletedExplainState)>> =
         RefCell::new(HashMap::new());
 }
 
@@ -294,20 +295,26 @@ pub(super) fn clear_completed_explain_state(node_key: usize) {
 /// Retains instrumented execution metadata across `EndCustomScan`.
 pub(super) fn remember_completed_explain_state(node_key: usize, state: CompletedExplainState) {
     COMPLETED_EXPLAIN_STATES.with(|states| {
-        states.borrow_mut().insert(node_key, state);
+        let subxact = unsafe { pgrx::pg_sys::GetCurrentSubTransactionId() };
+        states.borrow_mut().insert(node_key, (subxact, state));
     });
 }
 
 /// Takes retained execution metadata for PostgreSQL's EXPLAIN callback.
 pub(super) fn take_completed_explain_state(node_key: usize) -> Option<CompletedExplainState> {
-    COMPLETED_EXPLAIN_STATES.with(|states| states.borrow_mut().remove(&node_key))
+    COMPLETED_EXPLAIN_STATES.with(|states| states.borrow_mut().remove(&node_key).map(|(_, state)| state))
 }
 
-/// Drops retained EXPLAIN metadata on transaction abort.
-pub(super) fn abandon_completed_explain_states() {
+/// Drops retained EXPLAIN metadata on abort: all of it when the transaction aborts (`from_subxact`
+/// `None`), else only that of scans run in the aborted subtransaction or one nested in it
+/// (subtransaction ids only grow, so those are the ids at or above it).
+pub(super) fn abandon_completed_explain_states(from_subxact: Option<pgrx::pg_sys::SubTransactionId>) {
     COMPLETED_EXPLAIN_STATES.with(|states| {
         if let Ok(mut states) = states.try_borrow_mut() {
-            states.clear();
+            match from_subxact {
+                None => states.clear(),
+                Some(aborted) => states.retain(|_, (subxact, _)| *subxact < aborted),
+            }
         }
     });
 }
