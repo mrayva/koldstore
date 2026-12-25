@@ -48,14 +48,20 @@ SELECT koldstore.manage_table(
   min_flush_rows => 1, max_rows_per_file => 1000, migration_order_by => 'id', auto_flush => false
 ) IS NOT NULL AS cps_managed;
 SELECT sqlreg.flush_table('sqlreg.cps'::regclass) IS NOT NULL AS cps_flushed;
+-- An inline flush does not drain the async mirror itself, so each round waits for it first:
+-- otherwise an update still in flight is left for a later round, and the round writes no segment.
 SET koldstore.hydrate_on_write = on;
 UPDATE sqlreg.cps SET v = v + 1 WHERE id IN (3, 590, 1177);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round1_caught_up;
 SELECT sqlreg.flush_table('sqlreg.cps'::regclass) IS NOT NULL AS round1;
 UPDATE sqlreg.cps SET v = v + 1 WHERE id IN (41, 700, 1100);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round2_caught_up;
 SELECT sqlreg.flush_table('sqlreg.cps'::regclass) IS NOT NULL AS round2;
 UPDATE sqlreg.cps SET v = v + 1 WHERE id IN (88, 512, 1199);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round3_caught_up;
 SELECT sqlreg.flush_table('sqlreg.cps'::regclass) IS NOT NULL AS round3;
 UPDATE sqlreg.cps SET v = v + 1 WHERE id IN (150, 640, 930);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round4_caught_up;
 SELECT sqlreg.flush_table('sqlreg.cps'::regclass) IS NOT NULL AS round4;
 RESET koldstore.hydrate_on_write;
 SELECT count(*) >= 5 AS several_segments
@@ -120,12 +126,17 @@ SELECT koldstore.manage_table(
   min_flush_rows => 1, max_rows_per_file => 1000, migration_order_by => 'n', auto_flush => false
 ) IS NOT NULL AS cps_date_managed;
 SELECT sqlreg.flush_table('sqlreg.cps_date'::regclass) IS NOT NULL AS cps_date_flushed;
+-- An inline flush does not drain the async mirror itself, so each round waits for it first:
+-- otherwise an update still in flight is left for a later round, and the round writes no segment.
 SET koldstore.hydrate_on_write = on;
 UPDATE sqlreg.cps_date SET v = v + 1 WHERE d IN (date '2000-01-10', date '2001-03-01', 'infinity');
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS date_round1_caught_up;
 SELECT sqlreg.flush_table('sqlreg.cps_date'::regclass) IS NOT NULL AS date_round1;
 UPDATE sqlreg.cps_date SET v = v + 1 WHERE d IN (date '2000-06-01', date '2001-12-01', '-infinity');
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS date_round2_caught_up;
 SELECT sqlreg.flush_table('sqlreg.cps_date'::regclass) IS NOT NULL AS date_round2;
 UPDATE sqlreg.cps_date SET v = v + 1 WHERE d IN (date '2000-08-01', date '2002-01-01', date '1969-07-20');
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS date_round3_caught_up;
 SELECT sqlreg.flush_table('sqlreg.cps_date'::regclass) IS NOT NULL AS date_round3;
 RESET koldstore.hydrate_on_write;
 SELECT count(*) FILTER (WHERE i.value_summary IS NOT NULL) = count(*) AS every_segment_has_date_summary

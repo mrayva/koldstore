@@ -48,14 +48,20 @@ SELECT koldstore.manage_table(
   min_flush_rows => 1, max_rows_per_file => 1000, migration_order_by => 'id', auto_flush => false
 ) IS NOT NULL AS rss_managed;
 SELECT sqlreg.flush_table('sqlreg.rss'::regclass) IS NOT NULL AS rss_flushed;
+-- An inline flush does not drain the async mirror itself, so each round waits for it first:
+-- otherwise an update still in flight is left for a later round, and the round writes no segment.
 SET koldstore.hydrate_on_write = on;
 UPDATE sqlreg.rss SET v = v + 1 WHERE id IN (3, 590, 1177);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round1_caught_up;
 SELECT sqlreg.flush_table('sqlreg.rss'::regclass) IS NOT NULL AS round1;
 UPDATE sqlreg.rss SET v = v + 1 WHERE id IN (41, 700, 1100);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round2_caught_up;
 SELECT sqlreg.flush_table('sqlreg.rss'::regclass) IS NOT NULL AS round2;
 UPDATE sqlreg.rss SET v = v + 1 WHERE id IN (88, 512, 1199);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round3_caught_up;
 SELECT sqlreg.flush_table('sqlreg.rss'::regclass) IS NOT NULL AS round3;
 UPDATE sqlreg.rss SET v = v + 1 WHERE id IN (150, 640, 930);
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS round4_caught_up;
 SELECT sqlreg.flush_table('sqlreg.rss'::regclass) IS NOT NULL AS round4;
 RESET koldstore.hydrate_on_write;
 SELECT count(*) >= 5 AS several_segments

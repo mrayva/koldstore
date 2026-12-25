@@ -52,6 +52,11 @@ COMMIT
 
 INSERT 0 1
 psql:<PATH>: ERROR:  koldstore: refusing INSERT on managed table "sqlreg"."skn" -- this primary key already exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() to materialize it before an ON CONFLICT upsert (upstream issue #122)
+ caught_up_before_flush
+------------------------
+ t
+(1 row)
+
  flushed_again
 ---------------
  t

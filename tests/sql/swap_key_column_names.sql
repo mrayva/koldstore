@@ -33,6 +33,8 @@ SELECT count(*) AS deleted_row_hidden FROM sqlreg.skn WHERE b = 3;
 SELECT string_agg(b::text, ',' ORDER BY b) AS first_keys FROM (SELECT b FROM sqlreg.skn ORDER BY b LIMIT 5) t;
 INSERT INTO sqlreg.skn (b, a, v) VALUES (100, 1000, 100);
 INSERT INTO sqlreg.skn (b, a, v) VALUES (5, 50, 0);
+-- The inline flush does not drain the async mirror itself: wait so it sees the writes above.
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS caught_up_before_flush;
 SELECT sqlreg.flush_table('sqlreg.skn'::regclass) IS NOT NULL AS flushed_again;
 SELECT 'DEBUG chg', pk, deleted, op FROM koldstore.changes_since('sqlreg.skn'::regclass, 0, 1000) WHERE deleted OR (pk->>'b')::int IN (3, 100);
 SELECT 'DEBUG seg', segment_ordinal, row_count, schema_version FROM koldstore.cold_segments WHERE table_oid = 'sqlreg.skn'::regclass::oid AND status = 'active' ORDER BY min_seq;

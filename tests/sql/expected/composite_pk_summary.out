@@ -14,24 +14,44 @@ INSERT 0 1200
 
 SET
 UPDATE 3
+ round1_caught_up
+------------------
+ t
+(1 row)
+
  round1
 --------
  t
 (1 row)
 
 UPDATE 3
+ round2_caught_up
+------------------
+ t
+(1 row)
+
  round2
 --------
  t
 (1 row)
 
 UPDATE 3
+ round3_caught_up
+------------------
+ t
+(1 row)
+
  round3
 --------
  t
 (1 row)
 
 UPDATE 3
+ round4_caught_up
+------------------
+ t
+(1 row)
+
  round4
 --------
  t
@@ -45,7 +65,7 @@ RESET
 
  summaries | on_first_key_column | segments
 -----------+---------------------+----------
-         5 |                   5 |        5
+         6 |                   6 |        6
 (1 row)
 
  every_full_key_found
@@ -88,8 +108,8 @@ RESET
                33
 (1 row)
 
-SELECT 5
-UPDATE 5
+SELECT 6
+UPDATE 6
  eligible | key_columns | counts_every_segment
 ----------+-------------+----------------------
  t        | tenant, id  | t
@@ -130,18 +150,33 @@ INSERT 0 3
 
 SET
 UPDATE 3
+ date_round1_caught_up
+-----------------------
+ t
+(1 row)
+
  date_round1
 -------------
  t
 (1 row)
 
 UPDATE 3
+ date_round2_caught_up
+-----------------------
+ t
+(1 row)
+
  date_round2
 -------------
  t
 (1 row)
 
 UPDATE 3
+ date_round3_caught_up
+-----------------------
+ t
+(1 row)
+
  date_round3
 -------------
  t

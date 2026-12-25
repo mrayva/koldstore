@@ -14,24 +14,44 @@ INSERT 0 1200
 
 SET
 UPDATE 3
+ round1_caught_up
+------------------
+ t
+(1 row)
+
  round1
 --------
  t
 (1 row)
 
 UPDATE 3
+ round2_caught_up
+------------------
+ t
+(1 row)
+
  round2
 --------
  t
 (1 row)
 
 UPDATE 3
+ round3_caught_up
+------------------
+ t
+(1 row)
+
  round3
 --------
  t
 (1 row)
 
 UPDATE 3
+ round4_caught_up
+------------------
+ t
+(1 row)
+
  round4
 --------
  t
@@ -43,7 +63,7 @@ RESET
  t
 (1 row)
 
-SELECT 5
+SELECT 6
  flush_wrote_every_summary
 ---------------------------
  t
@@ -54,10 +74,10 @@ SELECT 5
  t
 (1 row)
 
-UPDATE 5
+UPDATE 6
  pruned_without_summaries
 --------------------------
-                        1
+                        2
 (1 row)
 
  eligible | counts_every_segment | dry_run | rebuilt
@@ -67,7 +87,7 @@ UPDATE 5
 
  still_without_summary
 -----------------------
-                     5
+                     6
 (1 row)
 
  rebuilt_first_batch | two_fewer_remaining | failed
