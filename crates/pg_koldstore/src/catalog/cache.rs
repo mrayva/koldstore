@@ -433,7 +433,10 @@ fn load_cold_column_bounds(
             DatumWithOid::from(""),
             DatumWithOid::from(i32::from(key.column_id)),
             DatumWithOid::from(pgrx::pg_sys::Oid::from(key.type_oid)),
-            DatumWithOid::from(i32::from(koldstore_sortkey::CODEC_VERSION)),
+            // Printed text has no meaningful byte-order bounds; asking for its tagged codec only
+            // keeps text another major printed out (a printed-text key then finds none, which callers
+            // treat conservatively).
+            DatumWithOid::from(i32::from(super::index_codec(key.type_oid, false))),
         ],
         |tuples| {
             if tuples.is_empty() {

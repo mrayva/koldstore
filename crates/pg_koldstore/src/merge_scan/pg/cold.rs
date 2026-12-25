@@ -1292,7 +1292,7 @@ fn load_segment_index_candidates(
         manifest_generation,
         column.column_id.get(),
         column.pg_type.type_oid(),
-        koldstore_sortkey::CODEC_VERSION,
+        crate::catalog::index_codec(column.pg_type.type_oid(), is_key_column),
         lower
             .as_ref()
             .map(|value| std::sync::Arc::<[u8]>::from(value.as_slice())),
@@ -1315,7 +1315,10 @@ fn load_segment_index_candidates(
         DatumWithOid::from(""),
         DatumWithOid::from(i32::from(column.column_id.get())),
         DatumWithOid::from(pg_sys::Oid::from(column.pg_type.type_oid())),
-        DatumWithOid::from(i32::from(koldstore_sortkey::CODEC_VERSION)),
+        DatumWithOid::from(i32::from(crate::catalog::index_codec(
+            column.pg_type.type_oid(),
+            is_key_column,
+        ))),
     ];
     if let Some(value) = &lower {
         args.push(DatumWithOid::from(value.clone()));
@@ -1441,7 +1444,7 @@ fn load_segment_index_candidates(
         candidates.push((segment_id, hint));
     }
     let candidates =
-        refine_candidate_row_groups(table_oid, manifest_generation, candidates, &encoded_bounds)?
+        refine_candidate_row_groups(table_oid, manifest_generation, catalog, candidates, &encoded_bounds)?
             .into_iter()
             .filter(|candidate| {
                 candidate
@@ -1516,6 +1519,7 @@ fn encode_prune_predicate_bounds(
 fn refine_candidate_row_groups(
     table_oid: pg_sys::Oid,
     manifest_generation: u64,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
     mut candidates: Vec<(uuid::Uuid, SegmentStatsHint)>,
     encoded_bounds: &EncodedPredicateBounds,
 ) -> Result<Vec<SegmentStatsHint>, String> {
@@ -1529,6 +1533,16 @@ fn refine_candidate_row_groups(
         .map(|(segment_id, _)| *segment_id)
         .collect::<Vec<_>>();
     let column_ids = encoded_bounds.keys().copied().collect::<Vec<_>>();
+    // Each column's row-group bounds are only comparable when written with the codec this server
+    // expects for it (printed text: by this major).
+    let column_codecs = column_ids
+        .iter()
+        .map(|&column_id| {
+            catalog.column_by_attnum(column_id).map_or(koldstore_sortkey::CODEC_VERSION, |column| {
+                crate::catalog::index_codec(column.pg_type.type_oid(), column.is_primary_key)
+            })
+        })
+        .collect::<Vec<_>>();
     let candidate_positions = candidates
         .iter()
         .enumerate()
@@ -1571,6 +1585,7 @@ fn refine_candidate_row_groups(
                     .collect::<Vec<_>>(),
             ),
             DatumWithOid::from(column_ids.clone()),
+            DatumWithOid::from(column_codecs.clone()),
         ];
         crate::catalog::cache::record_packed_row_group_spi_load();
         let packed_rows: Vec<PackedRowGroupSpiRow> =

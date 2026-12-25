@@ -1,0 +1,152 @@
+SET
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 200
+SELECT 200
+ tcv_managed
+-------------
+ t
+(1 row)
+
+ tcv_flushed
+-------------
+ t
+(1 row)
+
+CREATE FUNCTION
+ col |   codec    | segments
+-----+------------+----------
+ id  | 1          |       10
+ ip  | this major |       10
+ r   | this major |       10
+ t   | this major |       10
+ tag | 1          |       10
+(5 rows)
+
+ ip_flushed | t_flushed | r_flushed | tag_flushed
+------------+-----------+-----------+-------------
+          1 |         1 |         1 |           1
+(1 row)
+
+UPDATE 10
+SET
+SET
+ ip_other_major | t_still_prunes
+----------------+----------------
+             10 |              1
+(1 row)
+
+ other_major_mismatches
+------------------------
+                      0
+(1 row)
+
+ retagged_other_major
+----------------------
+ 0
+(1 row)
+
+ ip_other_major_after_rebuild
+------------------------------
+                           10
+(1 row)
+
+UPDATE 30
+SET
+SET
+ ip_legacy | r_legacy | tag_legacy
+-----------+----------+------------
+        10 |       10 |          1
+(1 row)
+
+ legacy_mismatches
+-------------------
+                 0
+(1 row)
+
+ col | untagged
+-----+----------
+ ip  | 10
+ r   | 10
+ t   | 10
+ tag |
+(4 rows)
+
+ col | codec | segments
+-----+-------+----------
+ id  | 1     |       10
+ ip  | 1     |       10
+ r   | 1     |       10
+ t   | 1     |       10
+ tag | 1     |       10
+(5 rows)
+
+ col | retagged | remaining
+-----+----------+-----------
+ ip  | 10       |         0
+ r   | 10       |         0
+ t   | 10       |         0
+ tag |          |         0
+(4 rows)
+
+ col |   codec    | segments
+-----+------------+----------
+ id  | 1          |       10
+ ip  | this major |       10
+ r   | this major |       10
+ t   | this major |       10
+ tag | 1          |       10
+(5 rows)
+
+ ip_retagged | t_retagged | r_retagged
+-------------+------------+------------
+           1 |          1 |          1
+(1 row)
+
+UPDATE 10
+SET
+SET
+SET
+UPDATE 5
+UPDATE 5
+RESET
+ tcv_fenced
+------------
+ t
+(1 row)
+
+ tcv_reflushed
+---------------
+ t
+(1 row)
+
+ tcv_fenced_2
+--------------
+ t
+(1 row)
+
+SELECT 11
+ tcv_compacted
+---------------
+ t
+(1 row)
+
+ col |   codec    | present
+-----+------------+---------
+ ip  | 1000       | t
+ t   | this major | t
+(2 rows)
+
+ compacted_mismatches
+----------------------
+                    0
+(1 row)
+
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

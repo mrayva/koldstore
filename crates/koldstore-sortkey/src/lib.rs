@@ -20,6 +20,7 @@ pub use summary::{
     SUMMARY_MAX_ROWS,
 };
 pub use types::{
-    pg_days_to_unix, pg_micros_to_unix, unix_days_to_pg, unix_micros_to_pg, SortKeyType, SortKeyValue,
-    CODEC_VERSION, PG_EPOCH_DAYS_FROM_UNIX, PG_EPOCH_MICROS_FROM_UNIX,
+    index_codec_version, is_printed_text_type, pg_days_to_unix, pg_micros_to_unix, printed_text_codec,
+    unix_days_to_pg, unix_micros_to_pg, SortKeyType, SortKeyValue, CODEC_VERSION,
+    PG_EPOCH_DAYS_FROM_UNIX, PG_EPOCH_MICROS_FROM_UNIX, PRINTED_TEXT_CODEC_BASE,
 };
