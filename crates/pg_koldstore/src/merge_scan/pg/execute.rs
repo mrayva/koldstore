@@ -1188,7 +1188,6 @@ fn open_native_hot_cursor(inputs: &ScanSourceInputs<'_>) -> Result<NativeHotCurs
     let cursor = unsafe {
         NativeHotCursor::open(
             child,
-            inputs.relation_owner,
             inputs.table_oid,
             pk_columns,
             catalog_columns,

@@ -318,6 +318,19 @@ SELECT koldstore.manage_table(
 SET koldstore.user_id = 'user-123';
 ```
 
+`koldstore.user_id` is a filter, not a security boundary. Any role that can read the
+table can set it to another user's id and see that user's rows, and the table owner and
+superusers are not filtered at all. To keep users apart in the database, give each user
+their own login role and add a restrictive policy on it, for example:
+
+```sql
+CREATE POLICY own_rows ON app.user_messages AS RESTRICTIVE FOR ALL TO PUBLIC
+  USING (user_id = current_user) WITH CHECK (user_id = current_user);
+```
+
+It is ANDed with koldstore's own policy and applies to cold rows as well as hot ones. See
+[Security](sql-api.md#security).
+
 ## Storage backends
 
 | Provider             | `storage_type` | Example `base_path`         | Cargo feature |

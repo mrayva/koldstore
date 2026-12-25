@@ -72,7 +72,7 @@ by the normal PostgreSQL reload rules for the chosen scope.
 
 | GUC | Type | Default | Meaning |
 |-----|------|---------|---------|
-| `koldstore.user_id` | string | empty | User-set application scope for user-scoped managed tables. Required for scoped reads and writes; not an authentication credential. |
+| `koldstore.user_id` | string | empty | Application scope for user-scoped managed tables. Required for scoped reads and writes. Any role can set it to any value, so it filters rows but does not secure them (see [Security](#security)). |
 | `koldstore.cold_reads` | string | `auto` | `auto`: cold eligible by catalog/cost; `on`: cold eligible without forcing unnecessary object reads; `off`: hot-only and ERROR when correctness requires cold segments. |
 | `koldstore.enable_merge_scan` | bool | `on` | Required for managed-table SELECT. When `off`, `KoldMergeScan` errors at execution instead of allowing an incorrect heap-only read. |
 | `koldstore.explain_pipeline` | bool | `off` | When `on`, `EXPLAIN (FORMAT JSON)` includes the nested `KoldStore Pipeline` diagnostic tree. `EXPLAIN … VERBOSE` also enables it for JSON. Default keeps concise Custom Scan properties plus real `Plans` children. |
@@ -1080,14 +1080,49 @@ The following operator surface is planned but not yet exposed by the extension
 
 ## Security
 
-User-scoped tables require `koldstore.user_id` and fail closed when it is
-missing. The GUC is user-settable and must be bound by a trusted connection
-layer; it is not authentication. The generated policy is permissive, so another
-permissive policy on the same table can broaden the combined RLS expression.
-RLS/security qualifiers must be enforceable on cold rows or planning must fail
-closed. Until extension-function grants, ownership checks, and definer
-`search_path` are hardened, do not expose the management SQL API to untrusted
-database roles.
+### User scoping is a filter, not a security boundary
+
+A user-scoped table (`table_type => 'user'`) gets a generated row-level security policy,
+`koldstore_user_scope_fail_closed`, that shows a session only the rows whose scope column equals
+`koldstore.user_id`, and returns nothing while it is unset or empty. That keeps an application's
+queries to one user's rows, and lets a read open only that user's cold segments. It does not
+keep users apart:
+
+- `koldstore.user_id` is an ordinary setting: any role can `SET` it to any value, so a role that
+  can read the table can read every user's rows, hot and cold, one id at a time.
+- The policy is permissive, so another permissive policy on the table widens what it allows.
+- Row-level security is enabled on the table, not forced, so the table owner and superusers
+  see every row whatever `koldstore.user_id` says.
+
+It is safe when the only roles that can reach the table are an application that sets
+`koldstore.user_id` itself from an authenticated user (a connection pool or API layer that never
+lets end users run SQL).
+
+### Keeping users apart in the database
+
+Base the check on something a session cannot choose, such as its login role, with a restrictive
+policy:
+
+```sql
+-- one login role per user, named like the scope values
+CREATE POLICY own_rows ON app.user_messages AS RESTRICTIVE FOR ALL TO PUBLIC
+  USING (user_id = current_user) WITH CHECK (user_id = current_user);
+```
+
+A restrictive policy is ANDed with every permissive one, so a session sees and writes only the
+rows of its own role, whatever it sets `koldstore.user_id` to (it still has to set it to its own
+id, or the generated policy shows nothing). It applies to cold rows as well as hot ones: cold
+rows get the same row-level security conditions after the hot/cold merge, and the merge reads
+hot rows as the session's own role, so `current_user` and any function in a policy or `WHERE`
+clause run with the session's privileges (before 2026-12-24 the hot rows were read as the table
+owner, which hid a session's own unflushed rows from a policy like this one and let a function
+in a `WHERE` clause read what the owner could). Do not grant the users ownership of the table
+or `BYPASSRLS`. `tests/sql/user_scope_isolation.sql` covers both the bypass and the policy.
+
+### Management functions
+
+Until extension-function grants, ownership checks, and definer `search_path` are hardened, do
+not expose the management SQL API to untrusted database roles.
 
 ## Upgrade note
 

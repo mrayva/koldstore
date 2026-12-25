@@ -2,9 +2,14 @@
 //!
 //! For ordered progressive / unordered hot-first paths, hot candidates come
 //! from `ExecProcNode` on the native child instead of SPI `to_jsonb` keyset
-//! paging. Reads run under the relation-owner merge identity so RLS cannot
-//! hide a newer hot winner before cold versions are masked; user `WHERE` /
-//! RLS still apply later via `ExecScan`.
+//! paging. The child runs as the session's own role, like any scan: it was
+//! planned with the query's quals (user `WHERE` and RLS policies), and those
+//! are evaluated while it runs, so switching to the relation owner here would
+//! not stop RLS hiding rows. It would only make the quals run with the owner's
+//! privileges (`current_user` the owner, and any function in them able to read
+//! what the owner can). A hot row the quals hide still masks its older cold
+//! versions: the mirror holds every hot key and is read separately. Cold rows
+//! get the same quals after the merge, via `ExecScan`.
 //!
 //! Projected IndexScan slots renumber TupleDesc attnums to `1..n` and often
 //! leave `attname` empty, so decode maps slot indexes from the child's plan
@@ -33,7 +38,7 @@ pub(super) const NATIVE_HOT_BATCH_ROWS: usize = 64;
 pub(super) enum HotMergeSource {
     /// GeneralMerge / native-open fallback: SPI JSON keyset pages.
     SpiJson(HotMergeBatchReader),
-    /// Ordered/unordered progressive: native child slots under merge identity.
+    /// Ordered/unordered progressive: native child slots, read as the session's role.
     NativeChild(NativeHotCursor),
 }
 
@@ -69,7 +74,6 @@ impl HotMergeSource {
 #[derive(Debug)]
 pub(super) struct NativeHotCursor {
     child: *mut pg_sys::PlanState,
-    relation_owner: pg_sys::Oid,
     pk_columns: Vec<PkColumn>,
     catalog_columns: Vec<CatalogColumn>,
     /// Slot index → relation attnum from the child plan tlist.
@@ -90,16 +94,12 @@ impl NativeHotCursor {
     /// key column (callers should fall back to SPI JSON).
     pub(super) unsafe fn open(
         child: *mut pg_sys::PlanState,
-        relation_owner: pg_sys::Oid,
         _table_oid: pg_sys::Oid,
         pk_columns: Vec<PkColumn>,
         catalog_columns: Vec<CatalogColumn>,
     ) -> Result<Self, String> {
         if child.is_null() {
             return Err("ordered hot cursor requires an initialized native child".to_string());
-        }
-        if relation_owner == pg_sys::InvalidOid {
-            return Err("managed relation has no valid owner".to_string());
         }
         if pk_columns.is_empty() {
             return Err("ordered hot cursor requires primary-key columns".to_string());
@@ -113,7 +113,6 @@ impl NativeHotCursor {
         // scope, SELECT list) fall back to SPI when the child omits them.
         Ok(Self {
             child,
-            relation_owner,
             pk_columns,
             catalog_columns,
             slot_attnums,
@@ -122,25 +121,22 @@ impl NativeHotCursor {
         })
     }
 
-    /// Fetches up to one adaptive page of hot rows under the merge identity.
+    /// Fetches up to one adaptive page of hot rows, as the session's role (see the module docs).
     pub(super) fn next_batch(&mut self) -> Result<Option<Vec<HotRow>>, String> {
         if self.exhausted {
             return Ok(None);
         }
         let child = self.child;
         let batch_size = self.batch_size;
-        let rows =
-            crate::catalog::owner::with_relation_owner_for_merge(self.relation_owner, || {
-                with_hook_disabled(|| unsafe {
-                    pull_hot_rows_from_child(
-                        child,
-                        &self.pk_columns,
-                        &self.catalog_columns,
-                        &self.slot_attnums,
-                        batch_size,
-                    )
-                })
-            })?;
+        let rows = with_hook_disabled(|| unsafe {
+            pull_hot_rows_from_child(
+                child,
+                &self.pk_columns,
+                &self.catalog_columns,
+                &self.slot_attnums,
+                batch_size,
+            )
+        })?;
         if rows.len() < batch_size {
             self.exhausted = true;
         } else if self.batch_size < NATIVE_HOT_BATCH_ROWS {

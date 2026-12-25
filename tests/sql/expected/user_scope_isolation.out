@@ -1,0 +1,142 @@
+CREATE ROLE
+CREATE ROLE
+CREATE TABLE
+INSERT 0 20
+ usi_managed
+-------------
+ t
+(1 row)
+
+ usi_caught_up
+---------------
+ t
+(1 row)
+
+ usi_flushed
+-------------
+ t
+(1 row)
+
+ usi_cold_rows
+---------------
+            20
+(1 row)
+
+SET
+INSERT 0 1
+SET
+INSERT 0 1
+RESET
+ usi_caught_up_2
+-----------------
+ t
+(1 row)
+
+GRANT
+GRANT
+ owner_sees
+------------
+         22
+(1 row)
+
+SET
+ alice_without_scope
+---------------------
+                   0
+(1 row)
+
+SET
+ alice_own | alice_own_cold
+-----------+----------------
+        11 |             10
+(1 row)
+
+SET
+ alice_claiming_bob | alice_claiming_bob_cold
+--------------------+-------------------------
+                 11 |                      10
+(1 row)
+
+ alice_claiming_bob_cold_row
+-----------------------------
+ cold 3
+(1 row)
+
+RESET
+RESET
+CREATE POLICY
+SET
+SET
+ restricted_alice_claiming_bob
+-------------------------------
+                             0
+(1 row)
+
+ restricted_bob_cold_row
+-------------------------
+                       0
+(1 row)
+
+psql:<PATH>: ERROR:  new row violates row-level security policy "usi_login_role" for table "usi"
+SET
+ restricted_alice_own | restricted_alice_own_cold
+----------------------+---------------------------
+                   11 |                        10
+(1 row)
+
+RESET
+RESET
+ forged_rows
+-------------
+           0
+(1 row)
+
+DROP POLICY
+CREATE FUNCTION
+SET
+SET
+ id
+-----
+   2
+ 101
+(2 rows)
+
+ where_clause_ran_as
+---------------------
+ sqlreg_scope_alice
+(1 row)
+
+RESET
+RESET
+SET
+SET
+UPDATE 1
+RESET
+ usi_caught_up_3
+-----------------
+ t
+(1 row)
+
+SET
+ old_version_of_edited_row
+---------------------------
+                         0
+(1 row)
+
+ edited_row
+------------
+ edited 2
+(1 row)
+
+RESET
+RESET
+DROP FUNCTION
+ usi_unmanaged
+---------------
+ t
+(1 row)
+
+DROP TABLE
+REVOKE
+DROP ROLE
+DROP ROLE

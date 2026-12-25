@@ -326,12 +326,15 @@ any row or object is changed.
 | Any valid identifier (spaces, quotes, dots, slashes, non-ASCII, leading digit, blanks, long names) in schema, table or column | supported | `odd_identifiers` |
 | `DROP TABLE` / `DROP SCHEMA` of managed tables | supported; helper objects removed. A drop waits for a running flush of the table to finish (up to `koldstore.flush_job_max_runtime_seconds` plus a minute, or until cancelled when that is 0) and then cancels its queued jobs; since 2026-12-19 (before, a drop during a flush could abort the server) | `drop_cleanup_objects` |
 
-The generated user-scope policy is application-context filtering, not an
-authentication boundary. `koldstore.user_id` is a user-settable GUC, and the
-generated policy is permissive, so another permissive policy can broaden the
-combined RLS expression. Use a trusted connection layer and dedicated roles;
-do not advertise this surface as database-enforced tenant isolation. Management
-API privilege hardening is tracked in
+The generated user-scope policy filters rows; it does not keep users apart.
+`koldstore.user_id` can be set to any value by any role, the policy is permissive (another
+permissive policy widens it), and row-level security is enabled but not forced (the owner and
+superusers see everything). For isolation in the database, add a restrictive policy on the login
+role (`user_id = current_user`); it holds for cold rows as well as hot ones. See
+[Security](sql-api.md#security) and `tests/sql/user_scope_isolation.sql`. Until 2026-12-24 the
+merge scan read hot rows as the table owner, so such a policy hid a session's own unflushed rows
+on merged reads, and a function in a `WHERE` clause or policy ran with the owner's privileges.
+Management API privilege hardening is tracked upstream in
 [#120](https://github.com/kalamdb/koldstore/issues/120).
 
 Planner cardinality and cost estimates are also a preview limitation, mostly
