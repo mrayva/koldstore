@@ -519,3 +519,120 @@ async fn repeatable_read_snapshot_during_flush() -> Result<()> {
     }
     Ok(())
 }
+
+/// `RENAME COLUMN` of a key column racing the WAL applier: the applier writes the mirror and then
+/// marks applied cold masks; the rename rewrites the masks' stored keys and renames the mirror's
+/// key column. Before 2026-12-24 the rename took the mask rows first and the mirror second, the
+/// applier the other way round, and the two deadlocked. A peer session takes the applier's locks
+/// in its order; the rename must wait for it and then succeed.
+#[tokio::test]
+async fn key_rename_vs_applier_mask_marking() -> Result<()> {
+    common::require_pgrx_server().await?;
+    for target in common::scenario_pg_matrix() {
+        let db = common::TestDb::start(target, "iso_rkm").await?;
+        let relation = format!("{}.rkm", db.schema);
+        db.client
+            .batch_execute(&format!(
+                "SET koldstore.min_max_rows_per_file = 1;
+                 CREATE TABLE {relation} (a int, b int, v int, PRIMARY KEY (a, b));
+                 INSERT INTO {relation} SELECT g, g * 10, g FROM generate_series(1, 30) g;"
+            ))
+            .await?;
+        db.client
+            .execute(
+                "SELECT koldstore.manage_table(table_name => $1::text::regclass, storage => $2,
+                   hot_row_limit => 5, min_flush_rows => 1, max_rows_per_file => 1000,
+                   migration_order_by => 'a', auto_flush => false)",
+                &[&relation, &db.storage_name],
+            )
+            .await?;
+        db.client.batch_execute("SELECT koldstore.wait_for_async_mirror();").await?;
+        db.flush_table_with_force(&relation, true).await?;
+        db.client
+            .execute(
+                r#"SELECT koldstore.delete_row($1::text::regclass, '{"a": 3, "b": 30}'::jsonb)"#,
+                &[&relation],
+            )
+            .await?;
+        db.client.batch_execute("SELECT koldstore.wait_for_async_mirror();").await?;
+        // As if the applier had not yet marked the mask applied.
+        db.client
+            .execute(
+                "UPDATE koldstore.pending_cold_masks SET source_xid = 12345 WHERE table_oid = $1::text::regclass",
+                &[&relation],
+            )
+            .await?;
+        let mirror: String = db
+            .client
+            .query_one(
+                "SELECT mirror_relation::text FROM koldstore.schemas WHERE table_oid = $1::text::regclass LIMIT 1",
+                &[&relation],
+            )
+            .await?
+            .get(0);
+
+        // The applier: holds the mirror (it has written it) and has yet to mark the masks.
+        let applier = connect_peer(&db).await?;
+        applier
+            .batch_execute(&format!("BEGIN; LOCK {mirror} IN ROW EXCLUSIVE MODE;"))
+            .await?;
+
+        let renamer = connect_peer(&db).await?;
+        let renamer_pid: i32 = renamer.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+        let rename_relation = relation.clone();
+        let rename: JoinHandle<Result<()>> = tokio::spawn(async move {
+            renamer
+                .batch_execute(&format!(
+                    "BEGIN; ALTER TABLE {rename_relation} RENAME COLUMN a TO x; COMMIT;"
+                ))
+                .await
+                .context("rename")?;
+            Ok(())
+        });
+
+        // Wait until the rename blocks on a lock: before the fix on the mirror after taking the
+        // mask row, after it on the mirror before touching the masks.
+        let mut waiting = false;
+        for _ in 0..600 {
+            let row = db
+                .client
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'",
+                    &[&renamer_pid],
+                )
+                .await?;
+            if row.get::<_, i64>(0) > 0 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        anyhow::ensure!(waiting, "the rename never waited for the applier's mirror lock");
+
+        // The applier marks the mask applied and commits.
+        applier
+            .batch_execute(
+                "UPDATE koldstore.pending_cold_masks SET source_xid = 0 WHERE source_xid = 12345; COMMIT;",
+            )
+            .await
+            .context("applier marking masks")?;
+        rename.await??;
+
+        let key: String = db
+            .client
+            .query_one(
+                "SELECT key::text || ' ' || source_xid FROM koldstore.pending_cold_masks WHERE table_oid = $1::text::regclass",
+                &[&relation],
+            )
+            .await?
+            .get(0);
+        assert_eq!(key, r#"{"b": 30, "x": 3} 0"#);
+        let rows: i64 = db
+            .client
+            .query_one(&format!("SELECT count(*) FROM {relation}"), &[])
+            .await?
+            .get(0);
+        assert_eq!(rows, 29);
+    }
+    Ok(())
+}

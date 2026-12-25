@@ -189,11 +189,29 @@ fn refresh_active_schema_if_changed_as_owner(
                 .map(|current| (old.name.clone(), current.name.clone()))
         })
         .collect::<Vec<_>>();
+    if !renamed_key_columns.is_empty() {
+        lock_mirror_before_key_rename(&active.mirror_relation)?;
+    }
     crate::cold_masks::rename_key_columns(table_oid, &renamed_key_columns)?;
     sync_runtime_artifacts_after_schema_refresh(table_oid, &active, &catalog, &primary_key_shape)?;
     crate::catalog::cache::invalidate_table_globally(table_oid);
     crate::spi::invalidate_all_prepared_plans();
     Ok(true)
+}
+
+/// Locks the mirror as its key-column rename will (ACCESS EXCLUSIVE) before the stored mask keys
+/// are rewritten.
+///
+/// The WAL applier writes the mirror and then, in the same transaction, marks the applied cold
+/// masks (`cold_masks::mark_applied`). Rewriting a mask row first and locking the mirror second
+/// took the two in the opposite order, so a rename racing the applier deadlocked: the rename held
+/// the mask row and waited for the mirror, the applier held the mirror and waited for the row.
+/// Seen in the rename_key_with_masks SQL case before 2026-12-24.
+fn lock_mirror_before_key_rename(mirror_relation: &str) -> Result<(), String> {
+    let mirror = koldstore_migrate::QualifiedTableName::parse(mirror_relation)
+        .map_err(|error| error.to_string())?;
+    pgrx::Spi::run(&format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", mirror.quoted()))
+        .map_err(|error| format!("lock mirror {} before key rename: {error}", mirror.quoted()))
 }
 
 /// Renames a managed mirror when its source's schema-qualified name changes.
