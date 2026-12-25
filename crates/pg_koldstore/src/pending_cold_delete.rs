@@ -40,6 +40,11 @@ struct PendingDeletion {
     storage: FlushStorageContext,
     table_oid: u32,
     keys: Vec<String>,
+    /// Subtransaction that staged it: aborting that one (or one it is nested in) discards it.
+    /// Before 2026-12-25 only a top-level abort did, so a `DROP TABLE` (or `DROP SCHEMA`,
+    /// `unmanage_table`) rolled back to a savepoint or caught by a PL/pgSQL EXCEPTION block still
+    /// deleted the table's cold objects at commit, while the table and its catalog stayed.
+    subxact: u32,
 }
 
 std::thread_local! {
@@ -71,11 +76,16 @@ pub(crate) fn stage(
     if crate::guc::cold_object_retention_seconds() > 0 || backup_registered() {
         return defer_in_catalog(&storage.storage_id, table_oid, &keys);
     }
+    #[cfg(feature = "pg")]
+    let subxact = unsafe { pgrx::pg_sys::GetCurrentSubTransactionId() };
+    #[cfg(not(feature = "pg"))]
+    let subxact = 1;
     PENDING.with(|pending| {
         pending.borrow_mut().push(PendingDeletion {
             storage,
             table_oid,
             keys,
+            subxact,
         });
     });
     Ok(())
@@ -131,6 +141,31 @@ fn defer_in_catalog(storage_id: &str, table_oid: u32, keys: &[String]) -> Result
 pub fn register_xact_callback() {
     unsafe {
         pgrx::pg_sys::RegisterXactCallback(Some(xact_callback), std::ptr::null_mut());
+        pgrx::pg_sys::RegisterSubXactCallback(Some(subxact_callback), std::ptr::null_mut());
+    }
+}
+
+/// Discards deletions staged in an aborted subtransaction or one nested in it (subtransaction
+/// ids only grow, so those are the ids at or above it): its catalog changes rolled back, so the
+/// objects are still in use.
+#[cfg(feature = "pg")]
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn subxact_callback(
+    event: pgrx::pg_sys::SubXactEvent::Type,
+    my_subid: pgrx::pg_sys::SubTransactionId,
+    _parent_subid: pgrx::pg_sys::SubTransactionId,
+    _arg: *mut std::ffi::c_void,
+) {
+    if crate::thread_guard::is_foreign() {
+        return;
+    }
+    if event == pgrx::pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB {
+        let aborted = u32::from(my_subid);
+        PENDING.with(|pending| {
+            if let Ok(mut pending) = pending.try_borrow_mut() {
+                pending.retain(|entry| entry.subxact < aborted);
+            }
+        });
     }
 }
 

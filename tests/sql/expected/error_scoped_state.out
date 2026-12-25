@@ -1,0 +1,78 @@
+CREATE TABLE
+INSERT 0 10
+ ess_managed
+-------------
+ t
+(1 row)
+
+ ess_caught_up
+---------------
+ t
+(1 row)
+
+ ess_flushed
+-------------
+ t
+(1 row)
+
+ ess_cold_rows
+---------------
+            10
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: refusing INSERT on managed table "sqlreg"."ess" -- this primary key already exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() to materialize it before an ON CONFLICT upsert (upstream issue #122)
+psql:<PATH>: ERROR:  new row for relation "ess" violates check constraint "ess_v_check"
+psql:<PATH>: ERROR:  koldstore: refusing INSERT on managed table "sqlreg"."ess" -- this primary key already exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() to materialize it before an ON CONFLICT upsert (upstream issue #122)
+ row_3_value
+-------------
+           3
+(1 row)
+
+DO
+psql:<PATH>: ERROR:  koldstore: refusing INSERT on managed table "sqlreg"."ess" -- this primary key already exists (hot or cold); use koldstore.update_row() to change it, or koldstore.hydrate_pk() to materialize it before an ON CONFLICT upsert (upstream issue #122)
+ row_5_value
+-------------
+           5
+(1 row)
+
+BEGIN
+SAVEPOINT
+DROP TABLE
+ROLLBACK
+COMMIT
+ rows_after_rolled_back_drop | sum_after_rolled_back_drop
+-----------------------------+----------------------------
+                          10 |                         55
+(1 row)
+
+DO
+ rows_after_caught_drop
+------------------------
+                     10
+(1 row)
+
+BEGIN
+SAVEPOINT
+ unmanaged_in_savepoint
+------------------------
+ t
+(1 row)
+
+ROLLBACK
+COMMIT
+ rows_after_rolled_back_unmanage
+---------------------------------
+                              10
+(1 row)
+
+ ess_unmanaged
+---------------
+ t
+(1 row)
+
+ rows_after_unmanage
+---------------------
+                  10
+(1 row)
+
+DROP TABLE

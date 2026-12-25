@@ -81,6 +81,11 @@ pub(crate) fn record_managed_write(relid: pg_sys::Oid) {
 }
 
 /// Drops every recorded write; called when the top-level transaction ends.
+/// Resets the suppression depth at transaction abort (see [`with_check_suppressed`]).
+pub(crate) fn reset_suppression_after_abort() {
+    SUPPRESSED.with(|depth| depth.set(0));
+}
+
 pub(crate) fn clear() {
     WRITTEN.with(|written| {
         if let Ok(mut written) = written.try_borrow_mut() {
@@ -145,11 +150,20 @@ pub(crate) fn was_written(relid: pg_sys::Oid) -> bool {
 
 /// Runs `f` with the same-transaction check disabled (extension-internal cold
 /// lookups). Safe to nest.
+///
+/// The depth is restored by a guard, so also when an ERROR unwinds through `f`; before
+/// 2026-12-25 an error left it raised and the check off for the rest of the session.
+/// A transaction abort resets it as well ([`reset_suppression_after_abort`]).
 pub(crate) fn with_check_suppressed<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUPPRESSED.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
     SUPPRESSED.with(|depth| depth.set(depth.get() + 1));
-    let result = f();
-    SUPPRESSED.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    result
+    let _restore = Restore;
+    f()
 }
 
 /// Called right before a KoldMergeScan starts consulting cold data of `relid`.

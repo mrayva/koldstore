@@ -47,12 +47,27 @@ pub(crate) fn suspended() -> bool {
 }
 
 /// Runs `f` with the write guard suspended for this session, restoring the
-/// previous state afterward (safe to nest).
+/// previous state afterward (safe to nest), also when an ERROR unwinds through `f`.
+///
+/// Before 2026-12-25 the restore was a plain statement after `f`, so an error inside
+/// (a failing `update_row`, say) left the guards suspended for the rest of the session:
+/// an `INSERT` of an existing cold key then went through and silently replaced the row.
+/// [`reset_after_abort`] also clears it at transaction abort, for an error that skips
+/// Rust frames entirely.
 pub(crate) fn with_guard_suspended<T>(f: impl FnOnce() -> T) -> T {
-    let previous = SUSPENDED.with(|flag| flag.replace(true));
-    let result = f();
-    SUSPENDED.with(|flag| flag.set(previous));
-    result
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUSPENDED.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(SUSPENDED.with(|flag| flag.replace(true)));
+    f()
+}
+
+/// Clears the suspension at transaction abort.
+pub(crate) fn reset_after_abort() {
+    SUSPENDED.with(|flag| flag.set(false));
 }
 
 /// True when `pk_json` (a full row or a PK-only object -- extra keys are
