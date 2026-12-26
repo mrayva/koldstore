@@ -58,6 +58,73 @@ pub const fn retain_tombstone(cold_may_contain_pk: bool) -> bool {
     cold_may_contain_pk
 }
 
+/// The mirror rows a seq-range cleanup removes: `seq <= $1`, the pass's op codes, and its row
+/// filter. Shared by the cleanup and [`plan_seq_range_cleanup_count`].
+fn seq_range_mirror_where(
+    table: &QualifiedTableName,
+    pk_columns: &[String],
+    mirror_ops: Option<&[i16]>,
+    row_filter: Option<&str>,
+) -> Vec<String> {
+    let mut mirror_where = vec!["mirror.\"seq\" <= $1::bigint".to_string()];
+    if let Some(ops) = mirror_ops {
+        if let Some(op_clause) = crate::jobs_sql::mirror_ops_where_clause(ops) {
+            mirror_where.push(op_clause);
+        }
+    }
+    if let Some(filter) = row_filter {
+        // Predicate move policy: only the rows the pass selected leave the mirror. A row at
+        // `seq <= max_seq` is unchanged since selection (any change gets a newer seq), so the
+        // filter evaluates here exactly as it did at selection time.
+        let exists_join = pk_columns
+            .iter()
+            .map(|column| format!("hot.{column} = mirror.{column}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        mirror_where.push(format!(
+            "(mirror.\"op\" = 3 OR EXISTS (SELECT 1 FROM ONLY {table} AS hot WHERE {exists_join} AND {filter}))",
+            table = table.quoted(),
+        ));
+    }
+    mirror_where
+}
+
+/// Plans a count of the mirror rows [`plan_seq_range_cleanup`] would remove (same `$1`).
+///
+/// Run under the table and slot locks before a flush activates its segments: every row it counts
+/// is unchanged since the pass selected it (any change gets a newer `seq`), so the pass wrote it,
+/// and the count can be no larger than the rows the pass wrote.
+///
+/// # Errors
+///
+/// Returns an error when the primary key is empty, identifiers are unsafe, or statement metadata
+/// cannot be prepared.
+pub fn plan_seq_range_cleanup_count(
+    table: &QualifiedTableName,
+    mirror_table: &QualifiedTableName,
+    primary_key_columns: &[String],
+    mirror_ops: Option<&[i16]>,
+    row_filter: Option<&str>,
+) -> CleanupResult<SqlStatement> {
+    if primary_key_columns.is_empty() {
+        return Err(CleanupError::MissingPrimaryKey);
+    }
+    let primary_key: Vec<&str> = primary_key_columns.iter().map(String::as_str).collect();
+    let mirror = mirror_table
+        .as_table_name()
+        .map(MirrorRelation::new)
+        .map_err(|error| CleanupError::Spi(error.to_string()))?;
+    let pk_columns = quoted_pk_columns(&primary_key)?;
+    let mirror_where = seq_range_mirror_where(table, &pk_columns, mirror_ops, row_filter);
+    let sql = format!(
+        "SELECT count(*)::bigint FROM {mirror} AS mirror WHERE {}",
+        mirror_where.join(" AND "),
+        mirror = mirror.quoted(),
+    );
+    SqlStatement::read_with_params("seq-range flush cleanup count", &sql, [SqlParamType::BigInt])
+        .map_err(|error| CleanupError::Spi(error.to_string()))
+}
+
 /// Plans cleanup for a contiguous oldest-by-`seq` flush without per-row JSON.
 ///
 /// PERFORMANCE: Policy and force flushes select a seq prefix (`seq <= max_seq`).
@@ -98,26 +165,7 @@ pub fn plan_seq_range_cleanup(
         .chain(["mirror.\"seq\"".to_string(), "mirror.\"op\"".to_string()])
         .collect::<Vec<_>>()
         .join(", ");
-    let mut mirror_where = vec!["mirror.\"seq\" <= $1::bigint".to_string()];
-    if let Some(ops) = mirror_ops {
-        if let Some(op_clause) = crate::jobs_sql::mirror_ops_where_clause(ops) {
-            mirror_where.push(op_clause);
-        }
-    }
-    if let Some(filter) = row_filter {
-        // Predicate move policy: only the rows the pass selected leave the mirror. A row at
-        // `seq <= max_seq` is unchanged since selection (any change gets a newer seq), so the
-        // filter evaluates here exactly as it did at selection time.
-        let exists_join = pk_columns
-            .iter()
-            .map(|column| format!("hot.{column} = mirror.{column}"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        mirror_where.push(format!(
-            "(mirror.\"op\" = 3 OR EXISTS (SELECT 1 FROM ONLY {table} AS hot WHERE {exists_join} AND {filter}))",
-            table = table.quoted(),
-        ));
-    }
+    let mirror_where = seq_range_mirror_where(table, &pk_columns, mirror_ops, row_filter);
     let hot_join = pk_columns
         .iter()
         .map(|column| format!("hot.{column} = removed_mirror.{column}"))

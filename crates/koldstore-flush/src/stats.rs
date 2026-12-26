@@ -198,20 +198,28 @@ pub fn apply_force_flush_pass_cap(
     })
 }
 
-/// Validates that flush row selection matches resolved stats.
+/// Checks the rows a flush pass wrote against the rows its selection counted, and returns how many
+/// fewer it wrote.
+///
+/// The pass reads the mirror in pages, each in its own statement, while the change-log apply goes
+/// on. A row counted at `seq <= max_seq` that changes before its page is read gets a newer `seq`
+/// and drops out of the pass: it is superseded, its newer version stays hot, and the cleanup
+/// leaves it (it removes only rows still at `seq <= max_seq`). So fewer rows is expected under
+/// concurrent writes. More rows than counted cannot happen, and is refused. That every row the
+/// cleanup removes was written is checked separately, before the flush activates its segments.
 ///
 /// # Errors
 ///
-/// Returns an error when the writer built a different number of rows than stats reported.
+/// Returns an error when the writer built more rows than the selection counted.
 pub fn validate_flush_row_selection(
     stats_row_count: i64,
     write_row_count: usize,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let write_row_count = i64::try_from(write_row_count).map_err(|error| error.to_string())?;
-    if write_row_count != stats_row_count {
+    if write_row_count > stats_row_count {
         return Err(format!(
             "flush row selection mismatch: stats reported {stats_row_count} rows but writer built {write_row_count} rows"
         ));
     }
-    Ok(())
+    Ok(stats_row_count - write_row_count)
 }

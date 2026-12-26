@@ -1,6 +1,6 @@
 use koldstore_common::SqlParamType;
 use koldstore_flush::ops::plan_mirror_flush_selection_batch;
-use koldstore_flush::plan_seq_range_cleanup;
+use koldstore_flush::{plan_seq_range_cleanup, plan_seq_range_cleanup_count};
 use koldstore_migrate::QualifiedTableName;
 
 fn table() -> QualifiedTableName {
@@ -238,4 +238,19 @@ fn seq_range_cleanup_can_filter_mirror_ops() {
         plan_seq_range_cleanup(&table(), &mirror(), &["id".to_string()], Some(&[3]), None).unwrap();
 
     assert!(plan.statement.sql.contains("mirror.\"op\" = 3"));
+}
+
+#[test]
+fn seq_range_cleanup_count_matches_the_cleanup_filter() {
+    let filter = Some("hot.\"id\" > 10");
+    for (ops, row_filter) in [(None, None), (Some(&[3_i16][..]), None), (None, filter)] {
+        let cleanup =
+            plan_seq_range_cleanup(&table(), &mirror(), &["id".to_string()], ops, row_filter).unwrap();
+        let count =
+            plan_seq_range_cleanup_count(&table(), &mirror(), &["id".to_string()], ops, row_filter).unwrap();
+        let where_clause = count.sql.split_once(" WHERE ").unwrap().1;
+        assert!(count.sql.starts_with("SELECT count(*)::bigint FROM \"koldstore\".\"items__cl\" AS mirror"));
+        assert!(cleanup.statement.sql.contains(&format!("WHERE {where_clause}\n")), "{where_clause}");
+        assert_eq!(count.param_types, vec![SqlParamType::BigInt]);
+    }
 }

@@ -667,6 +667,41 @@ pub(super) fn prune_flushed_hot_rows(
     Ok(pruned)
 }
 
+/// How many mirror rows [`prune_flushed_hot_rows`] would remove now, for the same arguments.
+pub(super) fn count_flushed_hot_rows(
+    table_oid: pgrx::pg_sys::Oid,
+    primary_key_columns: &[String],
+    max_seq: i64,
+    mirror_ops: Option<&[i16]>,
+    row_filter: Option<&str>,
+) -> Result<i64, String> {
+    use pgrx::datum::DatumWithOid;
+
+    if max_seq <= 0 {
+        return Ok(0);
+    }
+    let relation = crate::catalog::resolve::qualified_relation_name(table_oid)?;
+    let table = QualifiedTableName::parse(&relation).map_err(|error| error.to_string())?;
+    let snapshot = crate::catalog::cache::managed_table_snapshot(table_oid)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "managed schema has no change-log mirror".to_string())?;
+    let mirror = QualifiedTableName::from_table_name(&snapshot.mirror_relation);
+    let statement = koldstore_flush::plan_seq_range_cleanup_count(
+        &table,
+        &mirror,
+        primary_key_columns,
+        mirror_ops,
+        row_filter,
+    )
+    .map_err(|error| error.to_string())?;
+    // A row filter reads the hot heap: keep the merge scan off, as the cleanup does.
+    crate::merge_scan::pg::with_custom_scan_disabled(|| {
+        crate::spi::select_one_sql::<i64>(&statement.sql, &[DatumWithOid::from(max_seq)])
+            .map_err(|error| error.to_string())
+    })
+    .map(|count| count.unwrap_or(0))
+}
+
 fn prepare_seq_range_cleanup(
     table_oid: pgrx::pg_sys::Oid,
     primary_key_columns: &[String],

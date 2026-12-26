@@ -35,7 +35,7 @@ pub mod write;
 pub use failpoints::{FailpointAction, FlushFailpoint, FAILPOINT_NAMES};
 
 pub use cleanup::{
-    cleanup_allowed, plan_seq_range_cleanup, retain_tombstone, CleanSchemaCleanupPlan,
+    cleanup_allowed, plan_seq_range_cleanup, plan_seq_range_cleanup_count, retain_tombstone, CleanSchemaCleanupPlan,
 };
 pub use encode::{
     group_rows_by_scope, initial_page_cursor, next_page_cursor, row_scope, stream_flush_chunks,

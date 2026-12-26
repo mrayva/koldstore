@@ -34,7 +34,8 @@ use super::mirror_fetch::fetch_mirror_batch;
 use super::spi::{
     activate_flush_segments, capture_durable_wal_fence, lock_source_table_share_row_exclusive,
     manifest_from_publishable_cold_segments, manifest_generation, mirror_catchup_watermark,
-    next_flush_batch_number, persist_flush_segment, prune_flushed_hot_rows, resolve_flush_stats,
+    count_flushed_hot_rows, next_flush_batch_number, persist_flush_segment, prune_flushed_hot_rows,
+    resolve_flush_stats,
 };
 
 /// How flush catalog SPI interacts with PostgreSQL transactions.
@@ -534,7 +535,14 @@ fn stream_write_flush_batches(
         )
     })?;
 
-    validate_flush_row_selection(stats.row_count, stream_outcome.rows_written)?;
+    let superseded = validate_flush_row_selection(stats.row_count, stream_outcome.rows_written)?;
+    if superseded > 0 {
+        pgrx::log!(
+            "koldstore flush: {superseded} of {} selected rows changed during the pass and were left \
+             for the next flush (their newer versions stay hot)",
+            stats.row_count
+        );
+    }
     let pending_segment_ids: Vec<uuid::Uuid> = pending_segments
         .iter()
         .map(|pending| pending.segment_id)
@@ -771,6 +779,29 @@ pub(super) fn finalize_flush(
             None
         };
         crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::BeforeActivate)?;
+        // Before anything becomes visible: the cleanup below removes the mirror rows still at
+        // `seq <= prune_max_seq`, and the hot rows they match. Each of them is unchanged since the
+        // pass selected it, so the pass wrote it; more of them than rows written would mean a row
+        // missing from the cold files, and its hot row deleted anyway. Writers and the apply are
+        // held off here, and the set only shrinks as rows change, so the count is an upper bound.
+        let primary_key_names = ctx
+            .snapshot
+            .primary_key_names()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let to_prune = count_flushed_hot_rows(
+            table_oid,
+            &primary_key_names,
+            outcome.prune_max_seq,
+            outcome.mirror_ops.as_deref(),
+            outcome.row_filter.as_deref(),
+        )?;
+        if to_prune > outcome.total_rows_flushed {
+            return Err(format!(
+                "flush would remove {to_prune} change-log rows but wrote {} rows; refusing to publish",
+                outcome.total_rows_flushed
+            ));
+        }
         let expected_generation = manifest_generation(table_oid)?;
         activate_flush_segments(
             table_oid,
@@ -791,11 +822,6 @@ pub(super) fn finalize_flush(
             outcome.prune_max_seq
         );
         crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::DuringHotCleanup)?;
-        let primary_key_names = ctx
-            .snapshot
-            .primary_key_names()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
         let (mirror_pruned, hot_pruned) = prune_flushed_hot_rows(
             table_oid,
             &primary_key_names,

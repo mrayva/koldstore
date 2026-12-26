@@ -98,3 +98,12 @@ fn catchup_pass_stops_before_post_watermark_rows() {
     assert!(should_start_catchup_pass(None, 10, 1));
     assert!(!should_continue_flush_catchup(None, 10));
 }
+
+#[test]
+fn row_selection_allows_rows_superseded_during_the_pass() {
+    assert_eq!(koldstore_flush::validate_flush_row_selection(1184, 1184).unwrap(), 0);
+    assert_eq!(koldstore_flush::validate_flush_row_selection(1184, 1176).unwrap(), 8);
+    assert!(koldstore_flush::validate_flush_row_selection(1176, 1184)
+        .unwrap_err()
+        .contains("writer built 1184 rows"));
+}
