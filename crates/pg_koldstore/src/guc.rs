@@ -33,6 +33,8 @@ static USE_COLD_STATISTICS: GucSetting<bool> = GucSetting::<bool>::new(true);
 #[cfg(feature = "pg")]
 static COLD_STATISTICS_AUTO_REFRESH: GucSetting<bool> = GucSetting::<bool>::new(true);
 #[cfg(feature = "pg")]
+static COLD_STATISTICS_SAMPLE_ROW_GROUPS: GucSetting<bool> = GucSetting::<bool>::new(true);
+#[cfg(feature = "pg")]
 static COLD_STATISTICS_REFRESH_THRESHOLD: GucSetting<i32> = GucSetting::<i32>::new(1000);
 #[cfg(feature = "pg")]
 static COLD_STATISTICS_REFRESH_SCALE_FACTOR: GucSetting<f64> = GucSetting::<f64>::new(0.1);
@@ -235,6 +237,14 @@ pub fn define_gucs() {
         c"On (default). Each database's maintenance worker re-runs koldstore.analyze_table() (with the sample size last used) for one analyzed table per pass whose rows changed by more than koldstore.cold_statistics_refresh_threshold plus koldstore.cold_statistics_refresh_scale_factor times its row count since it was last analyzed. Tables never analyzed are left alone.",
         &COLD_STATISTICS_AUTO_REFRESH,
         GucContext::Sighup,
+        flags,
+    );
+    GucRegistry::define_bool_guc(
+        c"koldstore.cold_statistics_sample_row_groups",
+        c"Samples cold rows for koldstore.analyze_table() by reading a random share of their Parquet row groups.",
+        c"On (default). A table with enough cold row groups is sampled by reading a random share of them, enough for about five times the cold rows the sample needs and about five sampled rows per group, instead of every cold row; hot rows are always read, since they decide which cold rows are live. Off reads every row, as before 2026-12-26. A cold row whose newer version or delete marker sits in a row group that was not read can then be counted, so a table with many superseded cold rows can get slightly skewed statistics.",
+        &COLD_STATISTICS_SAMPLE_ROW_GROUPS,
+        GucContext::Userset,
         flags,
     );
     GucRegistry::define_int_guc(
@@ -1337,8 +1347,19 @@ pub fn reject_serializable_cold_reads() -> bool {
     }
 }
 
-/// Whether the planner uses the statistics from `koldstore.analyze_table`.
+/// `koldstore.cold_statistics_sample_row_groups`.
 #[must_use]
+pub fn cold_statistics_sample_row_groups() -> bool {
+    #[cfg(feature = "pg")]
+    {
+        COLD_STATISTICS_SAMPLE_ROW_GROUPS.get()
+    }
+    #[cfg(not(feature = "pg"))]
+    {
+        true
+    }
+}
+
 /// `koldstore.cold_statistics_auto_refresh`.
 pub fn cold_statistics_auto_refresh() -> bool {
     #[cfg(feature = "pg")]
@@ -1368,6 +1389,8 @@ pub fn cold_statistics_refresh_limits() -> (f64, f64) {
     }
 }
 
+/// Whether the planner uses the statistics from `koldstore.analyze_table`.
+#[must_use]
 pub fn use_cold_statistics() -> bool {
     #[cfg(feature = "pg")]
     {

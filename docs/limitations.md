@@ -383,10 +383,11 @@ into nested loops or undersized hash tables.
 Since 2026-12-25 `koldstore.analyze_table()` ([SQL API](sql-api.md)) stores statistics
 over the whole table, cold rows included, and the planner uses them for the table's
 columns, for the cold side of `KoldMergeScan`'s estimate, and for the table size. They
-are taken by a full read of the table, and the maintenance worker repeats that read once
-enough of the table has changed (one table per pass);
-`shared` tables only, and not for partitioned parents. Without them, everything above
-still applies.
+are taken from a sample (since 2026-12-26 drawn from a random share of the table's cold
+row groups when that is much cheaper than a full read; hot rows are always read), and
+the maintenance worker repeats it once enough of the table has changed (one table per
+pass). A partitioned table gets statistics of its own over all its partitions (since
+2026-12-26). `shared` tables only. Without them, everything above still applies.
 
 ## Exporting with `pg_duckdb`
 

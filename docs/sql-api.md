@@ -78,6 +78,7 @@ by the normal PostgreSQL reload rules for the chosen scope.
 | `koldstore.explain_pipeline` | bool | `off` | When `on`, `EXPLAIN (FORMAT JSON)` includes the nested `KoldStore Pipeline` diagnostic tree. `EXPLAIN … VERBOSE` also enables it for JSON. Default keeps concise Custom Scan properties plus real `Plans` children. |
 | `koldstore.use_cold_statistics` | bool | `on` | Plan managed tables from the statistics `koldstore.analyze_table()` stored (2026-12-25). When `off`, the planner sees the hot heap's own statistics, as before. Tables never analyzed this way are unaffected either way. |
 | `koldstore.cold_statistics_auto_refresh` | bool | `on` | The maintenance worker refreshes statistics stored by `koldstore.analyze_table()` once the table has changed enough (2026-12-25); one table per pass. Set in `postgresql.conf` or `ALTER SYSTEM` (reload). |
+| `koldstore.cold_statistics_sample_row_groups` | bool | `on` | `koldstore.analyze_table()` samples cold rows by reading a random share of a table's Parquet row groups when that is much cheaper than reading them all (2026-12-26); `off` reads every row. |
 | `koldstore.cold_statistics_refresh_threshold` | int | `1000` | Changed rows, besides the scale factor, before a refresh (like `autovacuum_analyze_threshold`). |
 | `koldstore.cold_statistics_refresh_scale_factor` | real | `0.1` | Fraction of the rows at the last analyze that must change before a refresh (like `autovacuum_analyze_scale_factor`). |
 | `koldstore.allow_same_txn_cold_reads` | bool | `off` | Only matters in a database without `koldstore.pending_cold_masks` (created by `sync_sql_objects()`); with it, same-transaction reads are exact and allowed (2026-12-18). There: when `off`, a read that must consult cold data of a managed table fails if the current transaction already modified that table (a cold row for a changed key could otherwise come back stale, because the async mirror only sees committed WAL; upstream #121). It also makes a range, non-key, join or unverifiable `UPDATE`/`DELETE` after an earlier write to the table fail rather than skip the cold rows it matches. `on` accepts the stale-read risk and restores the silent skip. |
@@ -1008,10 +1009,33 @@ distinct counts from the sample up to the whole table (the Duj1 estimator `ANALY
 it again: only its `pg_statistic` rows are kept. From then on the planner reads those statistics for the
 table's columns (matched by name and type), and counts the cold rows in the table size that distinct
 fractions and group counts are scaled by. `sample_rows` defaults to 300 x `default_statistics_target` (a
-column's own `SET STATISTICS` target is honoured); the sample is drawn with `random()` from a full read of
-the table, so it costs one full scan, cold storage included. **Returns:** `jsonb` `{table,
-statistics_table, sampled_rows, sample_fraction, estimated_rows, hot_rows_estimate, cold_rows,
-rescaled_distinct[]}`.
+column's own `SET STATISTICS` target is honoured). Every live row has the same chance to be sampled: a hash
+of its primary key under a seed chosen per call decides (not `random()`, which the merge scan would evaluate
+twice for hot rows).
+
+Since 2026-12-26 a table with enough cold row groups is not read in full: the merge scan opens a random share
+of its Parquet row groups, enough for about five times the cold rows the sample needs and about five sampled
+rows per group, and passes hot rows on at the same rate, after they have masked their cold versions. Hot rows
+are still all read. A sample that would need half the row groups or more reads every row. A cold row whose newer
+version or delete marker is in a row group that was not read can be counted, so a table with many superseded
+cold rows can get slightly skewed statistics; and row groups hold rows flushed together, so values clustered
+by flush order vary more between samples than in a row-by-row sample. `koldstore.cold_statistics_sample_row_groups
+= off` reads every row instead. **Returns:** `jsonb` `{table, statistics_table, sampled_rows, sample_fraction,
+estimated_rows, hot_rows_estimate, cold_rows, rescaled_distinct[]}`, plus `{cold_row_groups,
+cold_row_groups_read, row_group_sample}` when cold row groups were considered.
+
+**Partitioned tables** (2026-12-26). `analyze_table(parent)` analyzes every managed partition as above, then
+the parent itself from a sample of all its leaf partitions (managed or not, through `ONLY` each one), and
+returns the parent's report with the partitions' in `partitions[]` and the number of leaves in
+`leaf_partitions`. The planner uses the parent's statistics for a read of the parent with its partitions --
+what `ANALYZE` keeps as the inherited statistics, from hot rows only -- so a `GROUP BY` or join on the parent
+as a whole counts the cold rows of every partition. Every managed partition must be `shared` and owned by the
+caller (or the caller a superuser); a partitioned table with no managed partition is refused. The
+maintenance worker refreshes the parent on its own, from its partitions' changes together.
+`clear_table_statistics(parent)` clears the parent's and every managed partition's; `unmanage_table(parent)`
+and `DROP TABLE` drop the parent's. Also since then, a partitioned table read as a whole is sized with its
+partitions' cold rows (before, PostgreSQL summed the partitions' hot rows only, so `GROUP BY` estimates were
+capped there and joins with the parent were sized from them).
 
 Each database's maintenance worker refreshes them (2026-12-25): once per pass it re-runs `analyze_table`, with
 the `sample_rows` last given, for the analyzed table that has changed the most, if its changed rows exceed
@@ -1030,8 +1054,8 @@ is created and read as the extension owner, so other roles cannot read it or see
 
 `koldstore.clear_table_statistics(table)` drops them and returns whether there were any;
 `unmanage_table` and `DROP TABLE` drop them too. `koldstore.use_cold_statistics = off` ignores them
-for a session. Partitioned parents are not covered (`tests/sql/cold_statistics.sql`,
-`tests/sql/cold_statistics_refresh.sql`).
+for a session (`tests/sql/cold_statistics.sql`, `tests/sql/cold_statistics_refresh.sql`,
+`tests/sql/cold_statistics_partitions.sql`).
 
 ### `koldstore.sync_sql_objects`
 

@@ -114,7 +114,7 @@ pub(crate) fn is_partitioned_parent(oid: Oid) -> bool {
 
 /// Every leaf partition under `parent` (any depth), in OID order.
 #[cfg(feature = "pg")]
-fn leaf_oids(parent: Oid) -> Result<Vec<Oid>, String> {
+pub(crate) fn leaf_oids(parent: Oid) -> Result<Vec<Oid>, String> {
     oid_list(
         "SELECT t.relid::oid FROM pg_catalog.pg_partition_tree($1::oid::regclass) t \
          WHERE t.isleaf ORDER BY t.relid::oid",
@@ -312,6 +312,8 @@ pub(crate) fn unmanage_parent(
             .unwrap_or_else(|error| pgrx::error!("unmanage table failed: {error}"));
     }
     forget_template(parent).unwrap_or_else(|error| pgrx::error!("unmanage table failed: {error}"));
+    crate::sql::cold_stats::drop_statistics_table(parent)
+        .unwrap_or_else(|error| pgrx::error!("unmanage table failed: {error}"));
     total
 }
 
@@ -483,6 +485,16 @@ pub(crate) fn expand_drop_targets(targets: Vec<Oid>) -> Vec<Oid> {
         }
         if let Ok(leaves) = leaf_oids(oid) {
             expanded.extend(leaves);
+        }
+        // Planner statistics of every partitioned table dropped with it (`koldstore.analyze_table`).
+        if let Ok(nodes) = oid_list(
+            "SELECT t.relid::oid FROM pg_catalog.pg_partition_tree($1::oid::regclass) t \
+             WHERE NOT t.isleaf ORDER BY t.relid::oid",
+            oid,
+        ) {
+            for node in nodes {
+                let _ = crate::sql::cold_stats::drop_statistics_table(node);
+            }
         }
         if templates_table_ready() {
             let _ = pgrx::Spi::run_with_args(

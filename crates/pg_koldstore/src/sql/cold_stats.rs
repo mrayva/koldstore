@@ -19,9 +19,24 @@
 //! name and type, and the merge scan sizes the table as hot plus cold rows (see
 //! [`statistics_relation`]).
 //!
-//! The sample is drawn with a full merged read of the table, so its cost is that of a
-//! `SELECT count(*)`. The maintenance worker repeats it for a table once enough of the table has
-//! changed since ([`refresh_tick`], what it compares against kept in `koldstore.table_statistics`).
+//! **Partitioned tables.** `analyze_table(parent)` analyzes every managed partition as above and
+//! then the parent itself: a sample drawn from every leaf partition (managed or not), whose
+//! statistics the hook hands the planner for a read of the parent with its partitions -- what
+//! `ANALYZE` keeps as the parent's inherited statistics, from hot rows only.
+//!
+//! **Sampling.** With enough cold row groups, the cold rows are not all read: the merge scan opens
+//! a random share of the table's Parquet row groups (`merge_scan::pg::ColdSample`), enough for
+//! about five times the cold rows the sample needs and at most about five sampled rows per group,
+//! and passes hot rows on at the same rate, so every live row has the same chance to be sampled.
+//! Rows are kept by a hash of their primary key under a per-call seed, not `random()`: the merge
+//! scan checks a hot row's filter in its native child and again on its own output.
+//! Hot rows are still all read, since they decide which cold rows are live. A cold row whose newer
+//! version or delete marker is in a row group that was not read can be counted; compaction keeps
+//! such rows few. `koldstore.cold_statistics_sample_row_groups = off` reads every row instead.
+//!
+//! The maintenance worker repeats the analysis for a table (a partitioned parent: its own
+//! statistics only) once enough of it has changed since ([`refresh_tick`], what it compares
+//! against kept in `koldstore.table_statistics`).
 
 use std::ffi::CString;
 
@@ -60,7 +75,8 @@ pub(crate) fn statistics_relation(table_oid: pg_sys::Oid) -> Option<pg_sys::Oid>
 }
 
 /// Samples the whole of a managed table and installs planner statistics that cover its cold
-/// rows. `sample_rows` defaults to what `ANALYZE` would sample (300 x the statistics target).
+/// rows. `sample_rows` defaults to what `ANALYZE` would sample (300 x the statistics target). For
+/// a partitioned table, every managed partition is analyzed, then the parent as a whole.
 #[pgrx::pg_extern(name = "analyze_table", schema = "koldstore", security_definer)]
 pub fn analyze_table_pg(
     table_name: pgrx::PgRelation,
@@ -68,21 +84,99 @@ pub fn analyze_table_pg(
 ) -> pgrx::JsonB {
     let table = table_name.oid();
     authorize(Some(table), "analyze table");
-    analyze_value(table, sample_rows)
+    let result = if is_partitioned(table) {
+        analyze_partitioned(table, sample_rows)
+    } else {
+        analyze_value(table, sample_rows)
+    };
+    result
         .map(pgrx::JsonB)
         .unwrap_or_else(|error| pgrx::error!("analyze table failed: {error}"))
 }
 
-/// Removes the cold-covering statistics of a managed table; its own hot-only `pg_statistic`
-/// rows are used again.
+/// `analyze_table` on a partitioned table: every managed partition, then the parent.
+fn analyze_partitioned(parent: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, String> {
+    let partitions = managed_partitions(parent)?;
+    for partition in &partitions {
+        authorize(Some(*partition), "analyze table");
+        require_shared(*partition)?;
+    }
+    let mut reports = Vec::with_capacity(partitions.len());
+    for partition in partitions {
+        reports.push(analyze_value(partition, sample_rows)?);
+    }
+    let mut report = analyze_value(parent, sample_rows)?;
+    report["partitions"] = Value::Array(reports);
+    Ok(report)
+}
+
+/// Removes the cold-covering statistics of a managed table (for a partitioned table, its own and
+/// every managed partition's); its own hot-only `pg_statistic` rows are used again.
 #[pgrx::pg_extern(name = "clear_table_statistics", schema = "koldstore", security_definer)]
 pub fn clear_table_statistics_pg(table_name: pgrx::PgRelation) -> bool {
     let table = table_name.oid();
     authorize(Some(table), "clear table statistics");
-    let existed = statistics_relation(table).is_some();
-    drop_statistics_table(table)
-        .unwrap_or_else(|error| pgrx::error!("clear table statistics failed: {error}"));
+    let mut tables = vec![table];
+    if is_partitioned(table) {
+        let partitions = managed_partitions(table)
+            .unwrap_or_else(|error| pgrx::error!("clear table statistics failed: {error}"));
+        for partition in &partitions {
+            authorize(Some(*partition), "clear table statistics");
+        }
+        tables.extend(partitions);
+    }
+    let mut existed = false;
+    for table in tables {
+        existed |= statistics_relation(table).is_some();
+        drop_statistics_table(table)
+            .unwrap_or_else(|error| pgrx::error!("clear table statistics failed: {error}"));
+    }
     existed
+}
+
+fn is_partitioned(table: pg_sys::Oid) -> bool {
+    crate::sql::migrate::partition::is_partitioned_parent(table)
+}
+
+/// The managed leaf partitions of a partitioned table.
+fn managed_partitions(parent: pg_sys::Oid) -> Result<Vec<pg_sys::Oid>, String> {
+    Ok(crate::sql::migrate::partition::leaf_oids(parent)?
+        .into_iter()
+        .filter(|leaf| crate::catalog::cache::is_managed_relation(*leaf))
+        .collect())
+}
+
+/// The tables whose rows make up `table`: its leaf partitions (managed or not) when it is
+/// partitioned, else the table itself.
+fn member_tables(table: pg_sys::Oid) -> Result<Vec<pg_sys::Oid>, String> {
+    if is_partitioned(table) {
+        crate::sql::migrate::partition::leaf_oids(table)
+    } else {
+        Ok(vec![table])
+    }
+}
+
+/// Refuses a user-scoped managed table: its merged read covers one scope at a time.
+fn require_shared(table: pg_sys::Oid) -> Result<(), String> {
+    let table_type = crate::spi::select_one_sql::<String>(
+        "SELECT table_type FROM koldstore.schemas WHERE table_oid = $1 AND active",
+        &[DatumWithOid::from(table)],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or_default();
+    if table_type == "shared" {
+        return Ok(());
+    }
+    let name = crate::spi::select_one_sql::<String>(
+        "SELECT $1::regclass::text",
+        &[DatumWithOid::from(table)],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or_default();
+    Err(format!(
+        "only shared tables can be analyzed; {name} is {table_type}-scoped, and its merged read \
+         covers one scope at a time"
+    ))
 }
 
 /// Drops the statistics table of `table_oid` if it has one. Called when the table is dropped or
@@ -117,18 +211,19 @@ fn run(statement: &str) -> Result<(), String> {
 }
 
 fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, String> {
-    managed_table_oids(Some(table))?;
-    let table_type = crate::spi::select_one_sql::<String>(
-        "SELECT table_type FROM koldstore.schemas WHERE table_oid = $1 AND active",
-        &[DatumWithOid::from(table)],
-    )
-    .map_err(|error| error.to_string())?
-    .unwrap_or_default();
-    if table_type != "shared" {
-        return Err(format!(
-            "only shared tables can be analyzed; this table is {table_type}-scoped, and its \
-             merged read covers one scope at a time"
-        ));
+    let partitioned = is_partitioned(table);
+    let members = member_tables(table)?;
+    if partitioned {
+        let managed = managed_partitions(table)?;
+        if managed.is_empty() {
+            return Err("no partition of this table is managed by koldstore".to_string());
+        }
+        for partition in managed {
+            require_shared(partition)?;
+        }
+    } else {
+        managed_table_oids(Some(table))?;
+        require_shared(table)?;
     }
 
     // The relation, its columns and an estimate of its live rows.
@@ -155,8 +250,12 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     if columns.is_empty() {
         return Err("table has no columns".to_string());
     }
-    let hot_rows = hot_row_estimate(table)?;
-    let cold_rows = crate::catalog::cache::cached_cold_row_count_hint(table).unwrap_or(0) as f64;
+    let mut hot_rows = 0.0;
+    let mut cold_rows = 0.0;
+    for member in &members {
+        hot_rows += hot_row_estimate(*member)?;
+        cold_rows += crate::catalog::cache::cached_cold_row_count_hint(*member).unwrap_or(0).max(0) as f64;
+    }
     let estimated_rows = estimated_total_rows(table)?;
     let target = shape["statistics_target"].as_i64().unwrap_or(100).max(1);
     let sample_target = match sample_rows {
@@ -172,25 +271,73 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
         .collect::<Vec<_>>()
         .join(", ");
 
+    // What each member contributes: a read of its rows that keeps each with probability
+    // `fraction`, through a row-group sample of its cold rows when that is much cheaper.
+    let mut reads = Vec::with_capacity(members.len());
+    let mut samples = Vec::new();
+    let (mut groups_read, mut groups_total) = (0_usize, 0_usize);
+    let seed = unsafe { pg_sys::pg_prng_int64(&raw mut pg_sys::pg_global_prng_state) };
+    for member in &members {
+        let source = if partitioned {
+            format!("ONLY {}", qualified_name(*member)?)
+        } else {
+            relation.clone()
+        };
+        let managed = crate::catalog::cache::is_managed_relation(*member);
+        let mut keep = fraction;
+        if fraction < 1.0 && crate::guc::cold_statistics_sample_row_groups() && managed {
+            let segments = cold_row_groups(*member)?;
+            groups_total += segments.iter().map(|(_, groups, _)| *groups).sum::<usize>();
+            if let Some((chosen, share)) = choose_row_groups(&segments, fraction) {
+                groups_read += chosen.values().map(Vec::len).sum::<usize>();
+                keep = fraction / share;
+                samples.push((
+                    *member,
+                    crate::merge_scan::pg::ColdSample { row_groups: chosen, hot_keep: share },
+                ));
+            } else {
+                groups_read += segments.iter().map(|(_, groups, _)| *groups).sum::<usize>();
+            }
+        }
+        reads.push(if keep >= 1.0 {
+            format!("SELECT {column_list} FROM {source}")
+        } else if managed {
+            // Not `random()`: the merge scan checks a hot row's filter in its native child and
+            // again on its own output, so a volatile filter would keep hot rows at `keep` squared.
+            // A hash of the primary key under a per-analysis seed decides the same way twice.
+            let key = primary_key_columns(*member)?;
+            format!(
+                "SELECT {column_list} FROM {source} \
+                 WHERE (hashtextextended(ROW({key})::text, {seed}) & {KEEP_MASK})::float8 < {}",
+                keep * KEEP_SCALE
+            )
+        } else {
+            format!("SELECT {column_list} FROM {source} WHERE random() < {keep}")
+        });
+    }
+    let sample_query = reads.join(" UNION ALL ");
+    let row_group_sampled = !samples.is_empty();
+
     // The sample: an ordinary merged read, so cold rows superseded by newer versions or deleted
     // are not counted, run as the extension owner, so row-level security hides nothing (ANALYZE
     // samples every row too) and ordinary roles cannot read the statistics table (pg_stats only
     // shows tables the viewer may select from). CREATE TABLE AS takes the column types, typmods
     // and collations from the columns read.
-    let sample_filter = if fraction >= 1.0 {
-        String::new()
-    } else {
-        format!(" WHERE random() < {fraction}")
-    };
     let sampled = crate::catalog::owner::with_extension_owner(|| -> Result<i64, String> {
         run(&format!("CREATE SCHEMA IF NOT EXISTS {STATISTICS_SCHEMA}"))?;
         drop_orphaned_statistics_tables()?;
         run(&format!("DROP TABLE IF EXISTS {statistics_table}"))?;
-        run(&format!(
-            "CREATE TABLE {statistics_table} \
-             WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false) \
-             AS SELECT {column_list} FROM {relation}{sample_filter}"
-        ))?;
+        {
+            let _sampled: Vec<crate::merge_scan::pg::SampledRelation> = samples
+                .into_iter()
+                .map(|(member, sample)| crate::merge_scan::pg::SampledRelation::new(member, sample))
+                .collect();
+            run(&format!(
+                "CREATE TABLE {statistics_table} \
+                 WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false) \
+                 AS {sample_query}"
+            ))?;
+        }
         run(&format!("COMMENT ON TABLE {statistics_table} IS {}", quote_literal(&format!(
             "koldstore planner statistics of {relation} (oid {}); see koldstore.analyze_table",
             table.to_u32()
@@ -220,7 +367,7 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     crate::catalog::cache::invalidate_table_globally(table);
     record_state(table, sample_rows, estimated_rows)?;
 
-    Ok(json!({
+    let mut report = json!({
         "table": relation,
         "statistics_table": statistics_table,
         "sampled_rows": sampled,
@@ -229,7 +376,114 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
         "hot_rows_estimate": hot_rows.round(),
         "cold_rows": cold_rows.round(),
         "rescaled_distinct": corrected,
-    }))
+    });
+    if groups_total > 0 {
+        report["cold_row_groups"] = json!(groups_total);
+        report["cold_row_groups_read"] = json!(groups_read);
+        report["row_group_sample"] = json!(row_group_sampled);
+    }
+    if partitioned {
+        report["leaf_partitions"] = json!(members.len());
+    }
+    Ok(report)
+}
+
+/// A sample filter keeps a row when the low 52 bits of its key's hash, scaled to [0, 1), fall
+/// below the keep rate.
+const KEEP_MASK: i64 = (1 << 52) - 1;
+const KEEP_SCALE: f64 = (1_i64 << 52) as f64;
+
+/// The primary-key columns of a managed table, quoted and comma-separated.
+fn primary_key_columns(table: pg_sys::Oid) -> Result<String, String> {
+    crate::spi::select_one_sql::<String>(
+        "SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY k.ord)
+         FROM pg_index i
+         CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+         WHERE i.indrelid = $1 AND i.indisprimary",
+        &[DatumWithOid::from(table)],
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "managed table has no primary key".to_string())
+}
+
+/// `schema.name` of a relation, quoted.
+fn qualified_name(table: pg_sys::Oid) -> Result<String, String> {
+    crate::spi::select_one_sql::<String>(
+        "SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = $1",
+        &[DatumWithOid::from(table)],
+    )
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| format!("relation {} not found", table.to_u32()))
+}
+
+/// Path, row-group count and row count of every active cold segment of a managed table, as its
+/// merged read sees them (the table-wide segments; user-scoped tables are refused before this).
+fn cold_row_groups(table: pg_sys::Oid) -> Result<Vec<(String, usize, u64)>, String> {
+    let rows = json_query(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_array(path, row_group_count, row_count) ORDER BY path), '[]'::jsonb)::text
+         FROM koldstore.cold_segments
+         WHERE table_oid = $1 AND status = 'active' AND scope_key = ''",
+        &[DatumWithOid::from(table)],
+    )?;
+    Ok(rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let path = row.get(0)?.as_str()?.to_string();
+            let groups = usize::try_from(row.get(1)?.as_u64()?).ok()?;
+            let rows = row.get(2)?.as_u64()?;
+            Some((path, groups, rows))
+        })
+        .collect())
+}
+
+/// Picks the row groups a sample at rate `fraction` reads, uniformly at random: enough for five
+/// times the cold rows the sample needs, and at least a fifth as many groups as sampled cold rows
+/// (row groups hold related rows, flushed together, so a sample drawn from few of them is
+/// clustered; about five rows from each reads roughly as many rows as `ANALYZE`'s block sample
+/// of a heap does). Returns the chosen groups by segment path and the share of all groups they are,
+/// or `None` when that share would be half or more (reading every row costs little more).
+fn choose_row_groups(
+    segments: &[(String, usize, u64)],
+    fraction: f64,
+) -> Option<(std::collections::HashMap<String, Vec<usize>>, f64)> {
+    let total: usize = segments.iter().map(|(_, groups, _)| *groups).sum();
+    if total == 0 {
+        return None;
+    }
+    let cold_sample = fraction * segments.iter().map(|(_, _, rows)| *rows as f64).sum::<f64>();
+    let wanted = (5.0 * fraction * total as f64).max(cold_sample / 5.0).ceil();
+    if wanted * 2.0 >= total as f64 {
+        return None;
+    }
+    let wanted = wanted.max(1.0) as usize;
+    // A partial Fisher-Yates shuffle over (segment, group) pairs.
+    let mut all: Vec<(u32, u32)> = Vec::with_capacity(total);
+    for (segment, (_, groups, _)) in segments.iter().enumerate() {
+        for group in 0..*groups {
+            all.push((segment as u32, group as u32));
+        }
+    }
+    for index in 0..wanted {
+        let pick = unsafe {
+            pg_sys::pg_prng_uint64_range(&raw mut pg_sys::pg_global_prng_state, index as u64, (total - 1) as u64)
+        } as usize;
+        all.swap(index, pick);
+    }
+    let mut chosen: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (segment, group) in &all[..wanted] {
+        chosen
+            .entry(segments[*segment as usize].0.clone())
+            .or_default()
+            .push(*group as usize);
+    }
+    for groups in chosen.values_mut() {
+        groups.sort_unstable();
+    }
+    Some((chosen, wanted as f64 / total as f64))
 }
 
 /// True when `koldstore.table_statistics` exists (a database whose extension predates it gets it
@@ -240,14 +494,19 @@ fn state_table_exists() -> Result<bool, String> {
         .unwrap_or(false))
 }
 
-/// The hot heap's cumulative inserted plus updated row count (PostgreSQL's activity statistics).
+/// The hot heap's cumulative inserted plus updated row count (PostgreSQL's activity statistics);
+/// for a partitioned table, its leaf partitions' together.
 fn hot_change_count(table: pg_sys::Oid) -> Result<i64, String> {
-    Ok(crate::spi::select_one_sql::<i64>(
-        "SELECT COALESCE(n_tup_ins + n_tup_upd, 0)::bigint FROM pg_stat_all_tables WHERE relid = $1",
-        &[DatumWithOid::from(table)],
-    )
-    .map_err(|error| error.to_string())?
-    .unwrap_or(0))
+    let mut total = 0_i64;
+    for member in member_tables(table)? {
+        total += crate::spi::select_one_sql::<i64>(
+            "SELECT COALESCE(n_tup_ins + n_tup_upd, 0)::bigint FROM pg_stat_all_tables WHERE relid = $1",
+            &[DatumWithOid::from(member)],
+        )
+        .map_err(|error| error.to_string())?
+        .unwrap_or(0);
+    }
+    Ok(total)
 }
 
 /// The hot heap's row count as koldstore keeps it (`koldstore.manifest`, updated at commit and by
@@ -266,11 +525,16 @@ fn hot_row_estimate(table: pg_sys::Oid) -> Result<f64, String> {
     Ok(rows.max(0) as f64)
 }
 
-/// The table's live row estimate: the hot heap's plus the cold rows'. Recorded at analyze time
-/// and compared with the same estimate later, so the two never differ for want of changes.
+/// The table's live row estimate: the hot heap's plus the cold rows' (for a partitioned table,
+/// its leaf partitions' together). Recorded at analyze time and compared with the same estimate
+/// later, so the two never differ for want of changes.
 fn estimated_total_rows(table: pg_sys::Oid) -> Result<f64, String> {
-    let cold = crate::catalog::cache::cached_cold_row_count_hint(table).unwrap_or(0).max(0);
-    Ok((hot_row_estimate(table)? + cold as f64).max(1.0))
+    let mut total = 0.0;
+    for member in member_tables(table)? {
+        let cold = crate::catalog::cache::cached_cold_row_count_hint(member).unwrap_or(0).max(0);
+        total += hot_row_estimate(member)? + cold as f64;
+    }
+    Ok(total.max(1.0))
 }
 
 /// Records what the statistics of `table` were computed from, for [`refresh_tick`].
@@ -310,7 +574,8 @@ fn changes_since_analyze(table: pg_sys::Oid, total_then: f64, changes_then: i64)
 /// One pass of the maintenance worker: refreshes the statistics of the analyzed table that is
 /// most out of date, if any has changed by more than `koldstore.cold_statistics_refresh_threshold`
 /// plus `koldstore.cold_statistics_refresh_scale_factor` times its rows. One table per pass, since
-/// each refresh reads the whole table. Also drops statistics left without their table.
+/// each refresh reads much of the table. A partitioned table is refreshed on its own: its
+/// partitions have their own rows here. Also drops statistics left without their table.
 ///
 /// # Errors
 ///
@@ -371,7 +636,7 @@ fn quote_literal(text: &str) -> String {
 }
 
 /// Drops statistics tables whose managed table is gone or no longer managed (for example after
-/// a dump and restore gave the table a new OID).
+/// a dump and restore gave the table a new OID); a partitioned table's stay while it exists.
 fn drop_orphaned_statistics_tables() -> Result<(), String> {
     // With `koldstore.table_statistics` present a statistics table also needs its row there:
     // that table is not dumped, so after a restore (new table oids, a statistics table possibly
@@ -388,8 +653,10 @@ fn drop_orphaned_statistics_tables() -> Result<(), String> {
             "SELECT COALESCE(jsonb_agg(format('%I.%I', n.nspname, c.relname)), '[]'::jsonb)::text
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relname ~ '^s[0-9]+$'
-               AND (NOT EXISTS (SELECT 1 FROM koldstore.schemas s
-                                WHERE s.active AND s.table_oid::text = substr(c.relname, 2)){state_condition})"
+               AND ((NOT EXISTS (SELECT 1 FROM koldstore.schemas s
+                                 WHERE s.active AND s.table_oid::text = substr(c.relname, 2))
+                     AND NOT EXISTS (SELECT 1 FROM pg_class p
+                                     WHERE p.relkind = 'p' AND p.oid::text = substr(c.relname, 2))){state_condition})"
         ),
         &[DatumWithOid::from(STATISTICS_SCHEMA)],
     )?;
@@ -398,7 +665,8 @@ fn drop_orphaned_statistics_tables() -> Result<(), String> {
             "DELETE FROM koldstore.table_statistics t WHERE NOT EXISTS ( \
                SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                WHERE n.nspname = {} AND c.relname = 's' || t.table_oid::text) \
-             OR NOT EXISTS (SELECT 1 FROM koldstore.schemas s WHERE s.active AND s.table_oid = t.table_oid)",
+             OR (NOT EXISTS (SELECT 1 FROM koldstore.schemas s WHERE s.active AND s.table_oid = t.table_oid) \
+                 AND NOT EXISTS (SELECT 1 FROM pg_class p WHERE p.relkind = 'p' AND p.oid = t.table_oid))",
             quote_literal(STATISTICS_SCHEMA)
         ))?;
     }

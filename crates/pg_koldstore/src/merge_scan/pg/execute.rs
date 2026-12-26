@@ -589,13 +589,40 @@ impl MergeRowStream {
         Ok(())
     }
 
+    /// Loads hot winners from the next hot pages: stops at the first page that leaves any, or
+    /// when the hot source is exhausted (`hot_winners` then stays empty, which the caller reads
+    /// as the end of the hot phase). A page can leave none when a row-group sample
+    /// (`koldstore.analyze_table`) passes hot rows on at its sampling rate: they are dropped only
+    /// after masking their cold versions.
     fn load_next_hot_page(
         &mut self,
-        execution: Option<&mut ScanExecutionProfile>,
+        mut execution: Option<&mut ScanExecutionProfile>,
     ) -> Result<(), String> {
+        let sample = super::cold_sample(self.cold.table_oid()).filter(|sample| sample.hot_keep < 1.0);
+        loop {
+            if !self.load_one_hot_page(execution.as_deref_mut())? {
+                return Ok(());
+            }
+            if let Some(sample) = &sample {
+                self.hot_winners.retain(|_| {
+                    let draw = unsafe { pg_sys::pg_prng_double(&raw mut pg_sys::pg_global_prng_state) };
+                    draw < sample.hot_keep
+                });
+            }
+            if !self.hot_winners.is_empty() || sample.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Loads the next hot page's winners into `hot_winners`; false when the source is exhausted.
+    fn load_one_hot_page(
+        &mut self,
+        execution: Option<&mut ScanExecutionProfile>,
+    ) -> Result<bool, String> {
         let started = execution_timer(execution.as_deref());
         let Some(rows) = self.hot.next_batch()? else {
-            return Ok(());
+            return Ok(false);
         };
         let fetched = rows.len();
         let merge_started = execution_timer(execution.as_deref());
@@ -620,7 +647,7 @@ impl MergeRowStream {
             execution.seen_key_count = self.resolver.seen_key_count();
         }
         self.hot_winners = VecDeque::from(winners);
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn reset(&mut self) {

@@ -1,0 +1,234 @@
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 30000
+ csp_managed
+-------------
+ t
+(1 row)
+
+ csp_caught_up
+---------------
+ t
+(1 row)
+
+ csp_1_flushed
+---------------
+ t
+(1 row)
+
+ csp_2_flushed
+---------------
+ t
+(1 row)
+
+ csp_3_flushed
+---------------
+ t
+(1 row)
+
+ auto_manage_paused
+--------------------
+ t
+(1 row)
+
+CREATE TABLE
+INSERT 0 500
+ANALYZE
+ csp_cold_rows
+---------------
+         30000
+(1 row)
+
+ parent_groups_from_hot_rows
+-----------------------------
+ t
+(1 row)
+
+  analyzed  | leaf_partitions | partitions_analyzed |                partitions                | estimated_rows
+------------+-----------------+---------------------+------------------------------------------+----------------
+ sqlreg.csp | 4               |                   3 | sqlreg.csp_1, sqlreg.csp_2, sqlreg.csp_3 |          30500
+(1 row)
+
+ statistics_tables
+-------------------
+                 4
+(1 row)
+
+ parent_groups_about_3050
+--------------------------
+ t
+(1 row)
+
+ parent_distinct_kind
+----------------------
+                    4
+(1 row)
+
+ partition_groups_about_1000
+-----------------------------
+ t
+(1 row)
+
+ parent_kind_about_quarter
+---------------------------
+ t
+(1 row)
+
+ only_parent_untouched
+-----------------------
+ t
+(1 row)
+
+ parent_rows | parent_days
+-------------+-------------
+       30500 |        3050
+(1 row)
+
+ refresh_rows
+--------------
+            4
+(1 row)
+
+ csp_1_reanalyzed
+------------------
+ t
+(1 row)
+
+ statistics_tables_after_sweep
+-------------------------------
+                             4
+(1 row)
+
+ cleared
+---------
+ t
+(1 row)
+
+ statistics_tables_after_clear
+-------------------------------
+                             0
+(1 row)
+
+ parent_groups_from_hot_rows_again
+-----------------------------------
+ t
+(1 row)
+
+ reanalyzed
+------------
+ t
+(1 row)
+
+ statistics_tables_before_drop
+-------------------------------
+                             4
+(1 row)
+
+DROP TABLE
+ statistics_tables_after_drop
+------------------------------
+                            0
+(1 row)
+
+ refresh_rows_after_drop
+-------------------------
+                       0
+(1 row)
+
+CREATE TABLE
+CREATE TABLE
+psql:<PATH>: ERROR:  analyze table failed: no partition of this table is managed by koldstore
+DROP TABLE
+CREATE TABLE
+INSERT 0 60000
+ css_managed
+-------------
+ t
+(1 row)
+
+ css_caught_up
+---------------
+ t
+(1 row)
+
+ css_flushed
+-------------
+ t
+(1 row)
+
+SET
+UPDATE 5000
+UPDATE 5000
+UPDATE 5000
+UPDATE 5000
+UPDATE 5000
+UPDATE 5000
+RESET
+INSERT 0 20000
+  kind   | count
+---------+-------
+ cold    | 30000
+ hot     | 20000
+ updated | 30000
+(3 rows)
+
+ row_group_sample | cold_row_groups | read_about_88_groups | sampled_about_580
+------------------+-----------------+----------------------+-------------------
+ true             |             600 | t                    | t
+(1 row)
+
+CREATE FUNCTION
+ cold_share_about_375 | updated_share_about_375 | hot_share_about_25
+----------------------+-------------------------+--------------------
+ t                    | t                       | t
+(1 row)
+
+ distinct_grp
+--------------
+           50
+(1 row)
+
+BEGIN
+ analyzed_in_transaction
+-------------------------
+ t
+(1 row)
+
+ rows_after_sample
+-------------------
+             80000
+(1 row)
+
+COMMIT
+ rows_after_commit | groups_after_commit
+-------------------+---------------------
+             80000 |                  50
+(1 row)
+
+ row_group_sample_for_big_sample | groups_read_for_big_sample
+---------------------------------+----------------------------
+ false                           |                        600
+(1 row)
+
+SET
+ row_group_sample_reported | sampled_about_580
+---------------------------+-------------------
+ f                         | t
+(1 row)
+
+ cold_share_about_375 | hot_share_about_25
+----------------------+--------------------
+ t                    | t
+(1 row)
+
+RESET
+DROP TABLE
+ statistics_tables_at_end
+--------------------------
+                        0
+(1 row)
+

@@ -149,6 +149,77 @@ impl Drop for HotOnlyRelation {
     }
 }
 
+/// A row-group sample of one managed table's cold rows, for `koldstore.analyze_table`: its merge
+/// scan opens only `row_groups` (segment path to the row groups to read; a segment not listed is
+/// skipped) and passes each hot row on with probability `hot_keep`, the share of row groups
+/// read. Every live row then reaches the scan's output with the same probability, so a filter
+/// above it that keeps rows with probability `f / hot_keep` yields a uniform sample of rate `f`.
+pub(crate) struct ColdSample {
+    pub(crate) row_groups: HashMap<String, Vec<usize>>,
+    pub(crate) hot_keep: f64,
+}
+
+thread_local! {
+    /// Relations read through a [`ColdSample`], with the subtransaction each was set in (an
+    /// abort removes the entries of the subtransactions it ends, in case an ERROR skipped the
+    /// guard's drop: a leftover entry would make later reads of the table miss rows).
+    static SAMPLED_RELATIONS: RefCell<Vec<(pg_sys::Oid, pg_sys::SubTransactionId, std::rc::Rc<ColdSample>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Reads `relation` through `sample` while alive.
+pub(crate) struct SampledRelation(pg_sys::Oid);
+
+impl SampledRelation {
+    pub(crate) fn new(relation: pg_sys::Oid, sample: ColdSample) -> Self {
+        let subxact = unsafe { pg_sys::GetCurrentSubTransactionId() };
+        SAMPLED_RELATIONS.with(|relations| {
+            relations
+                .borrow_mut()
+                .push((relation, subxact, std::rc::Rc::new(sample)));
+        });
+        Self(relation)
+    }
+}
+
+impl Drop for SampledRelation {
+    fn drop(&mut self) {
+        SAMPLED_RELATIONS.with(|relations| {
+            if let Ok(mut relations) = relations.try_borrow_mut() {
+                if let Some(position) = relations.iter().rposition(|(oid, ..)| *oid == self.0) {
+                    relations.remove(position);
+                }
+            }
+        });
+    }
+}
+
+/// The sample `relation` is read through, if any.
+pub(super) fn cold_sample(relation: pg_sys::Oid) -> Option<std::rc::Rc<ColdSample>> {
+    SAMPLED_RELATIONS.with(|relations| {
+        relations
+            .try_borrow()
+            .ok()?
+            .iter()
+            .rev()
+            .find(|(oid, ..)| *oid == relation)
+            .map(|(_, _, sample)| std::rc::Rc::clone(sample))
+    })
+}
+
+/// Forgets the samples set in subtransaction `from_subxact` or one nested in it, or all of them
+/// when the transaction ends (`None`).
+fn reset_cold_samples_after_abort(from_subxact: Option<pg_sys::SubTransactionId>) {
+    SAMPLED_RELATIONS.with(|relations| {
+        if let Ok(mut relations) = relations.try_borrow_mut() {
+            match from_subxact {
+                None => relations.clear(),
+                Some(aborted) => relations.retain(|(_, subxact, _)| *subxact < aborted),
+            }
+        }
+    });
+}
+
 #[cfg(feature = "pg_test")]
 static FAST_PATH_GLOBAL_STATE_INSERTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "pg_test")]
@@ -475,6 +546,7 @@ unsafe extern "C-unwind" fn merge_scan_xact_callback(
         pg_sys::XactEvent::XACT_EVENT_ABORT | pg_sys::XactEvent::XACT_EVENT_PARALLEL_ABORT => {
             abandon_scan_states_after_abort(None);
             reset_hook_state_after_abort(None);
+            reset_cold_samples_after_abort(None);
             crate::sql::cold_dml::guard::reset_after_abort();
             crate::txn_writes::reset_suppression_after_abort();
             crate::txn_writes::clear();
@@ -486,6 +558,7 @@ unsafe extern "C-unwind" fn merge_scan_xact_callback(
         pg_sys::XactEvent::XACT_EVENT_COMMIT
         | pg_sys::XactEvent::XACT_EVENT_PARALLEL_COMMIT
         | pg_sys::XactEvent::XACT_EVENT_PREPARE => {
+            reset_cold_samples_after_abort(None);
             SUBXACT_HOOK_STATE.with(|saved| {
                 if let Ok(mut saved) = saved.try_borrow_mut() {
                     saved.clear();
@@ -524,6 +597,7 @@ unsafe extern "C-unwind" fn merge_scan_subxact_callback(
         pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB => {
             abandon_scan_states_after_abort(Some(my_subid));
             reset_hook_state_after_abort(Some(my_subid));
+            reset_cold_samples_after_abort(Some(my_subid));
             crate::txn_writes::on_subxact_abort(my_subid);
             crate::hooks::upsert_hydrate::on_subxact_abort(my_subid);
         }
@@ -741,6 +815,7 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
     // Skipped for an exact primary-key equality, matching `add_custom_wrapper`'s
     // own strategy-dependent choice: a unique-key lookup matches at most one row
     // across hot+cold, so the native estimate (already ~1) is correct as-is.
+    let rows_before = (*rel).rows;
     if !exact_full_primary_key_equality && cold_row_count > 0.0 {
         (*rel).rows = pg_sys::clamp_row_est((*rel).rows + cold_row_count);
     }
@@ -751,8 +826,66 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
     // estimate at it, so with the hot row count alone a mostly-cold table could never report
     // more groups than it has hot rows. Every path above is already costed, so no hot child's
     // cost changes (see the comment on `rel->rows`).
-    if cold_total > 0.0 && cold_selectivity::cold_statistics_active(table_oid) {
+    let leaf_statistics = cold_selectivity::cold_statistics_active(table_oid);
+    if cold_total > 0.0 && leaf_statistics {
         (*rel).tuples = (*rel).tuples.max(0.0) + cold_total;
+    }
+
+    add_cold_rows_to_append_parents(root, rel, (*rel).rows - rows_before, cold_total, leaf_statistics);
+}
+
+/// Gives a partition's cold rows to the partitioned table above it (and to each level above that,
+/// for sub-partitions). PostgreSQL sizes a partitioned table as the sum of its partitions' sizes
+/// (`set_append_rel_size`) before any partition reaches this hook, so it counted their hot rows
+/// only: a `GROUP BY` over the parent was capped at that count, and joins with it were sized from
+/// it. The parent's paths are built after its partitions', so they and every later step see the
+/// corrected sizes. `rel->tuples` grows when this partition or that parent has statistics from
+/// `koldstore.analyze_table`, as for the partition itself.
+unsafe fn add_cold_rows_to_append_parents(
+    root: *mut pg_sys::PlannerInfo,
+    rel: *mut pg_sys::RelOptInfo,
+    added_rows: f64,
+    cold_total: f64,
+    leaf_statistics: bool,
+) {
+    if root.is_null()
+        || (*root).append_rel_array.is_null()
+        || (*root).simple_rel_array.is_null()
+        || (*root).simple_rte_array.is_null()
+        || (added_rows <= 0.0 && cold_total <= 0.0)
+    {
+        return;
+    }
+    let size = usize::try_from((*root).simple_rel_array_size).unwrap_or(0);
+    let mut relid = (*rel).relid as usize;
+    // Partition trees are shallow; the bound only guards against a malformed chain.
+    for _ in 0..64 {
+        if relid == 0 || relid >= size {
+            return;
+        }
+        let appinfo = *(*root).append_rel_array.add(relid);
+        if appinfo.is_null() {
+            return;
+        }
+        let parent_relid = (*appinfo).parent_relid as usize;
+        if parent_relid == 0 || parent_relid >= size {
+            return;
+        }
+        let parent = *(*root).simple_rel_array.add(parent_relid);
+        if parent.is_null() {
+            return;
+        }
+        if added_rows > 0.0 {
+            (*parent).rows = pg_sys::clamp_row_est((*parent).rows + added_rows);
+        }
+        let parent_rte = *(*root).simple_rte_array.add(parent_relid);
+        let parent_statistics = !parent_rte.is_null()
+            && (*parent_rte).rtekind == pg_sys::RTEKind::RTE_RELATION
+            && cold_selectivity::cold_statistics_active((*parent_rte).relid);
+        if cold_total > 0.0 && (leaf_statistics || parent_statistics) {
+            (*parent).tuples = (*parent).tuples.max(0.0) + cold_total;
+        }
+        relid = parent_relid;
     }
 }
 

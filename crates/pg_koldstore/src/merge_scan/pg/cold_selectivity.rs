@@ -111,7 +111,7 @@ pub(super) fn cold_statistics_active(table_oid: pg_sys::Oid) -> bool {
 }
 
 /// The `koldstore.analyze_table` statistics of a managed table's column, which replace the
-/// table's own hot-only `pg_statistic` row. Columns are matched by name and type, so a column
+/// table's own hot-only `pg_statistic` row (for a partitioned table, its inherited row). Columns are matched by name and type, so a column
 /// added, retyped or renamed since the table was analyzed has none. `None` leaves the lookup to
 /// PostgreSQL (or the next hook).
 unsafe fn cold_statistics_tuple(
@@ -121,7 +121,6 @@ unsafe fn cold_statistics_tuple(
 ) -> Option<ColdStatistics> {
     if rte.is_null()
         || (*rte).rtekind != pg_sys::RTEKind::RTE_RELATION
-        || (*rte).inh
         || attnum <= 0
         || !crate::guc::use_cold_statistics()
         || IN_COLD_STATISTICS_LOOKUP.with(Cell::get)
@@ -137,8 +136,14 @@ unsafe fn cold_statistics_tuple(
     IN_COLD_STATISTICS_LOOKUP.with(|flag| flag.set(true));
     let _leave = Leave;
 
+    // A managed table read on its own, or a partitioned table read with its partitions (its
+    // statistics then describe every partition's rows, as `ANALYZE`'s inherited ones do).
     let table_oid = (*rte).relid;
-    if !super::with_hook_disabled(|| crate::catalog::cache::is_managed_relation(table_oid)) {
+    if (*rte).inh {
+        if pg_sys::get_rel_relkind(table_oid) as u8 != pg_sys::RELKIND_PARTITIONED_TABLE as u8 {
+            return None;
+        }
+    } else if !super::with_hook_disabled(|| crate::catalog::cache::is_managed_relation(table_oid)) {
         return None;
     }
     let statistics_oid = crate::sql::cold_stats::statistics_relation(table_oid)?;

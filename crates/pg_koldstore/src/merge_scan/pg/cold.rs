@@ -170,6 +170,10 @@ impl ColdRowStream {
     /// True when the active segments' primary-key ranges do not overlap, so no key can have an older
     /// version in another cold segment and cold identities need not be retained while merging.
     #[must_use]
+    pub(super) fn table_oid(&self) -> pg_sys::Oid {
+        self.table_oid
+    }
+
     pub(super) fn pk_ranges_disjoint(&self) -> bool {
         self.pk_ranges_disjoint
     }
@@ -552,6 +556,29 @@ fn plan_cold_segments(
         if !excluded.is_empty() {
             segments.retain(|segment| !path_in_excluded(&segment.object_path, &excluded));
         }
+    }
+    // `koldstore.analyze_table` reads a sample of row groups: only those, and no other segment.
+    // The sample names segments by their catalog path, which reads join to the table prefix.
+    if let Some(sample) = super::cold_sample(*table_oid) {
+        let by_object_path: std::collections::HashMap<String, &Vec<usize>> = sample
+            .row_groups
+            .iter()
+            .map(|(path, groups)| {
+                (koldstore_storage::join_object_key(&manifest_stats.table_prefix, path), groups)
+            })
+            .collect();
+        segments.retain_mut(|segment| {
+            let Some(chosen) = by_object_path.get(&segment.object_path) else {
+                return false;
+            };
+            let chosen = match segment.selected_row_groups.take() {
+                Some(selected) => chosen.iter().copied().filter(|group| selected.contains(group)).collect(),
+                None => (*chosen).clone(),
+            };
+            let keep = !chosen.is_empty();
+            segment.selected_row_groups = Some(chosen);
+            keep
+        });
     }
     let segments_pruned_catalog_index = segments_considered.saturating_sub(segments.len());
     let pk_probe = pk_equality_values(&prune_predicates, &snapshot.primary_key_columns);
