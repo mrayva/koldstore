@@ -607,3 +607,72 @@ fn disable_async_mirror_impl() -> Result<bool, String> {
     wal_service_guard.disarm();
     Ok(slot_exists || publication_exists || flush_origins_dropped > 0)
 }
+
+fn relation_oid_by_name(quoted_name: &str) -> Result<Option<pgrx::pg_sys::Oid>, String> {
+    pgrx::Spi::get_one_with_args::<pgrx::pg_sys::Oid>(
+        "SELECT pg_catalog.to_regclass($1)::oid",
+        &[pgrx::datum::DatumWithOid::from(quoted_name)],
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Takes ACCESS EXCLUSIVE on change-log mirrors before a DROP TABLE or `unmanage_table` changes any
+/// catalog row of their tables. The change-log apply writes a mirror and then, in the same
+/// transaction, updates the table's manifest row (its row counters): when DROP deleted that row
+/// first and only then locked the mirror to drop it, each waited for the other. Mirrors that no
+/// longer exist are skipped.
+///
+/// # Errors
+///
+/// Returns an error when a mirror name cannot be resolved.
+pub(crate) fn lock_mirrors_exclusive(mirrors: &[koldstore_common::QualifiedTableName]) -> Result<(), String> {
+    let mut mirror_oids = Vec::new();
+    for mirror in mirrors {
+        if let Some(oid) = relation_oid_by_name(&mirror.quoted())? {
+            mirror_oids.push(oid);
+        }
+    }
+    mirror_oids.sort_unstable_by_key(|oid| oid.to_u32());
+    mirror_oids.dedup();
+    lock_relations_exclusive(&mirror_oids);
+    Ok(())
+}
+
+/// Takes ACCESS EXCLUSIVE on every relation without ever waiting while holding one.
+///
+/// The change-log apply writes several tables' mirrors in one transaction, in WAL order, so
+/// locking a `DROP SCHEMA`'s mirrors one after another could still meet it in a cycle (DROP holds
+/// A and waits for B, the apply holds B and waits for A). Each round takes every lock it can get
+/// at once; on the first busy one it releases what it took, waits for that one alone, and starts
+/// over. The apply never waits for anything DROP holds then: DROP has changed no catalog row yet,
+/// and the apply only tries, never waits for, a table's job locks.
+fn lock_relations_exclusive(mirror_oids: &[pgrx::pg_sys::Oid]) {
+    const MODE: pgrx::pg_sys::LOCKMODE = pgrx::pg_sys::AccessExclusiveLock as pgrx::pg_sys::LOCKMODE;
+    let mut waited: Option<pgrx::pg_sys::Oid> = None;
+    loop {
+        let mut held: Vec<pgrx::pg_sys::Oid> = waited.into_iter().collect();
+        let mut busy = None;
+        for &oid in mirror_oids {
+            if Some(oid) == waited {
+                continue;
+            }
+            // SAFETY: plain lock-manager calls on a relation OID inside a transaction.
+            if unsafe { pgrx::pg_sys::ConditionalLockRelationOid(oid, MODE) } {
+                held.push(oid);
+            } else {
+                busy = Some(oid);
+                break;
+            }
+        }
+        let Some(busy) = busy else {
+            return;
+        };
+        for oid in held {
+            // SAFETY: releases a lock this transaction just took (one count of it).
+            unsafe { pgrx::pg_sys::UnlockRelationOid(oid, MODE) };
+        }
+        // SAFETY: as above; waits holding no mirror lock.
+        unsafe { pgrx::pg_sys::LockRelationOid(busy, MODE) };
+        waited = Some(busy);
+    }
+}

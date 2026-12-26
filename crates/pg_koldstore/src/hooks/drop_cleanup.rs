@@ -4,13 +4,15 @@
 //! ProcessUtility, so schema drops must resolve managed heaps in the target
 //! namespace here before PostgreSQL removes them.
 //!
-//! Order matters to avoid deadlocks with an in-flight flush:
+//! Order matters to avoid deadlocks with an in-flight flush and with the change-log apply:
 //! 1. Resolve OIDs with `NoLock` (do not hold relation locks across waits)
-//! 2. Signal cooperative cancel (`table_cancel_requests`)
-//! 3. Wait for the table-job advisory lock (flush holds it for the statement)
-//! 4. Catalog cleanup (transactional) + stage cold-object keys for deletion,
+//! 2. Wait for every table's job advisory lock (flush holds it for the statement)
+//! 3. Take ACCESS EXCLUSIVE on every change-log mirror, holding none while waiting
+//!    (see [`crate::mirror::lifecycle::lock_mirrors_exclusive`])
+//! 4. Signal cooperative cancel (`table_cancel_requests`)
+//! 5. Catalog cleanup (transactional) + stage cold-object keys for deletion,
 //!    then allow PostgreSQL DROP
-//! 5. Drop the change-log mirror after the heap is gone
+//! 6. Drop the change-log mirror after the heap is gone
 //!
 //! The object-store objects themselves are not deleted here: they are staged via
 //! `pending_cold_delete` and physically removed only after this transaction commits,
@@ -33,15 +35,40 @@ use pgrx::pg_sys;
 pub(super) fn cleanup_managed_tables_before_drop(
     table_oids: &[pg_sys::Oid],
 ) -> Result<Vec<QualifiedTableName>, String> {
-    let mut mirrors = Vec::new();
-    for &table_oid in table_oids {
-        if !crate::catalog::cache::is_managed_relation(table_oid) {
-            continue;
+    let managed: Vec<pg_sys::Oid> = table_oids
+        .iter()
+        .copied()
+        .filter(|&table_oid| crate::catalog::cache::is_managed_relation(table_oid))
+        .collect();
+    if managed.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Wait for the advisory lock a flush holds for its whole run, which serializes DROP cleanup
+    // after the flush releases its relation locks (no deadlock between DROP's AccessExclusive and
+    // the flush's AccessShare on heap/mirror). Held until every table is cleaned up.
+    let mut job_locks = Vec::with_capacity(managed.len());
+    for &table_oid in &managed {
+        job_locks.push(crate::sql::job_lock::TableJobLockGuard::lock(table_oid)?);
+    }
+    // Then the mirrors, before any catalog row changes: the change-log apply writes a mirror and
+    // then updates the table's manifest row (its row counters) in the same transaction. When DROP
+    // deleted that row first and only then locked the mirror for its own DROP, each waited for the
+    // other.
+    let mut mirrors_to_lock = Vec::new();
+    for &table_oid in &managed {
+        if let Some(mirror) = crate::catalog::resolve::mirror_relation_by_table_oid(table_oid)? {
+            mirrors_to_lock.push(mirror);
         }
+    }
+    crate::mirror::lifecycle::lock_mirrors_exclusive(&mirrors_to_lock)?;
+
+    let mut mirrors = Vec::new();
+    for &table_oid in &managed {
         if let Some(mirror) = cleanup_one_managed_table_before_drop(table_oid)? {
             mirrors.push(mirror);
         }
     }
+    drop(job_locks);
     Ok(mirrors)
 }
 
@@ -81,13 +108,10 @@ pub(super) fn drop_captured_mirrors(mirrors: &[QualifiedTableName]) {
 fn cleanup_one_managed_table_before_drop(
     table_oid: pg_sys::Oid,
 ) -> Result<Option<QualifiedTableName>, String> {
-    // Wait for the advisory lock a flush holds for its whole run, which serializes DROP cleanup
-    // after the flush releases its relation locks (no deadlock between DROP's AccessExclusive and
-    // the flush's AccessShare on heap/mirror). Only then cancel the table's jobs: the cancel
-    // updates the running job's row, which the flush updates as it finishes, so cancelling first
-    // left DROP waiting for the flush while the flush waited for DROP (the cancel is not
-    // committed, so the flush could not see it anyway).
-    let _table_lock = crate::sql::job_lock::TableJobLockGuard::lock(table_oid)?;
+    // The caller holds the table's job lock and its mirror's lock. Only now cancel the table's
+    // jobs: the cancel updates the running job's row, which the flush updates as it finishes, so
+    // cancelling first left DROP waiting for the flush while the flush waited for DROP (the cancel
+    // is not committed, so the flush could not see it anyway).
     let cancelled = crate::sql::flush::jobs::cancel_jobs_for_drop(table_oid)?;
     pgrx::log!(
         "koldstore drop: oid={} cancelled_or_signalled_jobs={}",

@@ -26,6 +26,7 @@ pub(super) fn unmanage_table_pg_impl(
         }
     }
     let rehydrate = options.rehydrate;
+    let mirror_to_lock: Vec<_> = mirror_table.iter().cloned().collect();
     let context = demigration_context(
         table,
         koldstore_common::TableOid::from_raw(table_oid_u32),
@@ -53,6 +54,10 @@ pub(super) fn unmanage_table_pg_impl(
     };
 
     execute_demigration_locks(&plan)?;
+    // The mirror too, before any catalog row changes: the manifest row is deleted below and the
+    // mirror dropped at the end, while the change-log apply may be writing the mirror and about to
+    // update that row (see `lock_mirrors_exclusive`).
+    crate::mirror::lifecycle::lock_mirrors_exclusive(&mirror_to_lock)?;
     // An unmanaged table is planned from its own statistics again.
     crate::sql::cold_stats::drop_statistics_table(table_oid)?;
     // Rehydrate's own final step re-INSERTs every row (hot or cold) back

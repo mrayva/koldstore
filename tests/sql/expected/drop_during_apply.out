@@ -1,0 +1,193 @@
+CREATE TABLE
+ managed_1
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+ managed_2
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+ managed_3
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+ managed_4
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+ managed_5
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+ managed_6
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+ managed_7
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+ managed_8
+-----------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+DROP TABLE
+CREATE TABLE
+CREATE TABLE
+ managed_a
+-----------
+ t
+(1 row)
+
+ managed_b
+-----------
+ t
+(1 row)
+
+BEGIN
+INSERT 0 60000
+INSERT 0 60000
+COMMIT
+DROP TABLE
+CREATE TABLE
+ managed_u1
+------------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+ unmanaged_u1
+--------------
+ t
+(1 row)
+
+ rows_u1 | updated_u1
+---------+------------
+   60000 |      20000
+(1 row)
+
+DROP TABLE
+CREATE TABLE
+ managed_u2
+------------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+ unmanaged_u2
+--------------
+ t
+(1 row)
+
+ rows_u2 | updated_u2
+---------+------------
+   60000 |      20000
+(1 row)
+
+DROP TABLE
+CREATE TABLE
+ managed_u3
+------------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+ unmanaged_u3
+--------------
+ t
+(1 row)
+
+ rows_u3 | updated_u3
+---------+------------
+   60000 |      20000
+(1 row)
+
+DROP TABLE
+CREATE TABLE
+ managed_u4
+------------
+ t
+(1 row)
+
+INSERT 0 60000
+UPDATE 20000
+ unmanaged_u4
+--------------
+ t
+(1 row)
+
+ rows_u4 | updated_u4
+---------+------------
+   60000 |      20000
+(1 row)
+
+DROP TABLE
+ mirrors_left
+--------------
+            0
+(1 row)
+
+ manifest_rows_left
+--------------------
+                  0
+(1 row)
+
+CREATE TABLE
+ managed_after
+---------------
+ t
+(1 row)
+
+INSERT 0 100
+ apply_caught_up
+-----------------
+ t
+(1 row)
+
+ after_rows
+------------
+        100
+(1 row)
+
+DROP TABLE
