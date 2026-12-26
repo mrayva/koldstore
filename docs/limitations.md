@@ -370,7 +370,10 @@ side, since hot rows are usually the recent ones. Still estimated roughly, unles
 equality and `IN` on cold data (no cold distinct counts), skewed cold
 distributions, non-indexed columns, and generic plans whose bounds are
 parameters
-([#124](https://github.com/kalamdb/koldstore/issues/124)).
+([#124](https://github.com/kalamdb/koldstore/issues/124)). The cold row count counts
+stored versions, superseded ones included, unless `koldstore.analyze_table()` has
+measured the share still live (since 2026-12-26); between analyses that share is
+taken as unchanged.
 
 `ANALYZE` samples only the hot heap: a table whose rows are all cold analyzes as
 empty. Wherever PostgreSQL reads column statistics directly rather than through the

@@ -199,6 +199,8 @@ static SEGMENT_INDEX_CANDIDATE_SPI_LOADS: AtomicU64 = AtomicU64::new(0);
 type ManifestPlannerHintCache = OptionalLookupCache<u32, (usize, u64)>;
 #[cfg(feature = "pg")]
 type ColdRowCountHintCache = OptionalLookupCache<u32, i64>;
+#[cfg(feature = "pg")]
+type ColdLiveShareCache = OptionalLookupCache<u32, f64>;
 
 #[cfg(feature = "pg")]
 thread_local! {
@@ -209,6 +211,8 @@ thread_local! {
     static MANIFEST_PLANNER_HINT_CACHE: std::cell::RefCell<ManifestPlannerHintCache> =
         std::cell::RefCell::new(OptionalLookupCache::default());
     static COLD_ROW_COUNT_HINT_CACHE: std::cell::RefCell<ColdRowCountHintCache> =
+        std::cell::RefCell::new(OptionalLookupCache::default());
+    static COLD_LIVE_SHARE_CACHE: std::cell::RefCell<ColdLiveShareCache> =
         std::cell::RefCell::new(OptionalLookupCache::default());
     static MIGRATION_CATALOG_CACHE: std::cell::RefCell<
         BoundedOidCache<Arc<koldstore_migrate::ExistingTableCatalog>>,
@@ -336,6 +340,9 @@ pub fn invalidate_table(table_oid: pgrx::pg_sys::Oid) {
     COLD_ROW_COUNT_HINT_CACHE.with(|cache| {
         cache.borrow_mut().retain(|table_oid| *table_oid != key);
     });
+    COLD_LIVE_SHARE_CACHE.with(|cache| {
+        cache.borrow_mut().retain(|table_oid| *table_oid != key);
+    });
     MIGRATION_CATALOG_CACHE.with(|cache| {
         cache.borrow_mut().invalidate(key);
     });
@@ -372,6 +379,9 @@ pub fn invalidate_all() {
         cache.borrow_mut().clear();
     });
     COLD_ROW_COUNT_HINT_CACHE.with(|cache| {
+        cache.borrow_mut().clear();
+    });
+    COLD_LIVE_SHARE_CACHE.with(|cache| {
         cache.borrow_mut().clear();
     });
     MIGRATION_CATALOG_CACHE.with(|cache| {
@@ -703,6 +713,28 @@ pub fn cached_cold_row_count_hint(table_oid: pgrx::pg_sys::Oid) -> Result<i64, S
         cache.borrow_mut().insert(key, Some(count));
     });
     Ok(count)
+}
+
+/// The share of this table's stored cold row versions that are live, measured by
+/// `koldstore.analyze_table`: `None` when the table was never analyzed (or before
+/// `sync_sql_objects` added the column), and on a lookup error, which leaves the estimate as it
+/// was.
+#[cfg(feature = "pg")]
+#[must_use]
+pub fn cached_cold_live_share(table_oid: pgrx::pg_sys::Oid) -> Option<f64> {
+    let key = table_oid.to_u32();
+    if let Some(cached) = COLD_LIVE_SHARE_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
+        return cached;
+    }
+    let share = crate::sql::cold_stats::load_cold_live_share(table_oid)
+        .ok()
+        .flatten()
+        .filter(|share| share.is_finite())
+        .map(|share| share.clamp(0.0, 1.0));
+    COLD_LIVE_SHARE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, share);
+    });
+    share
 }
 
 #[cfg(feature = "pg")]

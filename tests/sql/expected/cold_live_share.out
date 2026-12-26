@@ -1,0 +1,138 @@
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 40000
+ clv_managed
+-------------
+ t
+(1 row)
+
+ clv_caught_up
+---------------
+ t
+(1 row)
+
+ clv_flushed
+-------------
+ t
+(1 row)
+
+SET
+UPDATE 5000
+UPDATE 5000
+UPDATE 5000
+UPDATE 5000
+RESET
+ clv_caught_up_again
+---------------------
+ t
+(1 row)
+
+ clv_flushed_again
+-------------------
+ t
+(1 row)
+
+ANALYZE
+ live_rows | updated
+-----------+---------
+     40000 |   20000
+(1 row)
+
+ about_60000_stored
+--------------------
+ t
+(1 row)
+
+ unanalyzed_about_60000
+------------------------
+ t
+(1 row)
+
+ full_share | full_estimated_40000
+------------+----------------------
+       0.67 | t
+(1 row)
+
+ recorded_share
+----------------
+           0.67
+(1 row)
+
+ analyzed_about_40000
+----------------------
+ t
+(1 row)
+
+ range_about_20000
+-------------------
+ t
+(1 row)
+
+ sampled_share_about_two_thirds
+--------------------------------
+ t
+(1 row)
+
+ sampled_about_40000
+---------------------
+ t
+(1 row)
+
+SET
+ guc_off_about_60000
+---------------------
+ t
+(1 row)
+
+RESET
+ cleared
+---------
+ t
+(1 row)
+
+ cleared_about_60000
+---------------------
+ t
+(1 row)
+
+ state_rows
+------------
+          0
+(1 row)
+
+CREATE TABLE
+INSERT 0 20000
+ append_managed
+----------------
+ t
+(1 row)
+
+ append_caught_up
+------------------
+ t
+(1 row)
+
+ append_flushed
+----------------
+ t
+(1 row)
+
+ANALYZE
+ append_share
+--------------
+         1.00
+(1 row)
+
+ append_about_20000
+--------------------
+ t
+(1 row)
+
+ caught_up_before_drop
+-----------------------
+ t
+(1 row)
+
+DROP TABLE
+DROP TABLE
+DROP FUNCTION

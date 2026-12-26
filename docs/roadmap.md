@@ -161,8 +161,8 @@ Age-based flushing is available as `koldstore_move_after` (`OlderThan` policy; s
 
 - Parallel custom-scan execution (scoped cold folders, its prerequisite, have landed).
 - Cold-row planner statistics, beyond `koldstore.analyze_table()`, its automatic refresh, row-group
-  sampling and partitioned parents (2026-12-25/26): statistics for `user`-scoped tables, and a row
-  estimate that leaves out superseded cold versions.
+  sampling, partitioned parents and the live share of cold versions (2026-12-25/26): statistics for
+  `user`-scoped tables, and a superseded-version count kept current between analyses.
 - Additional predicate, projection, and ordering pushdown.
 
 ## Other post-0.1 work

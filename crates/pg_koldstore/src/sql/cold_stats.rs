@@ -356,7 +356,28 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
             .map_err(|error| error.to_string())?
             .unwrap_or(0))
     })??;
-    let total_rows = if fraction >= 1.0 { sampled as f64 } else { estimated_rows };
+    // The sample keeps every live row with probability `fraction` (a superseded or deleted cold
+    // version is not a live row: the merged read drops it), so it also measures how many rows
+    // are live. The stored cold versions overstate them by every version since superseded;
+    // `cold_live_share` is the part of them still live, which the planner applies to the cold
+    // row count (`koldstore.table_statistics.cold_live_share`). Hot rows are always live.
+    // A shortfall within the sample's own noise (four standard deviations of the live-row
+    // estimate, binomial; a row-group sample varies more, which the margin absorbs) counts as
+    // none, so a table without superseded versions keeps its stored count exactly.
+    let live_rows = if fraction >= 1.0 { sampled as f64 } else { sampled as f64 / fraction };
+    let cold_live_share = (cold_rows > 0.0 && sampled > 0).then(|| {
+        let measured = ((live_rows - hot_rows) / cold_rows).clamp(0.0, 1.0);
+        let noise = if fraction >= 1.0 {
+            0.0
+        } else {
+            live_rows * ((1.0 - fraction) / sampled as f64).sqrt()
+        };
+        if (1.0 - measured) * cold_rows <= 4.0 * noise { 1.0 } else { measured }
+    });
+    let total_rows = match cold_live_share {
+        Some(share) => (hot_rows + cold_rows * share).max(1.0),
+        None => estimated_rows,
+    };
 
     crate::catalog::owner::with_extension_owner(|| run(&format!("ANALYZE {statistics_table}")))??;
     let corrected = if fraction < 1.0 && sampled > 0 {
@@ -366,7 +387,7 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
     };
     crate::catalog::owner::with_extension_owner(|| run(&format!("TRUNCATE {statistics_table}")))??;
     crate::catalog::cache::invalidate_table_globally(table);
-    record_state(table, sample_rows, estimated_rows)?;
+    record_state(table, sample_rows, estimated_rows, cold_live_share)?;
 
     let mut report = json!({
         "table": relation,
@@ -376,6 +397,7 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
         "estimated_rows": total_rows.round(),
         "hot_rows_estimate": hot_rows.round(),
         "cold_rows": cold_rows.round(),
+        "cold_live_share": cold_live_share,
         "rescaled_distinct": corrected,
     });
     if groups_total > 0 {
@@ -539,11 +561,35 @@ fn estimated_total_rows(table: pg_sys::Oid) -> Result<f64, String> {
 }
 
 /// Records what the statistics of `table` were computed from, for [`refresh_tick`].
-fn record_state(table: pg_sys::Oid, sample_rows: Option<i32>, total_rows: f64) -> Result<(), String> {
+///
+/// `total_rows` is the stored-version estimate ([`estimated_total_rows`]), which the refresh
+/// compares with the same estimate later. `cold_live_share` is written only once the column exists
+/// (`sync_sql_objects` adds it to a catalog created before it).
+fn record_state(
+    table: pg_sys::Oid,
+    sample_rows: Option<i32>,
+    total_rows: f64,
+    cold_live_share: Option<f64>,
+) -> Result<(), String> {
     if !state_table_exists()? {
         return Ok(());
     }
     let change_count = hot_change_count(table)?;
+    if cold_live_share_column_exists()? {
+        return crate::catalog::owner::with_extension_owner(|| {
+            pgrx::Spi::run_with_args(
+                "INSERT INTO koldstore.table_statistics                    (table_oid, analyzed_at, sample_rows, total_rows, change_count, cold_live_share)                  VALUES ($1, now(), $2, $3, $4, $5)                  ON CONFLICT (table_oid) DO UPDATE SET analyzed_at = EXCLUDED.analyzed_at,                    sample_rows = EXCLUDED.sample_rows, total_rows = EXCLUDED.total_rows,                    change_count = EXCLUDED.change_count, cold_live_share = EXCLUDED.cold_live_share",
+                &[
+                    DatumWithOid::from(table),
+                    DatumWithOid::from(sample_rows.filter(|rows| *rows > 0)),
+                    DatumWithOid::from(total_rows),
+                    DatumWithOid::from(change_count),
+                    DatumWithOid::from(cold_live_share),
+                ],
+            )
+            .map_err(|error| error.to_string())
+        })?;
+    }
     crate::catalog::owner::with_extension_owner(|| {
         pgrx::Spi::run_with_args(
             "INSERT INTO koldstore.table_statistics (table_oid, analyzed_at, sample_rows, total_rows, change_count) \
@@ -557,6 +603,33 @@ fn record_state(table: pg_sys::Oid, sample_rows: Option<i32>, total_rows: f64) -
                 DatumWithOid::from(total_rows),
                 DatumWithOid::from(change_count),
             ],
+        )
+        .map_err(|error| error.to_string())
+    })?
+}
+
+/// Whether `koldstore.table_statistics` has the `cold_live_share` column.
+pub(crate) fn cold_live_share_column_exists() -> Result<bool, String> {
+    Ok(crate::spi::select_one_sql::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute \
+           WHERE attrelid = to_regclass('koldstore.table_statistics') \
+             AND attname = 'cold_live_share' AND NOT attisdropped)",
+        &[],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or(false))
+}
+
+/// The share of `table`'s stored cold row versions that were live when it was last analyzed
+/// (`koldstore.table_statistics.cold_live_share`); `None` when unknown.
+pub(crate) fn load_cold_live_share(table: pg_sys::Oid) -> Result<Option<f64>, String> {
+    if !cold_live_share_column_exists()? {
+        return Ok(None);
+    }
+    crate::catalog::owner::with_extension_owner(|| {
+        crate::spi::select_one_sql::<f64>(
+            "SELECT cold_live_share FROM koldstore.table_statistics WHERE table_oid = $1",
+            &[DatumWithOid::from(table)],
         )
         .map_err(|error| error.to_string())
     })?

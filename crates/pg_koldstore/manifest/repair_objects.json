@@ -126,7 +126,7 @@
             ]
         },
         "table_statistics": {
-            "create": "CREATE TABLE koldstore.table_statistics (table_oid oid NOT NULL, analyzed_at timestamp with time zone DEFAULT now() NOT NULL, sample_rows integer, total_rows double precision NOT NULL, change_count bigint NOT NULL)",
+            "create": "CREATE TABLE koldstore.table_statistics (table_oid oid NOT NULL, analyzed_at timestamp with time zone DEFAULT now() NOT NULL, sample_rows integer, total_rows double precision NOT NULL, change_count bigint NOT NULL, cold_live_share double precision)",
             "indexes": [
             ],
             "constraints": [
@@ -974,6 +974,12 @@
         "column jobs.updated_at timestamp with time zone not null": {
             "add": "ALTER TABLE koldstore.jobs ADD COLUMN updated_at timestamp with time zone DEFAULT now() NOT NULL",
             "table": "jobs",
+            "unsupported": false,
+            "needs_default": false
+        },
+        "column table_statistics.cold_live_share double precision": {
+            "add": "ALTER TABLE koldstore.table_statistics ADD COLUMN cold_live_share double precision",
+            "table": "table_statistics",
             "unsupported": false,
             "needs_default": false
         },

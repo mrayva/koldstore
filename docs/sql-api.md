@@ -1019,8 +1019,20 @@ are still all read. A sample that would need half the row groups or more reads e
 version or delete marker is in a row group that was not read can be counted, so a table with many superseded
 cold rows can get slightly skewed statistics; and row groups hold rows flushed together, so values clustered
 by flush order vary more between samples than in a row-by-row sample. `koldstore.cold_statistics_sample_row_groups
-= off` reads every row instead. **Returns:** `jsonb` `{table, statistics_table, sampled_rows, sample_fraction,
-estimated_rows, hot_rows_estimate, cold_rows, rescaled_distinct[]}`, plus `{cold_row_groups,
+= off` reads every row instead.
+
+The sample also measures how many rows are live (since 2026-12-26). The stored cold row count, which the
+planner adds to the hot rows, includes every cold version since superseded: a row updated or deleted after
+its flush, or flushed again, until compaction. `analyze_table` records the share of the stored cold versions
+that are still live (`cold_live_share` in `koldstore.table_statistics`, and in the report), and while
+`koldstore.use_cold_statistics` is on the planner scales the cold row count by it, so a table whose cold rows
+are updated often no longer looks larger than it is. A table never analyzed keeps the stored count. The share
+is estimated from the sample (about half a percent on a 30 000-row sample, more when the hot rows are many
+times the cold ones); a shortfall within that noise counts as none, so a table without superseded versions
+keeps its stored count exactly. It is as old as the last analysis; the automatic refresh renews it with the
+statistics. `estimated_rows` in the report is the hot rows plus the live cold rows. **Returns:** `jsonb` `{table,
+statistics_table, sampled_rows, sample_fraction, estimated_rows, hot_rows_estimate, cold_rows, cold_live_share,
+rescaled_distinct[]}`, plus `{cold_row_groups,
 cold_row_groups_read, row_group_sample}` when cold row groups were considered.
 
 **Partitioned tables** (2026-12-26). `analyze_table(parent)` analyzes every managed partition as above, then

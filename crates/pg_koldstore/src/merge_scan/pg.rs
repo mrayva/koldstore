@@ -749,11 +749,20 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
     // Row-estimate contribution of the active cold segments (upstream #124). A cache/SPI
     // error fails open to 0 -- the pre-#124 hot-only estimate -- rather than blocking the
     // plan or guessing; this is a cost-model input, not a correctness gate.
-    let cold_row_count = with_hook_disabled(|| {
+    let stored_cold_rows = with_hook_disabled(|| {
         crate::catalog::cache::cached_cold_row_count_hint(table_oid)
     })
     .unwrap_or(0)
     .max(0) as f64;
+    // The stored count includes every cold version since superseded (updated or deleted after
+    // its flush, or flushed again). `koldstore.analyze_table` measures the share still live.
+    let cold_row_count = match crate::guc::use_cold_statistics()
+        .then(|| with_hook_disabled(|| crate::catalog::cache::cached_cold_live_share(table_oid)))
+        .flatten()
+    {
+        Some(share) => stored_cold_rows * share,
+        None => stored_cold_rows,
+    };
     let primary_key_attnums = snapshot
         .as_ref()
         .map(|snap| {

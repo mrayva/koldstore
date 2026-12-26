@@ -150,6 +150,7 @@ column table_prefix_pins.prefix text not null
 column table_prefix_pins.table_oid oid not null
 column table_statistics.analyzed_at timestamp with time zone not null
 column table_statistics.change_count bigint not null
+column table_statistics.cold_live_share double precision
 column table_statistics.sample_rows integer
 column table_statistics.table_oid oid not null
 column table_statistics.total_rows double precision not null

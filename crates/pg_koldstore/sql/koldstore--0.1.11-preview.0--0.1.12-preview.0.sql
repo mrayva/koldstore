@@ -683,8 +683,12 @@ CREATE TABLE IF NOT EXISTS koldstore.table_statistics (
   analyzed_at timestamptz NOT NULL DEFAULT now(),
   sample_rows integer,
   total_rows double precision NOT NULL,
-  change_count bigint NOT NULL
+  change_count bigint NOT NULL,
+  cold_live_share double precision
 );
+-- The share of the stored cold row versions that were live at analyze time (the rest superseded
+-- or deleted since their flush); the planner scales the cold row count by it.
+ALTER TABLE koldstore.table_statistics ADD COLUMN IF NOT EXISTS cold_live_share double precision;
 REVOKE ALL ON koldstore.table_statistics FROM PUBLIC;
 
 -- Planner statistics covering cold rows (stored in koldstore_stats, created on first use).
