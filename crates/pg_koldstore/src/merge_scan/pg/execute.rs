@@ -85,6 +85,9 @@ pub(super) struct MergeRowStream {
     replay_hot: bool,
     /// Bound-gated ordered progressive control; `None` for unordered merge.
     ordered: Option<OrderedProgressiveCtrl>,
+    /// Whether the row last returned by [`Self::next_materialized`] came from the native hot child,
+    /// which has already applied every qual of the scan, the volatile ones included.
+    last_row_prefiltered: bool,
 }
 
 #[derive(Debug)]
@@ -203,6 +206,7 @@ impl MergeRowStream {
             hot_phase_done: false,
             replay_hot: false,
             ordered,
+            last_row_prefiltered: false,
         }
     }
 
@@ -222,10 +226,12 @@ impl MergeRowStream {
                 self.hydrate_ordered_cold_bodies(cold_profile, execution.as_deref_mut())?;
             }
 
+            let native_hot = matches!(self.hot, HotMergeSource::NativeChild(_));
             if let Some(ctrl) = self.ordered.as_mut() {
                 if let OrderedEmitMode::SortedBuffer(queue) = &mut ctrl.mode {
                     return match queue.pop_front() {
                         Some(row) => {
+                            self.last_row_prefiltered = native_hot && row.source == RowSource::Hot;
                             materialize_owned_row(row, projection, memory, execution.as_deref_mut())
                                 .map(Some)
                         }
@@ -235,6 +241,7 @@ impl MergeRowStream {
             }
 
             if let Some(row) = self.hot_winners.pop_front() {
+                self.last_row_prefiltered = native_hot;
                 return materialize_owned_row(row, projection, memory, execution.as_deref_mut())
                     .map(Some);
             }
@@ -272,6 +279,7 @@ impl MergeRowStream {
             }
 
             if let Some(row) = self.cold_winners.pop_front() {
+                self.last_row_prefiltered = false;
                 return materialize_owned_row(row, projection, memory, execution.as_deref_mut())
                     .map(Some);
             }
@@ -319,6 +327,11 @@ impl MergeRowStream {
             }
             self.cold_winners = VecDeque::from(winners);
         }
+    }
+
+    /// Whether the row last returned came from the native hot child (see `last_row_prefiltered`).
+    pub(super) fn last_row_prefiltered(&self) -> bool {
+        self.last_row_prefiltered
     }
 
     /// True when the next SortedBuffer emit is a cold row still missing body columns.

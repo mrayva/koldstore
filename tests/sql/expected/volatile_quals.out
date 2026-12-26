@@ -1,0 +1,132 @@
+CREATE TABLE
+INSERT 0 20000
+ vq_managed
+------------
+ t
+(1 row)
+
+ vq_caught_up
+--------------
+ t
+(1 row)
+
+ vq_flushed
+------------
+ t
+(1 row)
+
+INSERT 0 20000
+ cold  |  hot
+-------+-------
+ 20000 | 20000
+(1 row)
+
+ cold_about_half | hot_about_half
+-----------------+----------------
+ t               | t
+(1 row)
+
+ ordered_hot_about_half
+------------------------
+ t
+(1 row)
+
+ grp3_all
+----------
+     4000
+(1 row)
+
+ grp3_hot_about_half
+---------------------
+ t
+(1 row)
+
+ none
+------
+    0
+(1 row)
+
+ all_rows
+----------
+    40000
+(1 row)
+
+ hot_key_none
+--------------
+            0
+(1 row)
+
+ hot_key_one
+-------------
+           1
+(1 row)
+
+ cold_key_none
+---------------
+             0
+(1 row)
+
+ cold_key_one
+--------------
+            1
+(1 row)
+
+PREPARE
+ count
+-------
+     0
+(1 row)
+
+ count
+-------
+     0
+(1 row)
+
+DEALLOCATE
+CREATE FUNCTION
+ plan_shows_whole_filter
+-------------------------
+ t
+(1 row)
+
+ returned_about_half | cold_removed_about_half
+---------------------+-------------------------
+ t                   | t
+(1 row)
+
+CREATE TABLE
+ vq_hot_managed
+----------------
+ t
+(1 row)
+
+INSERT 0 20000
+ hot_only_about_half
+---------------------
+ t
+(1 row)
+
+ hot_only_none
+---------------
+             0
+(1 row)
+
+CREATE TABLE
+ copied_about_half
+-------------------
+ t
+(1 row)
+
+ copied_cold_about_half | copied_hot_about_half
+------------------------+-----------------------
+ t                      | t
+(1 row)
+
+ caught_up_before_drop
+-----------------------
+ t
+(1 row)
+
+DROP TABLE
+DROP TABLE
+DROP TABLE

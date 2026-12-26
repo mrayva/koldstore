@@ -1010,8 +1010,7 @@ it again: only its `pg_statistic` rows are kept. From then on the planner reads 
 table's columns (matched by name and type), and counts the cold rows in the table size that distinct
 fractions and group counts are scaled by. `sample_rows` defaults to 300 x `default_statistics_target` (a
 column's own `SET STATISTICS` target is honoured). Every live row has the same chance to be sampled: a hash
-of its primary key under a seed chosen per call decides (not `random()`, which the merge scan would evaluate
-twice for hot rows).
+of its primary key under a seed chosen per call decides.
 
 Since 2026-12-26 a table with enough cold row groups is not read in full: the merge scan opens a random share
 of its Parquet row groups, enough for about five times the cold rows the sample needs and about five sampled

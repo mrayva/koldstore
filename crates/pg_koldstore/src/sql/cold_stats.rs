@@ -28,8 +28,9 @@
 //! a random share of the table's Parquet row groups (`merge_scan::pg::ColdSample`), enough for
 //! about five times the cold rows the sample needs and at most about five sampled rows per group,
 //! and passes hot rows on at the same rate, so every live row has the same chance to be sampled.
-//! Rows are kept by a hash of their primary key under a per-call seed, not `random()`: the merge
-//! scan checks a hot row's filter in its native child and again on its own output.
+//! Rows are kept by a hash of their primary key under a per-call seed, which decides the same way
+//! wherever the filter is checked (the merge scan checks a hot row's deterministic quals in its
+//! native child and again on its own output).
 //! Hot rows are still all read, since they decide which cold rows are live. A cold row whose newer
 //! version or delete marker is in a row group that was not read can be counted; compaction keeps
 //! such rows few. `koldstore.cold_statistics_sample_row_groups = off` reads every row instead.
@@ -302,9 +303,9 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
         reads.push(if keep >= 1.0 {
             format!("SELECT {column_list} FROM {source}")
         } else if managed {
-            // Not `random()`: the merge scan checks a hot row's filter in its native child and
-            // again on its own output, so a volatile filter would keep hot rows at `keep` squared.
-            // A hash of the primary key under a per-analysis seed decides the same way twice.
+            // A hash of the primary key under a per-analysis seed: it decides the same way
+            // wherever the filter is checked. (Before 2026-12-26 the merge scan also applied a
+            // volatile filter twice to hot rows, so `random()` kept them at `keep` squared.)
             let key = primary_key_columns(*member)?;
             format!(
                 "SELECT {column_list} FROM {source} \

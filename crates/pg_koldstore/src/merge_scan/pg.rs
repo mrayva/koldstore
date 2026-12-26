@@ -338,6 +338,9 @@ struct KoldMergeScanState {
     /// Subtransaction the executor initialized this node in; a [`SCAN_STATES`] entry carries it
     /// even when it is created later, on the first fetch.
     init_subxact: pg_sys::SubTransactionId,
+    /// The scan's volatile quals (`random() < 0.1`, ...), when it has any; `ps.qual` then holds
+    /// only the others. See [`split_volatile_quals`].
+    volatile_qual: *mut pg_sys::ExprState,
 }
 
 /// Allocation-free exact-PK probe lifecycle.
@@ -365,7 +368,9 @@ impl KoldMergeScanState {
 }
 
 impl ScanExecutionState {
-    unsafe fn store_next_row(&mut self, slot: *mut pg_sys::TupleTableSlot) -> Result<bool, String> {
+    /// Stores the next row in `slot`: `Some(prefiltered)`, true when the row came from the native
+    /// hot child and so has passed every qual already; `None` at the end.
+    unsafe fn store_next_row(&mut self, slot: *mut pg_sys::TupleTableSlot) -> Result<Option<bool>, String> {
         let Self {
             mode,
             cold_profile,
@@ -374,7 +379,7 @@ impl ScanExecutionState {
             ..
         } = self;
         match mode {
-            ScanEmitMode::HotChild { .. } => Ok(false),
+            ScanEmitMode::HotChild { .. } => Ok(None),
             ScanEmitMode::Buffer {
                 rows,
                 next,
@@ -382,11 +387,11 @@ impl ScanExecutionState {
                 tuple_width,
             } => {
                 let Some(row) = rows.get(*next) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 *next += 1;
                 store_materialized_row(slot, row, slot_indexes, *tuple_width);
-                Ok(true)
+                Ok(Some(false))
             }
             ScanEmitMode::Stream {
                 stream,
@@ -407,10 +412,10 @@ impl ScanExecutionState {
                     execution.as_deref_mut(),
                 )?
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 store_materialized_row(slot, &row, slot_indexes, *tuple_width);
-                Ok(true)
+                Ok(Some(stream.last_row_prefiltered()))
             }
         }
     }
@@ -1162,6 +1167,7 @@ unsafe extern "C-unwind" fn begin_custom_scan(
     if node.is_null() || (*node).ss.ss_currentRelation.is_null() {
         return;
     }
+    split_volatile_quals(node);
     // PostgreSQL attaches PlanState.instrument only after BeginCustomScan
     // returns. EState already carries the same native instrumentation request.
     let instrumentation = estate.as_ref().map_or(0, |estate| estate.es_instrument);
@@ -1598,44 +1604,124 @@ unsafe extern "C-unwind" fn next_scan_tuple(
         return std::ptr::null_mut();
     }
 
-    // The fetch runs the child plan, which can raise an ERROR (a longjmp past this frame) or call
-    // functions that start other merge scans, so it runs without `SCAN_STATES` borrowed: only this
-    // scan's own boxed state is. `fetching` marks the fetch for an abort that interrupts it.
-    let key = node as usize;
-    let fetch_subxact = pg_sys::GetCurrentSubTransactionId();
-    let state = SCAN_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let slot = states.get_mut(&key)?;
-        slot.fetching = Some(fetch_subxact);
-        Some(&raw const *slot.state)
-    });
-    // SAFETY: the box is freed only by `end_custom_scan` for this node (not while it is being
-    // fetched), by a new scan at this node's address (likewise), or by an abort that ends this
-    // scan, which only follows an ERROR that has already left this frame.
-    let outcome = state.map(|state| (*state).borrow_mut().store_next_row(slot));
-    SCAN_STATES.with(|states| {
-        if let Some(slot) = states.borrow_mut().get_mut(&key) {
-            slot.fetching = None;
-        }
-    });
+    let volatile_qual = (*KoldMergeScanState::from_custom(node)).volatile_qual;
+    loop {
+        // The fetch runs the child plan, which can raise an ERROR (a longjmp past this frame) or
+        // call functions that start other merge scans, so it runs without `SCAN_STATES` borrowed:
+        // only this scan's own boxed state is. `fetching` marks the fetch for an abort that
+        // interrupts it.
+        let key = node as usize;
+        let fetch_subxact = pg_sys::GetCurrentSubTransactionId();
+        let state = SCAN_STATES.with(|states| {
+            let mut states = states.borrow_mut();
+            let slot = states.get_mut(&key)?;
+            slot.fetching = Some(fetch_subxact);
+            Some(&raw const *slot.state)
+        });
+        // SAFETY: the box is freed only by `end_custom_scan` for this node (not while it is being
+        // fetched), by a new scan at this node's address (likewise), or by an abort that ends this
+        // scan, which only follows an ERROR that has already left this frame.
+        let outcome = state.map(|state| (*state).borrow_mut().store_next_row(slot));
+        SCAN_STATES.with(|states| {
+            if let Some(slot) = states.borrow_mut().get_mut(&key) {
+                slot.fetching = None;
+            }
+        });
 
-    // Resolved outside every borrow so `pgrx::error!` (ereport / unwind) never longjmps while one
-    // is held.
-    match outcome {
-        Some(Ok(true)) => stamp_table_oid(node, slot),
-        Some(Ok(false)) | None => std::ptr::null_mut(),
-        Some(Err(error)) => {
-            pgrx::error!("{CUSTOM_PATH_NAME} stream failed: {error}")
+        // Resolved outside every borrow so `pgrx::error!` (ereport / unwind) never longjmps while
+        // one is held.
+        let prefiltered = match outcome {
+            Some(Ok(Some(prefiltered))) => prefiltered,
+            Some(Ok(None)) | None => return std::ptr::null_mut(),
+            Some(Err(error)) => {
+                pgrx::error!("{CUSTOM_PATH_NAME} stream failed: {error}")
+            }
+        };
+        let slot = stamp_table_oid(node, slot);
+        // Volatile quals are checked here, once per row, and not by `ExecScan`: a row from the
+        // native hot child has passed them there already (see `split_volatile_quals`).
+        if !volatile_qual.is_null() && !prefiltered && !passes_qual(node, volatile_qual, slot) {
+            continue;
+        }
+        return slot;
+    }
+}
+
+/// Evaluates `qual` on `slot` for this scan; a rejected row is counted as removed by the filter.
+unsafe fn passes_qual(
+    node: *mut pg_sys::CustomScanState,
+    qual: *mut pg_sys::ExprState,
+    slot: *mut pg_sys::TupleTableSlot,
+) -> bool {
+    let econtext = (*node).ss.ps.ps_ExprContext;
+    if econtext.is_null() {
+        return true;
+    }
+    (*econtext).ecxt_scantuple = slot;
+    if pg_sys::ExecQual(qual, econtext) {
+        return true;
+    }
+    let instrument = (*node).ss.ps.instrument;
+    if !instrument.is_null() {
+        (*instrument).nfiltered1 += 1.0;
+    }
+    pg_sys::MemoryContextReset((*econtext).ecxt_per_tuple_memory);
+    false
+}
+
+/// Takes the volatile clauses out of the scan's compiled qual (`ps.qual`) into a qual of their own.
+///
+/// `ExecScan` applies `ps.qual` to every row this scan returns, while a hot row read through the
+/// native child plan has already passed the same quals there (PostgreSQL plans that child with all
+/// of them). Applying a deterministic qual twice changes nothing, but a volatile one is drawn
+/// again: `WHERE random() < 0.5` kept about a quarter of the hot rows. So `ps.qual` keeps the
+/// deterministic clauses, and [`next_scan_tuple`] applies the volatile ones to every row except
+/// those from the native child. `plan.qual`, which `EXPLAIN` shows, is unchanged.
+unsafe fn split_volatile_quals(node: *mut pg_sys::CustomScanState) {
+    let plan = (*node).ss.ps.plan;
+    if plan.is_null() || (*plan).qual.is_null() {
+        return;
+    }
+    let mut stable: *mut pg_sys::List = std::ptr::null_mut();
+    let mut volatile: *mut pg_sys::List = std::ptr::null_mut();
+    let clauses = (*plan).qual;
+    for index in 0..list_len(clauses) {
+        let clause = list_nth_ptr(clauses, index).cast::<pg_sys::Node>();
+        if pg_sys::contain_volatile_functions(clause) {
+            volatile = pg_sys::lappend(volatile, clause.cast::<c_void>());
+        } else {
+            stable = pg_sys::lappend(stable, clause.cast::<c_void>());
         }
     }
+    if volatile.is_null() {
+        return;
+    }
+    let parent = node.cast::<pg_sys::PlanState>();
+    (*node).ss.ps.qual = pg_sys::ExecInitQual(stable, parent);
+    (*KoldMergeScanState::from_custom(node)).volatile_qual = pg_sys::ExecInitQual(volatile, parent);
 }
 
 #[pgrx::pg_guard]
 unsafe extern "C-unwind" fn recheck_scan_tuple(
-    _scan_state: *mut pg_sys::ScanState,
-    _slot: *mut pg_sys::TupleTableSlot,
+    scan_state: *mut pg_sys::ScanState,
+    slot: *mut pg_sys::TupleTableSlot,
 ) -> bool {
-    true
+    // `ExecScan` checks an EvalPlanQual row against `ps.qual`, which no longer holds the volatile
+    // quals; check those here.
+    if scan_state.is_null() || slot.is_null() {
+        return true;
+    }
+    let node = scan_state.cast::<pg_sys::CustomScanState>();
+    let volatile_qual = (*KoldMergeScanState::from_custom(node)).volatile_qual;
+    if volatile_qual.is_null() {
+        return true;
+    }
+    let econtext = (*node).ss.ps.ps_ExprContext;
+    if econtext.is_null() {
+        return true;
+    }
+    (*econtext).ecxt_scantuple = slot;
+    pg_sys::ExecQual(volatile_qual, econtext)
 }
 
 #[pgrx::pg_guard]
