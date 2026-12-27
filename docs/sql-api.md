@@ -1058,15 +1058,20 @@ wrote in the second or so before `analyze_table` can count as changes afterwards
 counters only once idle. `koldstore.cold_statistics_auto_refresh = off` stops the refreshes; what each one is
 compared against is kept in `koldstore.table_statistics` (not dumped: after a restore the statistics tables,
 named after old table oids, are dropped by the next pass). A plain or database-wide `ANALYZE` leaves them alone. A column added later has no statistics until the
-next call (the planner then uses its defaults, not the hot rows' statistics). Only `shared` tables; a
-`user`-scoped table is refused, since statistics over every scope's rows would show one user's values
-(most common values, histogram bounds) to plans run by another. Owner or superuser. The statistics table
+next call (the planner then uses its defaults, not the hot rows' statistics). A `user`-scoped table
+(since 2026-12-26; refused before) gets statistics over every scope's rows, as `ANALYZE` gives a table with
+row-level security: the sample runs as the extension owner, which bypasses the scope policy, whatever
+`koldstore.user_id` the caller has set, and is refused when the extension owner does not bypass row-level
+security. As with PostgreSQL's own statistics, a session the scope policy applies to sees them only through
+leakproof operators, which can still show one user's common values or histogram bounds in another's
+estimates; plain `ANALYZE` already stores every scope's hot rows the same way. Leave a table unanalyzed (or
+`clear_table_statistics`) if that matters. Owner or superuser. The statistics table
 is created and read as the extension owner, so other roles cannot read it or see it in `pg_stats`.
 
 `koldstore.clear_table_statistics(table)` drops them and returns whether there were any;
 `unmanage_table` and `DROP TABLE` drop them too. `koldstore.use_cold_statistics = off` ignores them
 for a session (`tests/sql/cold_statistics.sql`, `tests/sql/cold_statistics_refresh.sql`,
-`tests/sql/cold_statistics_partitions.sql`).
+`tests/sql/cold_statistics_partitions.sql`, `tests/sql/cold_statistics_user_scoped.sql`).
 
 ### `koldstore.sync_sql_objects`
 

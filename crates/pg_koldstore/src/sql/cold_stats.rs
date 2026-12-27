@@ -100,7 +100,7 @@ fn analyze_partitioned(parent: pg_sys::Oid, sample_rows: Option<i32>) -> Result<
     let partitions = managed_partitions(parent)?;
     for partition in &partitions {
         authorize(Some(*partition), "analyze table");
-        require_shared(*partition)?;
+        require_full_sample(*partition)?;
     }
     let mut reports = Vec::with_capacity(partitions.len());
     for partition in partitions {
@@ -157,8 +157,14 @@ fn member_tables(table: pg_sys::Oid) -> Result<Vec<pg_sys::Oid>, String> {
     }
 }
 
-/// Refuses a user-scoped managed table: its merged read covers one scope at a time.
-fn require_shared(table: pg_sys::Oid) -> Result<(), String> {
+/// Checks that the sample can see every row of a user-scoped managed table.
+///
+/// Like `ANALYZE` on a table with row-level security, the statistics cover every user's rows: the
+/// sample runs as the extension owner, and a read that bypasses row-level security is not narrowed
+/// to `koldstore.user_id`'s scope, hot or cold. An extension owner without that right would see
+/// only the rows the scope policy allows (none while `koldstore.user_id` is unset), so a scoped
+/// table is refused then. Before 2026-12-26 every user-scoped table was refused.
+fn require_full_sample(table: pg_sys::Oid) -> Result<(), String> {
     let table_type = crate::spi::select_one_sql::<String>(
         "SELECT table_type FROM koldstore.schemas WHERE table_oid = $1 AND active",
         &[DatumWithOid::from(table)],
@@ -168,6 +174,16 @@ fn require_shared(table: pg_sys::Oid) -> Result<(), String> {
     if table_type == "shared" {
         return Ok(());
     }
+    let bypasses = crate::spi::select_one_sql::<bool>(
+        "SELECT r.rolsuper OR r.rolbypassrls FROM pg_extension e JOIN pg_roles r ON r.oid = e.extowner \
+         WHERE e.extname = 'koldstore'",
+        &[],
+    )
+    .map_err(|error| error.to_string())?
+    .unwrap_or(false);
+    if bypasses {
+        return Ok(());
+    }
     let name = crate::spi::select_one_sql::<String>(
         "SELECT $1::regclass::text",
         &[DatumWithOid::from(table)],
@@ -175,8 +191,8 @@ fn require_shared(table: pg_sys::Oid) -> Result<(), String> {
     .map_err(|error| error.to_string())?
     .unwrap_or_default();
     Err(format!(
-        "only shared tables can be analyzed; {name} is {table_type}-scoped, and its merged read \
-         covers one scope at a time"
+        "{name} is {table_type}-scoped and the koldstore extension owner does not bypass row-level \
+         security, so a sample would see only the rows the scope policy shows it"
     ))
 }
 
@@ -220,11 +236,11 @@ fn analyze_value(table: pg_sys::Oid, sample_rows: Option<i32>) -> Result<Value, 
             return Err("no partition of this table is managed by koldstore".to_string());
         }
         for partition in managed {
-            require_shared(partition)?;
+            require_full_sample(partition)?;
         }
     } else {
         managed_table_oids(Some(table))?;
-        require_shared(table)?;
+        require_full_sample(table)?;
     }
 
     // The relation, its columns and an estimate of its live rows.
@@ -442,7 +458,7 @@ fn qualified_name(table: pg_sys::Oid) -> Result<String, String> {
 }
 
 /// Path, row-group count and row count of every active cold segment of a managed table, as its
-/// merged read sees them (the table-wide segments; user-scoped tables are refused before this).
+/// merged read sees them (every scope's: `scope_key` is empty for all of them).
 fn cold_row_groups(table: pg_sys::Oid) -> Result<Vec<(String, usize, u64)>, String> {
     let rows = json_query(
         "SELECT COALESCE(jsonb_agg(jsonb_build_array(path, row_group_count, row_count) ORDER BY path), '[]'::jsonb)::text

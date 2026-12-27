@@ -1,0 +1,73 @@
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 3000
+ csu_managed
+-------------
+ t
+(1 row)
+
+ csu_caught_up
+---------------
+ t
+(1 row)
+
+ csu_flushed
+-------------
+ t
+(1 row)
+
+ scopes_with_segments
+----------------------
+                    3
+(1 row)
+
+ANALYZE
+SET
+ sampled_rows | sample_fraction
+--------------+-----------------
+ 3000         | 1.0
+(1 row)
+
+RESET
+ distinct_owners
+-----------------
+               3
+(1 row)
+
+ groups
+--------
+    200
+(1 row)
+
+ alice_rows
+------------
+       1501
+(1 row)
+
+ carol_rows
+------------
+        501
+(1 row)
+
+ all_rows
+----------
+     3001
+(1 row)
+
+ cold_live_share
+-----------------
+               1
+(1 row)
+
+ csu_cleared
+-------------
+ t
+(1 row)
+
+ csu_caught_up_before_drop
+---------------------------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

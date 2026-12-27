@@ -48,9 +48,9 @@ ANALYZE
  t
 (1 row)
 
-  analyzed  | leaf_partitions | partitions_analyzed |                partitions                | estimated_rows
-------------+-----------------+---------------------+------------------------------------------+----------------
- sqlreg.csp | 4               |                   3 | sqlreg.csp_1, sqlreg.csp_2, sqlreg.csp_3 |          30500
+  analyzed  | leaf_partitions | partitions_analyzed |                partitions                | estimated_rows_about_30500
+------------+-----------------+---------------------+------------------------------------------+----------------------------
+ sqlreg.csp | 4               |                   3 | sqlreg.csp_1, sqlreg.csp_2, sqlreg.csp_3 | t
 (1 row)
 
  statistics_tables

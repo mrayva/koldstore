@@ -48,7 +48,8 @@ SELECT sqlreg.estimate('SELECT day, count(*) FROM sqlreg.csp GROUP BY day') < 10
 SELECT r ->> 'table' AS analyzed, r ->> 'leaf_partitions' AS leaf_partitions,
        jsonb_array_length(r -> 'partitions') AS partitions_analyzed,
        (SELECT string_agg(p ->> 'table', ', ' ORDER BY p ->> 'table') FROM jsonb_array_elements(r -> 'partitions') p) AS partitions,
-       (r ->> 'estimated_rows')::numeric::int AS estimated_rows
+       -- 30500 rows; measured from a random sample, so allow its noise.
+       (r ->> 'estimated_rows')::numeric BETWEEN 30200 AND 30800 AS estimated_rows_about_30500
 FROM koldstore.analyze_table('sqlreg.csp'::regclass) r;
 SELECT sqlreg.statistics_tables() AS statistics_tables;
 SELECT sqlreg.estimate('SELECT day, count(*) FROM sqlreg.csp GROUP BY day') BETWEEN 2500 AND 3600 AS parent_groups_about_3050;
