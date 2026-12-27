@@ -123,6 +123,41 @@ pub fn read_clean_cold_rows_from_object_store_with_stats(
     }
 }
 
+/// The row groups of a Parquet object (`row_groups`, or all of them) that `ranges` cannot rule out
+/// by the footer's row-group statistics ([`crate::footer::prune_row_groups_by_column_ranges`]).
+/// Reads only the footer, through the footer cache a later read of the object reuses.
+///
+/// # Errors
+///
+/// Returns an error when the footer cannot be read or the read times out.
+pub fn footer_row_groups_matching(
+    store: Arc<dyn ::object_store::ObjectStore>,
+    object_path: &str,
+    file_size: Option<u64>,
+    row_groups: Option<&[usize]>,
+    ranges: &[super::options::ColumnRange],
+    timeout: Option<std::time::Duration>,
+) -> Result<Vec<usize>, String> {
+    let load = async {
+        let mut reader = ObjectStoreParquetReader::from_key(store, object_path)?;
+        if let Some(size) = file_size {
+            reader = reader.with_file_size(size);
+        }
+        let builder = ParquetRecordBatchStreamBuilder::new_with_options(
+            reader,
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Skip),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let metadata = builder.metadata();
+        let selected: Vec<usize> =
+            row_groups.map_or_else(|| (0..metadata.num_row_groups()).collect(), <[usize]>::to_vec);
+        Ok(crate::footer::prune_row_groups_by_column_ranges(metadata, &selected, ranges))
+    };
+    koldstore_storage::runtime::block_on(load, timeout)
+        .unwrap_or_else(|_elapsed| Err("object store parquet footer read timed out".to_string()))
+}
+
 /// Async ObjectStore-backed cold read (footer-first, range GETs).
 ///
 /// # Errors

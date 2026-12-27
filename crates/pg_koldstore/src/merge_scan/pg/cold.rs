@@ -415,8 +415,24 @@ pub(super) fn prepare_cold_row_stream(
             &planned.manifest.config,
         )
         .map_err(|error| error.to_string())?;
-        let segment_groups =
-            group_segments_newest_first(planned.segments).map_err(|error| error.to_string())?;
+        let (segments, footer_ranges) = if planned.footer_needs_restore && !planned.footer_ranges.is_empty() {
+            let segments = footer_prune_overlapping(
+                request.table_oid,
+                &planned.manifest,
+                request.catalog.as_ref(),
+                &client,
+                planned.segments,
+                &planned.footer_ranges,
+                request.snapshot.schema_version,
+            )?;
+            if segments.is_empty() {
+                return Ok((profile, None));
+            }
+            (segments, Vec::new())
+        } else {
+            (planned.segments, planned.footer_ranges)
+        };
+        let segment_groups = group_segments_newest_first(segments).map_err(|error| error.to_string())?;
         Ok((
             profile,
             Some(ColdRowStream {
@@ -430,7 +446,7 @@ pub(super) fn prepare_cold_row_stream(
                 primary_key_columns: request.snapshot.primary_key_columns.clone(),
                 schema_version: request.snapshot.schema_version,
                 pk_probe: planned.pk_probe,
-                footer_ranges: planned.footer_ranges,
+                footer_ranges,
                 pk_ranges_disjoint: planned.pk_ranges_disjoint,
                 integer_key_range: planned.integer_key_range,
                 row_group_sample: None,
@@ -447,6 +463,9 @@ struct PlannedColdSegments {
     projection_columns: Vec<ColumnRef>,
     pk_probe: Option<(ColumnRef, Vec<String>)>,
     footer_ranges: Vec<FooterRange>,
+    /// `footer_ranges` may hide a newer version of a key (overlapping keys): apply them through
+    /// [`footer_prune_overlapping`] before reading, not in the reader.
+    footer_needs_restore: bool,
     pk_ranges_disjoint: bool,
     integer_key_range: Option<(i64, i64)>,
 }
@@ -545,7 +564,10 @@ fn plan_cold_segments(
     // Columns without segment statistics can still skip row groups by their footer statistics, under
     // the same single-version condition; so can text ranges under a byte-ordered collation, which
     // segment statistics never take.
-    let footer_ranges = if single_version {
+    // With overlapping keys they apply only through the restore rule, once the segments are known
+    // (`footer_prune_overlapping`).
+    let footer_needs_restore = !single_version && scope_column_id.is_none();
+    let footer_ranges = if single_version || footer_needs_restore {
         let text_ranges = unsafe { footer_text_range_predicates(*scanrelid, *qual, catalog, *params) };
         footer_column_ranges(catalog, &all_predicates, &text_ranges, &indexed_filter_column_ids)?
     } else {
@@ -691,12 +713,19 @@ fn plan_cold_segments(
     } else {
         ColdReadProfile::disabled()
     };
+    // Too many segments to compare pairwise: no footer pruning while keys overlap.
+    let (footer_needs_restore, footer_ranges) = if footer_needs_restore && segments.len() > MAX_RELAX_SEGMENTS {
+        (false, Vec::new())
+    } else {
+        (footer_needs_restore, footer_ranges)
+    };
     Ok(Some(PlannedColdSegments {
         profile,
         manifest: std::sync::Arc::clone(&manifest_stats),
         segments,
         projection_columns,
         pk_probe,
+        footer_needs_restore,
         footer_ranges,
         // A single segment stores each key once, so its rows need no cross-segment dedup either.
         pk_ranges_disjoint: single_version,
@@ -1426,6 +1455,30 @@ fn relax_overlapping_prune(
     };
     let narrowed: HashMap<&str, &SegmentStatsHint> =
         candidates.iter().map(|hint| (hint.object_path.as_str(), hint)).collect();
+    // What each safe segment becomes under the narrower lookup: `None` = skipped entirely.
+    let proposed: Vec<Option<Option<Vec<usize>>>> = safe
+        .iter()
+        .map(|hint| {
+            let narrow = narrowed.get(hint.object_path.as_str())?;
+            Some(intersect_row_groups(hint.selected_row_groups.clone(), narrow.selected_row_groups.clone()))
+        })
+        .collect();
+    restore_overlap(table_oid, manifest_generation, table_prefix, catalog, safe, proposed)
+}
+
+/// Applies a pruning that is only safe per key to segments whose keys overlap: `proposed` says what
+/// each of `safe` would become (`None` = skipped, `Some(None)` = every selected row group), and a
+/// skipped row group (or segment) comes back if a read one in a segment that may be older may hold
+/// one of its keys ([`restore_row_groups`], else [`restore_segments`]). Returns `safe` unchanged
+/// when a segment has no key bounds.
+fn restore_overlap(
+    table_oid: pg_sys::Oid,
+    manifest_generation: u64,
+    table_prefix: &str,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    safe: Vec<SegmentStatsHint>,
+    proposed: Vec<Option<Option<Vec<usize>>>>,
+) -> Result<Vec<SegmentStatsHint>, String> {
     let Some(boxes) = active_segment_key_boxes(table_oid, manifest_generation, catalog)? else {
         return Ok(safe);
     };
@@ -1454,15 +1507,6 @@ fn relax_overlapping_prune(
                 .collect()
         })
         .collect();
-
-    // What each safe segment becomes under the narrower lookup: `None` = skipped entirely.
-    let proposed: Vec<Option<Option<Vec<usize>>>> = safe
-        .iter()
-        .map(|hint| {
-            let narrow = narrowed.get(hint.object_path.as_str())?;
-            Some(intersect_row_groups(hint.selected_row_groups.clone(), narrow.selected_row_groups.clone()))
-        })
-        .collect();
     let segment_ids: Vec<uuid::Uuid> = keyed.iter().map(|key_box| key_box.segment_id).collect();
     if let Some(groups) = row_group_key_boxes(table_oid, manifest_generation, catalog, &segment_ids)? {
         if let Some(restored) = restore_row_groups(&safe, &proposed, &older_neighbours, &groups) {
@@ -1477,6 +1521,48 @@ fn relax_overlapping_prune(
         }
     }
     Ok(restore_segments(safe, proposed, &older_neighbours))
+}
+
+/// Footer-statistics pruning for segments whose keys overlap: reads each segment's footer (cached
+/// for the read that follows), keeps the row groups `footer_ranges` cannot rule out, and restores
+/// those that may hide a newer version of a key read elsewhere ([`restore_overlap`]). The reader is
+/// then given no footer ranges: applying them again would undo the restore.
+#[allow(clippy::too_many_arguments)]
+fn footer_prune_overlapping(
+    table_oid: pg_sys::Oid,
+    manifest: &crate::catalog::cache::CachedManifestScanContext,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    client: &koldstore_storage::ObjectStoreClient,
+    segments: Vec<SegmentStatsHint>,
+    footer_ranges: &[FooterRange],
+    current_schema_version: i32,
+) -> Result<Vec<SegmentStatsHint>, String> {
+    let store = client.store();
+    let mut proposed = Vec::with_capacity(segments.len());
+    for hint in &segments {
+        let mut ranges = Vec::with_capacity(footer_ranges.len());
+        for range in footer_ranges {
+            // A column added after the segment was written is NULL there: no statistics to use.
+            if let Some(physical) = physical_name_for_segment(&range.column, hint, current_schema_version)? {
+                ranges.push(koldstore_parquet::ColumnRange {
+                    column: physical,
+                    sort_key_type: range.sort_key_type,
+                    lower: range.lower.clone(),
+                    upper: range.upper.clone(),
+                });
+            }
+        }
+        let kept = koldstore_parquet::footer_row_groups_matching(
+            std::sync::Arc::clone(&store),
+            &hint.object_path,
+            hint.byte_size,
+            hint.selected_row_groups.as_deref(),
+            &ranges,
+            client.timeout(),
+        )?;
+        proposed.push((!kept.is_empty()).then_some(Some(kept)));
+    }
+    restore_overlap(table_oid, manifest.generation, &manifest.table_prefix, catalog, segments, proposed)
 }
 
 /// An active segment's relative path, id and primary-key bounds.

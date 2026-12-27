@@ -14,7 +14,7 @@ mod types;
 pub use decode::clean_cold_row_to_common;
 pub use local::read_clean_cold_rows_with_options;
 pub use object_store::{
-    read_clean_cold_rows_from_object_store, read_clean_cold_rows_from_object_store_async,
+    footer_row_groups_matching, read_clean_cold_rows_from_object_store, read_clean_cold_rows_from_object_store_async,
     read_clean_cold_rows_from_object_store_with_size,
     read_clean_cold_rows_from_object_store_with_stats,
 };

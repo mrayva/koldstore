@@ -1,0 +1,67 @@
+SET
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 4000
+SELECT 4000
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+SET
+SET
+UPDATE 573
+UPDATE 573
+RESET
+RESET
+ mirrored
+----------
+ t
+(1 row)
+
+ reflushed
+-----------
+ t
+(1 row)
+
+ segments | row_groups
+----------+------------
+        5 |         46
+(1 row)
+
+ hot_rows
+----------
+ 0
+(1 row)
+
+ mismatches
+------------
+ none
+(1 row)
+
+ range_opened_groups | tag_opened_groups | nothing_opened_groups
+---------------------+-------------------+-----------------------
+ 2 / 4               | 2 / 3             | 0 / 0
+(1 row)
+
+ stale_guard_opened_groups
+---------------------------
+ 2 / 3
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.ofp -- its WHERE clause also matches 100 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
+UPDATE 0
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.ofp -- its WHERE clause also matches 85 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION
