@@ -1,0 +1,70 @@
+CREATE TABLE
+INSERT 0 20
+ hls_managed
+-------------
+ t
+(1 row)
+
+ hls_caught_up
+---------------
+ t
+(1 row)
+
+ hls_flushed
+-------------
+ t
+(1 row)
+
+CREATE TABLE
+INSERT 0 2
+CREATE TABLE
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TRIGGER
+SET
+SET
+ cold_rows
+-----------
+         1
+(1 row)
+
+UPDATE 3
+ id | holds_lock
+----+------------
+  1 | t
+  2 | t
+  3 | t
+(3 rows)
+
+ held_after_statement
+----------------------
+ f
+(1 row)
+
+BEGIN
+SAVEPOINT
+psql:<PATH>: ERROR:  hls: failing on purpose
+ROLLBACK
+ held_after_rollback_to_savepoint
+----------------------------------
+ f
+(1 row)
+
+COMMIT
+RESET
+RESET
+ updated | total
+---------+-------
+       3 |    20
+(1 row)
+
+ hls_caught_up_before_drop
+---------------------------
+ t
+(1 row)
+
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP FUNCTION
+DROP FUNCTION

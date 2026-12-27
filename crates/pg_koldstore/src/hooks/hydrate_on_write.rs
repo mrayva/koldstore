@@ -77,8 +77,11 @@ use pgrx::pg_sys;
 use crate::sql::job_lock::TableJobLockGuard;
 
 thread_local! {
-    /// Job locks taken by hydration, released when the statement (or transaction) ends.
-    static HELD_LOCKS: RefCell<Vec<TableJobLockGuard>> = const { RefCell::new(Vec::new()) };
+    /// Job locks taken by hydration, each with the statement (`QueryDesc` address) and
+    /// subtransaction that took it. Released at that statement's `ExecutorEnd`, when its
+    /// subtransaction aborts, or at transaction end -- never by another statement's end, so a
+    /// query a trigger or function runs inside the statement does not release its lock.
+    static HELD_LOCKS: RefCell<Vec<HeldLock>> = const { RefCell::new(Vec::new()) };
     /// `(QueryDesc address, table oid, covered)` for each `UPDATE`/`DELETE`/`MERGE` target
     /// hydration examined. `covered`: every cold-only row the statement's own condition matches
     /// was put into the heap before the scan (or there was none), so the post-statement write
@@ -132,6 +135,12 @@ fn forget_covered(query_desc: *mut pg_sys::QueryDesc) {
     });
 }
 
+struct HeldLock {
+    query_desc: usize,
+    subxact: pg_sys::SubTransactionId,
+    _lock: TableJobLockGuard,
+}
+
 static mut PREVIOUS: pg_sys::ExecutorStart_hook_type = None;
 
 pub(crate) fn register() {
@@ -142,11 +151,32 @@ pub(crate) fn register() {
     }
 }
 
-/// Releases the job locks hydration took (statement end, commit or abort).
+/// Releases every job lock hydration took (commit or abort).
 pub(crate) fn release_locks() {
     HELD_LOCKS.with(|locks| {
         if let Ok(mut locks) = locks.try_borrow_mut() {
             locks.clear();
+        }
+    });
+}
+
+/// Releases the job locks hydration took for one statement (its `ExecutorEnd`, or the start of a
+/// new statement at an address an earlier, failed one left behind).
+pub(crate) fn release_statement_locks(query_desc: *mut pg_sys::QueryDesc) {
+    let address = query_desc as usize;
+    HELD_LOCKS.with(|locks| {
+        if let Ok(mut locks) = locks.try_borrow_mut() {
+            locks.retain(|held| held.query_desc != address);
+        }
+    });
+}
+
+/// Releases the job locks taken in an aborted subtransaction or its children (which started
+/// after it, so have larger ids): their statements failed and never reach `ExecutorEnd`.
+pub(crate) fn release_subxact_locks(subxact: pg_sys::SubTransactionId) {
+    HELD_LOCKS.with(|locks| {
+        if let Ok(mut locks) = locks.try_borrow_mut() {
+            locks.retain(|held| held.subxact < subxact);
         }
     });
 }
@@ -163,6 +193,7 @@ unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, e
         }
         // A QueryDesc address can be reused after a statement that failed before ExecutorEnd.
         forget_covered(query_desc);
+        release_statement_locks(query_desc);
         if crate::guc::hydrate_on_write() {
             hydrate_before_scan(query_desc, eflags);
             hydrate_row_lock_target(query_desc, eflags);
@@ -208,7 +239,7 @@ unsafe fn hydrate_before_scan(query_desc: *mut pg_sys::QueryDesc, eflags: std::f
             pg_sys::CmdType::CMD_UPDATE | pg_sys::CmdType::CMD_DELETE | pg_sys::CmdType::CMD_MERGE
         ) {
             for target in top_level_targets(query_desc, planned) {
-                let outcome = hydrate_target(&target);
+                let outcome = hydrate_target(query_desc, &target);
                 hydrated_any |= outcome.inserted;
                 rechecked_any |= outcome.rechecked;
                 record_covered(query_desc, target.table_oid, outcome.covered);
@@ -223,7 +254,7 @@ unsafe fn hydrate_before_scan(query_desc: *mut pg_sys::QueryDesc, eflags: std::f
         // ... FROM d`), so this runs independently of the check above, not instead of it.
         if (*planned).hasModifyingCTE {
             for target in cte_targets(query_desc, planned) {
-                let outcome = hydrate_target(&target);
+                let outcome = hydrate_target(query_desc, &target);
                 hydrated_any |= outcome.inserted;
                 rechecked_any |= outcome.rechecked;
                 record_covered(query_desc, target.table_oid, outcome.covered);
@@ -330,7 +361,7 @@ unsafe fn hydrate_row_lock_target(query_desc: *mut pg_sys::QueryDesc, eflags: st
                     );
                     return;
                 };
-                let outcome = hydrate_target(&target);
+                let outcome = hydrate_target(query_desc, &target);
                 hydrated |= outcome.inserted;
                 rechecked |= outcome.rechecked;
             }
@@ -753,7 +784,7 @@ fn changed_after_snapshot(
     Ok(None)
 }
 
-fn hydrate_target(target: &HydrateTarget) -> HydrateOutcome {
+fn hydrate_target(query_desc: *mut pg_sys::QueryDesc, target: &HydrateTarget) -> HydrateOutcome {
     let table_oid = target.table_oid;
     let where_sql = &target.where_sql;
     let params = &target.params;
@@ -809,7 +840,11 @@ fn hydrate_target(target: &HydrateTarget) -> HydrateOutcome {
     if crate::guc::hydrate_take_job_lock() {
         let lock = TableJobLockGuard::lock_bounded(table_oid, crate::sql::job_lock::WRITE_LOCK_TIMEOUT)
             .unwrap_or_else(|error| pgrx::error!("koldstore: hydrate-on-write: {error}"));
-        HELD_LOCKS.with(|locks| locks.borrow_mut().push(lock));
+        // SAFETY: plain read of the backend's current subtransaction id.
+        let subxact = unsafe { pg_sys::GetCurrentSubTransactionId() };
+        HELD_LOCKS.with(|locks| {
+            locks.borrow_mut().push(HeldLock { query_desc: query_desc as usize, subxact, _lock: lock });
+        });
     }
 
     // Serialize per key, then look. A delete another transaction committed moments ago is not

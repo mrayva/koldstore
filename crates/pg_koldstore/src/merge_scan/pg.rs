@@ -605,6 +605,7 @@ unsafe extern "C-unwind" fn merge_scan_subxact_callback(
             reset_cold_samples_after_abort(Some(my_subid));
             crate::txn_writes::on_subxact_abort(my_subid);
             crate::hooks::upsert_hydrate::on_subxact_abort(my_subid);
+            crate::hooks::hydrate_on_write::release_subxact_locks(my_subid);
         }
         pg_sys::SubXactEvent::SUBXACT_EVENT_COMMIT_SUB => {
             SUBXACT_HOOK_STATE.with(|saved| {
