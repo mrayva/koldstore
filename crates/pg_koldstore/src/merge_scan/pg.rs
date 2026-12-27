@@ -342,6 +342,8 @@ struct KoldMergeScanState {
     /// The scan's volatile quals (`random() < 0.1`, ...), when it has any; `ps.qual` then holds
     /// only the others. See [`split_volatile_quals`].
     volatile_qual: *mut pg_sys::ExprState,
+    /// The salt of the scan's `TABLESAMPLE SYSTEM` clause, or 0 (see `tablesample::set_presampled`).
+    system_salt: i64,
 }
 
 /// Allocation-free exact-PK probe lifecycle.
@@ -371,7 +373,13 @@ impl KoldMergeScanState {
 impl ScanExecutionState {
     /// Stores the next row in `slot`: `Some(prefiltered)`, true when the row came from the native
     /// hot child and so has passed every qual already; `None` at the end.
-    unsafe fn store_next_row(&mut self, slot: *mut pg_sys::TupleTableSlot) -> Result<Option<bool>, String> {
+    /// Stores the next row in `slot`. Returns, for a row, whether the native hot child already
+    /// applied the scan's quals to it, and whether it came from a cold read limited to sampled row
+    /// groups (`TABLESAMPLE SYSTEM`).
+    unsafe fn store_next_row(
+        &mut self,
+        slot: *mut pg_sys::TupleTableSlot,
+    ) -> Result<Option<(bool, bool)>, String> {
         let Self {
             mode,
             cold_profile,
@@ -392,7 +400,7 @@ impl ScanExecutionState {
                 };
                 *next += 1;
                 store_materialized_row(slot, row, slot_indexes, *tuple_width);
-                Ok(Some(false))
+                Ok(Some((false, false)))
             }
             ScanEmitMode::Stream {
                 stream,
@@ -416,7 +424,7 @@ impl ScanExecutionState {
                     return Ok(None);
                 };
                 store_materialized_row(slot, &row, slot_indexes, *tuple_width);
-                Ok(Some(stream.last_row_prefiltered()))
+                Ok(Some((stream.last_row_prefiltered(), stream.last_row_presampled())))
             }
         }
     }
@@ -1252,6 +1260,8 @@ unsafe extern "C-unwind" fn begin_custom_scan(
     }
     split_volatile_quals(node);
     tablesample::reset_execution_seed((*(*node).ss.ps.plan).qual);
+    (*KoldMergeScanState::from_custom(node)).system_salt =
+        tablesample::system_sample((*(*node).ss.ps.plan).qual).map_or(0, |sample| sample.salt);
     // PostgreSQL attaches PlanState.instrument only after BeginCustomScan
     // returns. EState already carries the same native instrumentation request.
     let instrumentation = estate.as_ref().map_or(0, |estate| estate.es_instrument);
@@ -1544,6 +1554,7 @@ unsafe fn initialize_fallback_scan(
         pk_range: &pk_range,
         pk_point_lookup,
         knn: unsafe { custom_private_knn((*node).ss.ps.plan) },
+        row_group_sample: unsafe { tablesample::system_sample(qual).and_then(|sample| sample.row_groups) },
     };
     let source_execution = if profiler.is_enabled() {
         unsafe { execute::execute_scan_sources(source_inputs, &mut profiler) }
@@ -1714,14 +1725,18 @@ unsafe extern "C-unwind" fn next_scan_tuple(
 
         // Resolved outside every borrow so `pgrx::error!` (ereport / unwind) never longjmps while
         // one is held.
-        let prefiltered = match outcome {
-            Some(Ok(Some(prefiltered))) => prefiltered,
+        let (prefiltered, presampled) = match outcome {
+            Some(Ok(Some(flags))) => flags,
             Some(Ok(None)) | None => return std::ptr::null_mut(),
             Some(Err(error)) => {
                 pgrx::error!("{CUSTOM_PATH_NAME} stream failed: {error}")
             }
         };
         let slot = stamp_table_oid(node, slot);
+        let system_salt = (*KoldMergeScanState::from_custom(node)).system_salt;
+        if system_salt != 0 {
+            tablesample::set_presampled(system_salt, presampled);
+        }
         // Volatile quals are checked here, once per row, and not by `ExecScan`: a row from the
         // native hot child has passed them there already (see `split_volatile_quals`).
         if !volatile_qual.is_null() && !prefiltered && !passes_qual(node, volatile_qual, slot) {
@@ -2143,6 +2158,11 @@ unsafe fn stamp_table_oid(
     let relation = (*node).ss.ss_currentRelation;
     if !relation.is_null() {
         (*slot).tts_tableOid = (*relation).rd_id;
+    }
+    // A row from the hot child is sampled by the filter (`next_scan_tuple` sets its own rows' flag).
+    let system_salt = (*KoldMergeScanState::from_custom(node)).system_salt;
+    if system_salt != 0 {
+        tablesample::set_presampled(system_salt, false);
     }
     slot
 }

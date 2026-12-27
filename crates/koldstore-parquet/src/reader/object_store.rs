@@ -276,6 +276,11 @@ pub async fn read_clean_cold_rows_from_object_store_async(
         pruning_applied = true;
     }
 
+    if let Some(sample) = &options.row_group_sample {
+        selected_row_groups = sample.retain(&selected_row_groups);
+        pruning_applied = true;
+    }
+
     if pruning_applied {
         if selected_row_groups.is_empty() {
             if !collect_profile {

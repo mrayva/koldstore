@@ -40,7 +40,7 @@ pub use reader::{
     clean_cold_row_to_common, read_clean_cold_rows_from_object_store,
     read_clean_cold_rows_from_object_store_async, read_clean_cold_rows_from_object_store_with_size,
     read_clean_cold_rows_from_object_store_with_stats, read_clean_cold_rows_with_options,
-    BloomPruneMode, CleanColdRow, ColumnRange, PageIndexPruneMode, ParquetProfileMode, ParquetReadOptions,
+    BloomPruneMode, CleanColdRow, ColumnRange, PageIndexPruneMode, ParquetProfileMode, ParquetReadOptions, RowGroupSample,
     ParquetReadProfile, ParquetReadRequest,
 };
 pub use schema::{build_clean_arrow_schema, ColdMetadataColumn, PgColumn};

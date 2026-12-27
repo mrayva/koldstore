@@ -12,9 +12,13 @@
 //! cold versions, so a sampled-out hot row can never let a stale cold version through. Each row is
 //! kept with probability `percent / 100`, decided by a hash of its key: `REPEATABLE (seed)` gives
 //! the same sample on every run, also after rows move from the heap to cold storage. Without
-//! `REPEATABLE`, each execution draws its own seed (see [`reset_execution_seed`]). `SYSTEM`, which
-//! PostgreSQL samples by heap page, is sampled row by row here too: it returns a sample of the
-//! same expected size, but reads every row.
+//! `REPEATABLE`, each execution draws its own seed (see [`reset_execution_seed`]).
+//!
+//! `SYSTEM`, which PostgreSQL samples by heap page, samples cold data by Parquet row group where
+//! that is safe: when every key has a single cold version (see `ColdRowStream::enable_row_group_sample`),
+//! a streamed cold read opens only `percent` per cent of each segment's row groups and returns all
+//! their rows, which `koldstore.tablesample_keep_system` then lets through (see [`set_presampled`]).
+//! Hot rows, and cold rows where some key has several versions, are sampled row by row as above.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,11 +30,15 @@ use super::pg_list::{list_len, list_nth_ptr, make_pg_string};
 
 const KEEP_FUNCTION: &str = "tablesample_keep";
 const SEED_FUNCTION: &str = "tablesample_seed";
+const SYSTEM_KEEP_FUNCTION: &str = "tablesample_keep_system";
 
 thread_local! {
     /// The seed of the current execution of each sampled scan without `REPEATABLE`, by the
     /// random salt its plan carries.
     static EXECUTION_SEEDS: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
+    /// For each `SYSTEM` scan, by its salt: whether the row it last returned came from a cold read
+    /// limited to sampled row groups, and so is already in the sample.
+    static PRESAMPLED: RefCell<HashMap<i64, bool>> = RefCell::new(HashMap::new());
 }
 
 /// Whether `rte` samples with a method this module supports.
@@ -108,7 +116,116 @@ pub(super) unsafe fn sample_clause(
         hash = function_call(hash_proc, pg_sys::INT8OID, &[column.cast(), hash], collation);
     }
     let percent = pg_sys::copyObjectImpl(list_nth_ptr((*clause).args, 0)).cast::<pg_sys::Expr>();
+    if (*clause).tsmhandler.to_u32() == pg_sys::F_SYSTEM {
+        let keep_system =
+            function_oid(SYSTEM_KEEP_FUNCTION, &[pg_sys::INT8OID, pg_sys::FLOAT4OID, pg_sys::INT8OID])?;
+        let salt = int8_const(random_i64());
+        return Ok(function_call(keep_system, pg_sys::BOOLOID, &[hash, percent, salt], pg_sys::InvalidOid));
+    }
     Ok(function_call(keep, pg_sys::BOOLOID, &[hash, percent], pg_sys::InvalidOid))
+}
+
+/// A `SYSTEM` sampling clause found in a scan's filter: the salt its rows are flagged by, and the
+/// row-group sample for its cold reads when the percentage and seed are known when the scan
+/// starts (a constant percentage; a constant `REPEATABLE` value or none).
+pub(super) struct SystemSample {
+    pub(super) salt: i64,
+    pub(super) row_groups: Option<koldstore_parquet::RowGroupSample>,
+}
+
+/// Finds the `SYSTEM` sampling clause in `qual` (after [`reset_execution_seed`] ran for it).
+pub(super) unsafe fn system_sample(qual: *mut pg_sys::List) -> Option<SystemSample> {
+    let keep_system =
+        function_oid(SYSTEM_KEEP_FUNCTION, &[pg_sys::INT8OID, pg_sys::FLOAT4OID, pg_sys::INT8OID]).ok()?;
+    let seed_function = function_oid(SEED_FUNCTION, &[pg_sys::INT8OID]).ok()?;
+    for index in 0..list_len(qual) {
+        let node = list_nth_ptr(qual, index).cast::<pg_sys::Node>();
+        let Some(arguments) = function_arguments(node, keep_system, 3) else {
+            continue;
+        };
+        let salt = int8_constant(arguments[2])?;
+        let fraction = float4_constant(arguments[1])
+            .filter(|percent| (0.0..=100.0).contains(percent))
+            .map(|percent| f64::from(percent) / 100.0);
+        let seed = chain_seed(arguments[0], seed_function);
+        let row_groups = fraction
+            .zip(seed)
+            .map(|(fraction, seed)| koldstore_parquet::RowGroupSample::new(seed, fraction));
+        return Some(SystemSample { salt, row_groups });
+    }
+    None
+}
+
+/// The seed at the end of a key-hash chain (`hash_n(column_n, ... hash_1(column_1, seed))`).
+unsafe fn chain_seed(mut node: *mut pg_sys::Node, seed_function: pg_sys::Oid) -> Option<u64> {
+    for _ in 0..64 {
+        if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_FuncExpr {
+            return None;
+        }
+        let call = node.cast::<pg_sys::FuncExpr>();
+        let arguments = (0..list_len((*call).args))
+            .map(|index| list_nth_ptr((*call).args, index).cast::<pg_sys::Node>())
+            .collect::<Vec<_>>();
+        if (*call).funcid == seed_function {
+            let salt = int8_constant(*arguments.first()?)?;
+            return Some(tablesample_seed(salt) as u64);
+        }
+        if (*call).funcid.to_u32() == pg_sys::F_HASHFLOAT8EXTENDED {
+            let repeatable = *arguments.first()?;
+            if repeatable.is_null() || (*repeatable).type_ != pg_sys::NodeTag::T_Const {
+                return None;
+            }
+            let constant = repeatable.cast::<pg_sys::Const>();
+            if (*constant).constisnull {
+                return None;
+            }
+            return Some(((*constant).constvalue.value() as u64) ^ 0x5157_4d50_4c45_u64);
+        }
+        node = *arguments.get(1)?;
+    }
+    None
+}
+
+unsafe fn function_arguments(
+    node: *mut pg_sys::Node,
+    function: pg_sys::Oid,
+    count: i32,
+) -> Option<Vec<*mut pg_sys::Node>> {
+    if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_FuncExpr {
+        return None;
+    }
+    let call = node.cast::<pg_sys::FuncExpr>();
+    if (*call).funcid != function || list_len((*call).args) != count {
+        return None;
+    }
+    Some((0..count).map(|index| list_nth_ptr((*call).args, index).cast()).collect())
+}
+
+unsafe fn int8_constant(node: *mut pg_sys::Node) -> Option<i64> {
+    if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_Const {
+        return None;
+    }
+    let constant = node.cast::<pg_sys::Const>();
+    ((*constant).consttype == pg_sys::INT8OID && !(*constant).constisnull)
+        .then(|| (*constant).constvalue.value() as i64)
+}
+
+unsafe fn float4_constant(node: *mut pg_sys::Node) -> Option<f32> {
+    if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_Const {
+        return None;
+    }
+    let constant = node.cast::<pg_sys::Const>();
+    ((*constant).consttype == pg_sys::FLOAT4OID && !(*constant).constisnull)
+        .then(|| f32::from_bits((*constant).constvalue.value() as u32))
+}
+
+/// Records, for the `SYSTEM` scan with `salt`, whether the row it is about to return came from a
+/// cold read limited to sampled row groups. Called for every row, just before `ExecScan` checks
+/// the scan's filter.
+pub(super) fn set_presampled(salt: i64, presampled: bool) {
+    PRESAMPLED.with(|flags| {
+        flags.borrow_mut().insert(salt, presampled);
+    });
 }
 
 /// Draws a fresh seed for each sampling clause without `REPEATABLE` in `qual`: called when a scan
@@ -237,6 +354,35 @@ fn tablesample_keep(key_hash: Option<i64>, percent: Option<f32>) -> bool {
         unreachable!()
     };
     sample_position(key_hash as u64) < f64::from(percent) / 100.0
+}
+
+/// `SYSTEM`'s clause: a row a sampled cold read returned is in the sample already (see
+/// [`set_presampled`]); any other row is decided like [`tablesample_keep`]'s.
+#[pgrx::pg_extern(stable, parallel_safe, schema = "koldstore", name = "tablesample_keep_system")]
+fn tablesample_keep_system(key_hash: Option<i64>, percent: Option<f32>, salt: i64) -> bool {
+    let presampled = PRESAMPLED.with(|flags| flags.borrow().get(&salt).copied().unwrap_or(false));
+    if presampled {
+        // Still check the arguments, so an invalid one fails whatever rows come first.
+        validate_percent(percent);
+        return true;
+    }
+    tablesample_keep(key_hash, percent)
+}
+
+fn validate_percent(percent: Option<f32>) {
+    match percent {
+        None => pgrx::ereport!(
+            pgrx::PgLogLevel::ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_INVALID_TABLESAMPLE_ARGUMENT,
+            "TABLESAMPLE parameter cannot be null"
+        ),
+        Some(percent) if percent.is_nan() || !(0.0..=100.0).contains(&percent) => pgrx::ereport!(
+            pgrx::PgLogLevel::ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_INVALID_TABLESAMPLE_ARGUMENT,
+            "sample percentage must be between 0 and 100"
+        ),
+        Some(_) => {}
+    }
 }
 
 /// The seed for the current execution of the sampled scan whose plan carries `salt`.

@@ -1423,6 +1423,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.set_table_leader(table_name regclass, enabled boolean)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$set_table_leader_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function tablesample_keep_system(key_hash bigint, percent real, salt bigint) returns boolean [tablesample_keep_system_wrapper]": {
+            "add": "koldstore.tablesample_keep_system(key_hash bigint, percent real, salt bigint)",
+            "name": "tablesample_keep_system",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.tablesample_keep_system(key_hash bigint, percent real, salt bigint)\n RETURNS boolean\n LANGUAGE c\n STABLE PARALLEL SAFE\nAS '$libdir/koldstore', $function$tablesample_keep_system_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function _cold_insert_guard_check(table_oid oid, \"row\" jsonb, table_name text) returns void [cold_insert_guard_check_pg_wrapper]": {
             "add": "koldstore._cold_insert_guard_check(table_oid oid, \"row\" jsonb, table_name text)",
             "name": "_cold_insert_guard_check",

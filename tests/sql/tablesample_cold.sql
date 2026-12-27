@@ -1,6 +1,7 @@
 -- TABLESAMPLE BERNOULLI / SYSTEM over hot + cold data (since 2026-12-27; refused before when cold
 -- data could contribute). The merge scan keeps each row with probability percent / 100, decided by
--- a hash of its primary key and the seed, after hot rows have hidden their cold versions.
+-- a hash of its primary key and the seed, after hot rows have hidden their cold versions. SYSTEM
+-- reads only a sample of the cold row groups where no key has two cold versions (see the end).
 
 \set VERBOSITY terse
 \set ON_ERROR_STOP off
@@ -33,14 +34,11 @@ SELECT count(*) BETWEEN 500 AND 700 AS about_30_percent,
        count(*) FILTER (WHERE v = 'hot') BETWEEN 80 AND 160 AS hot_rows_sampled_too
 FROM s1;
 
--- REPEATABLE returns the same sample on every run, and SYSTEM samples like BERNOULLI.
+-- REPEATABLE returns the same sample on every run.
 SELECT count(*) AS repeatable_differences FROM (
   (SELECT id FROM s1 EXCEPT SELECT id FROM sqlreg.ts TABLESAMPLE BERNOULLI (30) REPEATABLE (7))
   UNION ALL
   (SELECT id FROM sqlreg.ts TABLESAMPLE BERNOULLI (30) REPEATABLE (7) EXCEPT SELECT id FROM s1)
-) d;
-SELECT count(*) AS system_matches_bernoulli FROM (
-  SELECT id FROM s1 EXCEPT SELECT id FROM sqlreg.ts TABLESAMPLE SYSTEM (30) REPEATABLE (7)
 ) d;
 -- Another seed draws another sample.
 SELECT count(*) > 0 AS other_seed_differs FROM (
@@ -52,6 +50,13 @@ SELECT count(*) AS differences_after_flush FROM (
   (SELECT id FROM s1 EXCEPT SELECT id FROM sqlreg.ts TABLESAMPLE BERNOULLI (30) REPEATABLE (7))
   UNION ALL
   (SELECT id FROM sqlreg.ts TABLESAMPLE BERNOULLI (30) REPEATABLE (7) EXCEPT SELECT id FROM s1)
+) d;
+-- The flushed hot versions are a second cold version of their keys, so SYSTEM now samples row by
+-- row, like BERNOULLI.
+SELECT count(*) AS system_matches_bernoulli FROM (
+  (SELECT id FROM s1 EXCEPT SELECT id FROM sqlreg.ts TABLESAMPLE SYSTEM (30) REPEATABLE (7))
+  UNION ALL
+  (SELECT id FROM sqlreg.ts TABLESAMPLE SYSTEM (30) REPEATABLE (7) EXCEPT SELECT id FROM s1)
 ) d;
 
 -- Without REPEATABLE each run, and each execution of a prepared statement, samples anew.
@@ -138,3 +143,99 @@ SELECT count(*) FROM sqlreg.ts TABLESAMPLE BERNOULLI (10) REPEATABLE (NULL);
 -- Other sample methods still refuse while cold data can contribute.
 CREATE EXTENSION IF NOT EXISTS tsm_system_rows;
 SELECT count(*) FROM sqlreg.ts TABLESAMPLE SYSTEM_ROWS (10);
+
+-- SYSTEM by row group (since 2026-12-27): 20000 rows in 4 segments of 80 row groups of 250 rows, no
+-- key in two segments. A sampled scan reads only the chosen row groups' cold rows, all of them;
+-- hot rows are still sampled one by one, and still hide their cold versions.
+CREATE TABLE sqlreg.tss (id int PRIMARY KEY, v text NOT NULL);
+INSERT INTO sqlreg.tss SELECT g, 'cold' FROM generate_series(1, 20000) g;
+SELECT koldstore.manage_table(
+  table_name => 'sqlreg.tss'::regclass, storage => 'sqlreg_fs', hot_row_limit => 1, min_flush_rows => 1,
+  max_rows_per_file => 5000, parquet_row_group_size => 250, migration_order_by => 'id', auto_flush => false
+) IS NOT NULL AS tss_managed;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS tss_caught_up;
+SELECT sqlreg.flush_table('sqlreg.tss'::regclass) IS NOT NULL AS tss_flushed;
+SET koldstore.hydrate_on_write = on;
+UPDATE sqlreg.tss SET v = 'hot' WHERE id % 20 = 0;
+DELETE FROM sqlreg.tss WHERE id % 40 = 1;
+RESET koldstore.hydrate_on_write;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS tss_caught_up_again;
+SELECT count(*) AS tss_live, count(*) FILTER (WHERE v = 'hot') AS tss_hot FROM sqlreg.tss;
+SELECT count(*) AS tss_system_100 FROM sqlreg.tss TABLESAMPLE SYSTEM (100);
+SELECT count(*) AS tss_system_0 FROM sqlreg.tss TABLESAMPLE SYSTEM (0);
+
+-- Row group g holds ids 250 g + 1 .. 250 g + 250; its cold rows are the 250 less 12 or 13 updated
+-- (now hot) and 6 or 7 deleted keys. A sampled group returns all of them, any other group none.
+\o /dev/null
+CREATE TEMP TABLE ss1 AS SELECT id, v FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3);
+CREATE TEMP TABLE groups AS
+  SELECT g, count(*) FILTER (WHERE id % 20 <> 0 AND id % 40 <> 1) AS live_cold
+  FROM generate_series(1, 20000) id, LATERAL (SELECT (id - 1) / 250 AS g) x GROUP BY g;
+\o
+SELECT count(*) BETWEEN 8 AND 35 AS about_25_percent_of_groups,
+       count(*) FILTER (WHERE got <> live_cold) AS partial_groups
+FROM (
+  SELECT g, live_cold, (SELECT count(*) FROM ss1 WHERE v = 'cold' AND (id - 1) / 250 = g) AS got
+  FROM groups
+) x WHERE got > 0;
+SELECT count(*) = count(DISTINCT id) AS keys_unique,
+       count(*) FILTER (WHERE v <> CASE WHEN id % 20 = 0 THEN 'hot' ELSE 'cold' END) AS stale_versions,
+       count(*) FILTER (WHERE id % 40 = 1) AS deleted_rows,
+       count(*) FILTER (WHERE v = 'hot') BETWEEN 150 AND 350 AS hot_rows_sampled_by_row
+FROM ss1;
+SELECT count(*) AS system_repeatable_differences FROM (
+  (SELECT id FROM ss1 EXCEPT SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3))
+  UNION ALL
+  (SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3) EXCEPT SELECT id FROM ss1)
+) d;
+-- A WHERE clause applies to the sampled rows; ordered reads sample alike.
+SELECT count(*) AS where_differences FROM (
+  (SELECT id FROM ss1 WHERE id <= 5000 EXCEPT SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3) WHERE id <= 5000)
+  UNION ALL
+  (SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3) WHERE id <= 5000 EXCEPT SELECT id FROM ss1 WHERE id <= 5000)
+) d;
+SELECT array_agg(id ORDER BY id) = (SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM ss1 ORDER BY id LIMIT 100) f)
+  AS ordered_matches
+FROM (SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3) ORDER BY id LIMIT 100) o;
+
+-- The scan reads only the sampled row groups.
+CREATE FUNCTION sqlreg.ts_row_groups(query text) RETURNS TABLE (read bigint, total bigint) LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+  read := 0; total := 0;
+  FOR line IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ' || query LOOP
+    IF line ~ 'Row Groups Read:' THEN read := read + substring(line from '(\d+)\s*$')::bigint; END IF;
+    IF line ~ 'Row Groups Total:' THEN total := total + substring(line from '(\d+)\s*$')::bigint; END IF;
+  END LOOP;
+  RETURN NEXT;
+END $$;
+SELECT total AS row_groups_total, read BETWEEN 8 AND 35 AS reads_about_a_quarter
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3)');
+SELECT read = total AS bernoulli_reads_all
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE BERNOULLI (25) REPEATABLE (3)');
+-- A percentage known only when the scan runs is sampled row by row (like BERNOULLI).
+SELECT read = total AS parameter_reads_all
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM ((SELECT 25::real)) REPEATABLE (3)');
+SELECT count(*) AS parameter_matches_bernoulli FROM (
+  (SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM ((SELECT 25::real)) REPEATABLE (3)
+   EXCEPT SELECT id FROM sqlreg.tss TABLESAMPLE BERNOULLI (25) REPEATABLE (3))
+  UNION ALL
+  (SELECT id FROM sqlreg.tss TABLESAMPLE BERNOULLI (25) REPEATABLE (3)
+   EXCEPT SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM ((SELECT 25::real)) REPEATABLE (3))
+) d;
+-- Without REPEATABLE each run picks its own row groups.
+\o /dev/null
+CREATE TEMP TABLE sr1 AS SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (50);
+CREATE TEMP TABLE sr2 AS SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (50);
+\o
+SELECT count(*) > 0 AS system_runs_differ FROM (SELECT id FROM sr1 EXCEPT SELECT id FROM sr2) d;
+
+-- Once the hot versions are flushed, their keys have two cold versions: SYSTEM samples every row
+-- group row by row again, and the stale versions stay hidden.
+SELECT sqlreg.flush_table('sqlreg.tss'::regclass) IS NOT NULL AS tss_hot_flushed;
+SELECT read = total AS overlapping_reads_all
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3)');
+SELECT count(*) = count(DISTINCT id) AS keys_unique_after_flush,
+       count(*) FILTER (WHERE v <> CASE WHEN id % 20 = 0 THEN 'hot' ELSE 'cold' END) AS stale_after_flush,
+       count(*) BETWEEN 3800 AND 5600 AS about_25_percent_after_flush
+FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3);

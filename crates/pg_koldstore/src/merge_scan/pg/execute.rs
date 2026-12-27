@@ -52,6 +52,8 @@ pub(super) struct ScanSourceInputs<'a> {
     pub(super) pk_range: &'a [HotRangeFilter],
     pub(super) pk_point_lookup: bool,
     pub(super) knn: Option<super::knn::KnnHint>,
+    /// `TABLESAMPLE SYSTEM`'s row-group sample for streamed cold reads (see `tablesample`).
+    pub(super) row_group_sample: Option<koldstore_parquet::RowGroupSample>,
 }
 
 /// Source execution result stored in the Custom Scan's backend-local state.
@@ -88,6 +90,8 @@ pub(super) struct MergeRowStream {
     /// Whether the row last returned by [`Self::next_materialized`] came from the native hot child,
     /// which has already applied every qual of the scan, the volatile ones included.
     last_row_prefiltered: bool,
+    /// Whether the row last returned is a cold one.
+    last_row_cold: bool,
 }
 
 #[derive(Debug)]
@@ -207,6 +211,7 @@ impl MergeRowStream {
             replay_hot: false,
             ordered,
             last_row_prefiltered: false,
+            last_row_cold: false,
         }
     }
 
@@ -232,6 +237,7 @@ impl MergeRowStream {
                     return match queue.pop_front() {
                         Some(row) => {
                             self.last_row_prefiltered = native_hot && row.source == RowSource::Hot;
+                            self.last_row_cold = row.source == RowSource::Cold;
                             materialize_owned_row(row, projection, memory, execution.as_deref_mut())
                                 .map(Some)
                         }
@@ -242,6 +248,7 @@ impl MergeRowStream {
 
             if let Some(row) = self.hot_winners.pop_front() {
                 self.last_row_prefiltered = native_hot;
+                self.last_row_cold = false;
                 return materialize_owned_row(row, projection, memory, execution.as_deref_mut())
                     .map(Some);
             }
@@ -280,6 +287,7 @@ impl MergeRowStream {
 
             if let Some(row) = self.cold_winners.pop_front() {
                 self.last_row_prefiltered = false;
+                self.last_row_cold = true;
                 return materialize_owned_row(row, projection, memory, execution.as_deref_mut())
                     .map(Some);
             }
@@ -332,6 +340,12 @@ impl MergeRowStream {
     /// Whether the row last returned came from the native hot child (see `last_row_prefiltered`).
     pub(super) fn last_row_prefiltered(&self) -> bool {
         self.last_row_prefiltered
+    }
+
+    /// Whether the row last returned came from a cold read limited to a sample of row groups
+    /// (`TABLESAMPLE SYSTEM`), and so is already part of the sample.
+    pub(super) fn last_row_presampled(&self) -> bool {
+        self.last_row_cold && self.cold.row_group_sampled()
     }
 
     /// True when the next SortedBuffer emit is a cold row still missing body columns.
@@ -986,11 +1000,16 @@ fn prepare_cold_point_stream<P: ScanProfileSink>(
 }
 
 fn prepare_merged_stream<P: ScanProfileSink>(
-    cold_stream: ColdRowStream,
+    mut cold_stream: ColdRowStream,
     cold_profile: &mut ColdReadProfile,
     inputs: &ScanSourceInputs<'_>,
     profiler: &mut P,
 ) -> (ScanEmitMode, EmitPath, usize) {
+    // Every streamed route below reports which rows are cold, so the sample's filter can tell the
+    // rows a sampled read already chose (see `MergeRowStream::last_row_presampled`).
+    if let Some(sample) = inputs.row_group_sample {
+        cold_stream.enable_row_group_sample(sample);
+    }
     let plan = unsafe { (*inputs.node).ss.ps.plan };
     let strategy_tag = unsafe { custom_private_strategy_tag(plan) };
     if strategy_tag == STRATEGY_TAG_ORDERED_PROGRESSIVE {

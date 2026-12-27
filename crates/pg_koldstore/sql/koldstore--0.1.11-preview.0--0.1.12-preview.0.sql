@@ -465,6 +465,15 @@ STABLE STRICT PARALLEL SAFE
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'tablesample_seed_wrapper';
 
+CREATE FUNCTION koldstore."tablesample_keep_system"(
+	"key_hash" bigint,
+	"percent" real,
+	"salt" bigint
+) RETURNS bool
+STABLE PARALLEL SAFE
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'tablesample_keep_system_wrapper';
+
 CREATE FUNCTION koldstore."reap_compacted_segments"(
 	"table_name" regclass,
 	"grace_seconds" INT DEFAULT 600

@@ -19,7 +19,7 @@ pub use object_store::{
     read_clean_cold_rows_from_object_store_with_stats,
 };
 pub use options::{
-    BloomPruneMode, ColumnRange, PageIndexPruneMode, ParquetProfileMode, ParquetReadOptions, ParquetReadProfile,
+    BloomPruneMode, ColumnRange, PageIndexPruneMode, ParquetProfileMode, ParquetReadOptions, ParquetReadProfile, RowGroupSample,
     PkValues, SeqRange,
 };
 pub use types::{CleanColdRow, ParquetReadRequest};

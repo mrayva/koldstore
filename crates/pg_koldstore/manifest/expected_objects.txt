@@ -228,6 +228,7 @@ function sync_sql_objects(dry_run boolean DEFAULT true, drop_unexpected boolean 
 function sync_table_metadata(table_name regclass, metadata jsonb) returns jsonb security definer [sync_table_metadata_pg_wrapper]
 function table_status(table_name regclass) returns jsonb security definer [table_status_pg_wrapper]
 function tablesample_keep(key_hash bigint, percent real) returns boolean [tablesample_keep_wrapper]
+function tablesample_keep_system(key_hash bigint, percent real, salt bigint) returns boolean [tablesample_keep_system_wrapper]
 function tablesample_seed(salt bigint) returns bigint [tablesample_seed_wrapper]
 function unmanage_table(table_name regclass, rehydrate boolean DEFAULT NULL::boolean, drop_cold boolean DEFAULT NULL::boolean) returns bigint security definer [unmanage_table_pg_wrapper]
 function unregister_backup(name text) returns boolean security definer [unregister_backup_pg_wrapper]

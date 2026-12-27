@@ -163,11 +163,19 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   after hot rows have hidden their older cold versions. So a sample holds current rows only,
   and `REPEATABLE (seed)` returns the same rows on every run, also after rows move from the
   heap to cold storage; without it each execution samples anew. Two differences from a plain
-  table: `SYSTEM` samples row by row like `BERNOULLI` (the same expected size, but every row
-  is read, so it saves no I/O), and the same `REPEATABLE` seed selects different rows than on
-  a plain table. Other methods (`tsm_system_rows`, `tsm_system_time`) and a primary key type
-  without a hash function are refused while cold data can contribute. `EXPLAIN` shows the
-  sample as a `koldstore.tablesample_keep(...)` filter. `TRUNCATE` works (since
+  table: `SYSTEM` samples cold data by Parquet row group rather than by heap page, and the
+  same `REPEATABLE` seed selects different rows than on a plain table. Since 2026-12-27
+  `SYSTEM` reads only `percent` per cent of each cold segment's row groups, and returns every
+  current row in them, when no key has two cold versions (the active segments' key ranges do not
+  overlap, or there is one segment) and the percentage and seed are constants; otherwise, and
+  for hot rows always, it samples row by row like `BERNOULLI` (the same expected size, but every
+  row is read). Which row groups a seed picks depends on the segment files, so a `REPEATABLE`
+  `SYSTEM` sample changes when a flush or compaction rewrites them (a plain table's changes
+  when its pages do). `EXPLAIN ANALYZE` shows the row groups read and skipped. Other methods
+  (`tsm_system_rows`, `tsm_system_time`) and a primary key type without a hash function are
+  refused while cold data can contribute. `EXPLAIN` shows the sample as a
+  `koldstore.tablesample_keep(...)` filter (`koldstore.tablesample_keep_system(...)` for
+  `SYSTEM`). `TRUNCATE` works (since
   2026-12-17; refused before), including several tables at once, `RESTART IDENTITY`,
   a partitioned parent and `CASCADE`: in the same transaction the mirror is emptied
   and every cold segment is retired like a compacted one (the reaper deletes the
@@ -345,7 +353,7 @@ any row or object is changed.
 | `UPDATE` changing a scoped table's scope column | refused (SQLSTATE `0A000`); a key has one scope for life | `scope` |
 | `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | with `koldstore.hydrate_on_write`, supported like the first statement of a transaction, foreign-key actions on cold children included (since 2026-12-18; refused before, and still in a database without `koldstore.pending_cold_masks`); with it off, refused like any plain statement that matches cold rows | `same_txn_cold_dml`, `same_txn_reads`, `cold_dml_scan_guard`, e2e `dml::hydrate_concurrency`, `dml::fk_guard` |
 | `SELECT ... FOR UPDATE / SHARE` | refused when cold data can contribute | `unsupported_constructs` |
-| `TABLESAMPLE BERNOULLI` / `SYSTEM` | supported since 2026-12-27 (row by row, keyed by primary key; refused before); other methods refused when cold data can contribute | `tablesample_cold`, `unsupported_constructs` |
+| `TABLESAMPLE BERNOULLI` / `SYSTEM` | supported since 2026-12-27 (row by row, keyed by primary key; `SYSTEM` reads only sampled cold row groups where no key has two cold versions; refused before); other methods refused when cold data can contribute | `tablesample_cold`, `unsupported_constructs` |
 | `ctid`, `xmin`, `xmax`, `cmin`, `cmax` | refused when cold data can contribute (a cold row has none) | `unsupported_constructs`, `tableoid_reads` |
 | `tableoid` (in the select list, `WHERE`, `GROUP BY`, or `UPDATE`/`DELETE ... WHERE tableoid = ...` on a partitioned parent) | supported since 2026-12-18 (refused before, like the other system columns) | `tableoid_reads` |
 | `SERIALIZABLE` cold reads | refused by default; runs with a weaker guarantee if `koldstore.reject_serializable_cold_reads = off` | `unsupported_constructs` |

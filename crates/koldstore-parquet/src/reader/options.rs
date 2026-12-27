@@ -14,6 +14,9 @@ pub struct ParquetReadOptions {
     /// Bounds on columns the catalog keeps no statistics for: row groups whose footer statistics
     /// rule a bound out are skipped. Only pass these where skipping rows by the column is safe.
     pub column_ranges: Vec<ColumnRange>,
+    /// Keep only a pseudo-random share of the selected row groups (`TABLESAMPLE SYSTEM`). Only
+    /// pass this where skipping rows cannot let an older version of a key through.
+    pub row_group_sample: Option<RowGroupSample>,
     /// Stop after collecting this many decoded rows (`None` = read all selected).
     pub row_limit: Option<usize>,
     /// Outer wall-clock budget for one segment open/read (`None` = disabled).
@@ -102,6 +105,13 @@ impl ParquetReadOptions {
     #[must_use]
     pub fn with_column_range(mut self, range: ColumnRange) -> Self {
         self.column_ranges.push(range);
+        self
+    }
+
+    /// Keeps each selected row group with the probability `sample` gives (see [`RowGroupSample`]).
+    #[must_use]
+    pub fn with_row_group_sample(mut self, sample: RowGroupSample) -> Self {
+        self.row_group_sample = Some(sample);
         self
     }
 
@@ -336,5 +346,79 @@ mod tests {
         assert!(!ParquetProfileMode::Counts.collects_timing());
         assert!(ParquetProfileMode::CountsAndTiming.collects_counts());
         assert!(ParquetProfileMode::CountsAndTiming.collects_timing());
+    }
+}
+
+/// A sample of row groups: row group `i` is kept when `position(seed, i) < threshold`, a
+/// deterministic pseudo-random position in `[0, 2^53)`. The caller mixes the segment's identity
+/// into `seed`, so each segment draws its own row groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowGroupSample {
+    pub seed: u64,
+    /// `fraction * 2^53`, rounded down: an integer so the options stay `Eq`.
+    pub threshold: u64,
+}
+
+impl RowGroupSample {
+    /// A sample keeping `fraction` (clamped to `[0, 1]`) of the row groups.
+    #[must_use]
+    pub fn new(seed: u64, fraction: f64) -> Self {
+        let fraction = if fraction.is_nan() { 0.0 } else { fraction.clamp(0.0, 1.0) };
+        Self { seed, threshold: (fraction * (1_u64 << 53) as f64) as u64 }
+    }
+
+    /// The same sample for one segment: `identity` (its object path) mixed into the seed.
+    #[must_use]
+    pub fn for_segment(self, identity: &str) -> Self {
+        // FNV-1a over the identity, then mixed with the seed.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in identity.as_bytes() {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        Self { seed: mix64(self.seed ^ mix64(hash)), threshold: self.threshold }
+    }
+
+    /// Whether row group `index` is in the sample.
+    #[must_use]
+    pub fn keeps(&self, index: usize) -> bool {
+        (mix64(self.seed ^ mix64(index as u64 ^ 0x9e37_79b9_7f4a_7c15)) >> 11) < self.threshold
+    }
+
+    /// The selected row groups that are in the sample.
+    #[must_use]
+    pub fn retain(&self, selected: &[usize]) -> Vec<usize> {
+        selected.iter().copied().filter(|index| self.keeps(*index)).collect()
+    }
+}
+
+/// splitmix64's finalizer.
+fn mix64(value: u64) -> u64 {
+    let mut mixed = value;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
+#[cfg(test)]
+mod row_group_sample_tests {
+    use super::RowGroupSample;
+
+    #[test]
+    fn keeps_about_the_fraction_and_is_deterministic_per_segment() {
+        let sample = RowGroupSample::new(42, 0.1);
+        let all: Vec<usize> = (0..10_000).collect();
+        let a = sample.for_segment("t/seg-a.parquet").retain(&all);
+        assert!((850..1150).contains(&a.len()), "kept {}", a.len());
+        assert_eq!(a, sample.for_segment("t/seg-a.parquet").retain(&all));
+        let b = sample.for_segment("t/seg-b.parquet").retain(&all);
+        assert_ne!(a, b, "two segments draw different row groups");
+        assert_ne!(a, RowGroupSample::new(43, 0.1).for_segment("t/seg-a.parquet").retain(&all));
+        assert!(RowGroupSample::new(42, 0.0).retain(&all).is_empty());
+        assert_eq!(RowGroupSample::new(42, 1.0).retain(&all), all);
+        assert_eq!(RowGroupSample::new(42, f64::NAN).retain(&all), Vec::<usize>::new());
+        // A subset of a selection keeps the same members it would from the whole.
+        let even: Vec<usize> = all.iter().copied().filter(|index| index % 2 == 0).collect();
+        let kept_even = sample.for_segment("t/seg-a.parquet").retain(&even);
+        assert!(kept_even.iter().all(|index| a.contains(index)));
     }
 }

@@ -125,6 +125,9 @@ pub(super) struct ColdRowStream {
     pk_ranges_disjoint: bool,
     /// Inclusive range of the integer primary keys in the active segments (see [`cold_integer_key_range`]).
     integer_key_range: Option<(i64, i64)>,
+    /// `TABLESAMPLE SYSTEM`: read only a sample of each segment's row groups (see
+    /// [`Self::enable_row_group_sample`]).
+    row_group_sample: Option<koldstore_parquet::RowGroupSample>,
 }
 
 type ColdBatch = (Vec<ColdRow>, Vec<SegmentReadProfile>);
@@ -168,6 +171,7 @@ struct ColdSegmentReadRequest<'a> {
     current_schema_version: i32,
     pk_probe: Option<&'a (ColumnRef, Vec<String>)>,
     footer_ranges: &'a [FooterRange],
+    row_group_sample: Option<koldstore_parquet::RowGroupSample>,
     profile_mode: ProfileCollectionMode,
 }
 
@@ -191,6 +195,22 @@ impl ColdRowStream {
 
     pub(super) fn pk_ranges_disjoint(&self) -> bool {
         self.pk_ranges_disjoint
+    }
+
+    /// Whether only a sample of the row groups is read (see [`Self::enable_row_group_sample`]).
+    pub(super) fn row_group_sampled(&self) -> bool {
+        self.row_group_sample.is_some()
+    }
+
+    /// Reads only `sample`'s share of each segment's row groups, for `TABLESAMPLE SYSTEM`. Done
+    /// only when every key has a single cold version (see `pk_ranges_disjoint`): skipping the row
+    /// group with a key's newest version could otherwise let an older one through. Returns whether
+    /// the sample is in effect.
+    pub(super) fn enable_row_group_sample(&mut self, sample: koldstore_parquet::RowGroupSample) -> bool {
+        if self.pk_ranges_disjoint {
+            self.row_group_sample = Some(sample);
+        }
+        self.row_group_sample.is_some()
     }
 
     /// Inclusive range every cold key of this scan lies in, for a single integer primary key.
@@ -265,6 +285,7 @@ impl ColdRowStream {
             current_schema_version: self.schema_version,
             pk_probe: self.pk_probe.as_ref(),
             footer_ranges: &self.footer_ranges,
+            row_group_sample: self.row_group_sample,
             profile_mode,
         })?;
         Ok(Some((rows, profiles)))
@@ -308,6 +329,7 @@ impl ColdRowStream {
             current_schema_version: self.schema_version,
             pk_probe: self.pk_probe.as_ref(),
             footer_ranges: &self.footer_ranges,
+            row_group_sample: self.row_group_sample,
             profile_mode,
         })?;
         Ok(Some((rows, profiles)))
@@ -411,6 +433,7 @@ pub(super) fn prepare_cold_row_stream(
                 footer_ranges: planned.footer_ranges,
                 pk_ranges_disjoint: planned.pk_ranges_disjoint,
                 integer_key_range: planned.integer_key_range,
+                row_group_sample: None,
             }),
         ))
     })
@@ -2245,6 +2268,7 @@ pub(crate) fn read_clean_rows_of_segments(
             current_schema_version,
             pk_probe: None,
             footer_ranges: &[],
+            row_group_sample: None,
             profile_mode: ProfileCollectionMode::Disabled,
         },
         |row, _| Ok(row),
@@ -2266,6 +2290,7 @@ fn read_cold_segments_with<T>(
         current_schema_version,
         pk_probe,
         footer_ranges,
+        row_group_sample,
         profile_mode,
     } = request;
     // One ObjectStore client for all segments (filesystem or S3). Parquet reads
@@ -2359,6 +2384,9 @@ fn read_cold_segments_with<T>(
                     upper: range.upper.clone(),
                 });
             }
+        }
+        if let Some(sample) = row_group_sample {
+            options = options.with_row_group_sample(sample.for_segment(&hint.object_path));
         }
         if let Some((pk_column, values)) = pk_probe {
             let physical_pk = physical_name_for_segment(pk_column, hint, current_schema_version)?

@@ -54,11 +54,6 @@ SELECT 606
                       0
 (1 row)
 
- system_matches_bernoulli
---------------------------
-                        0
-(1 row)
-
  other_seed_differs
 --------------------
  t
@@ -72,6 +67,11 @@ SELECT 606
  differences_after_flush
 -------------------------
                        0
+(1 row)
+
+ system_matches_bernoulli
+--------------------------
+                        0
 (1 row)
 
  runs_differ
@@ -187,3 +187,110 @@ psql:<PATH>: ERROR:  TABLESAMPLE parameter cannot be null
 psql:<PATH>: ERROR:  TABLESAMPLE REPEATABLE parameter cannot be null
 CREATE EXTENSION
 psql:<PATH>: ERROR:  koldstore: TABLESAMPLE (sample methods other than BERNOULLI and SYSTEM) is not supported on managed table sqlreg.ts while it has cold data (upstream issue #125)
+CREATE TABLE
+INSERT 0 20000
+ tss_managed
+-------------
+ t
+(1 row)
+
+ tss_caught_up
+---------------
+ t
+(1 row)
+
+ tss_flushed
+-------------
+ t
+(1 row)
+
+SET
+UPDATE 1000
+DELETE 500
+RESET
+ tss_caught_up_again
+---------------------
+ t
+(1 row)
+
+ tss_live | tss_hot
+----------+---------
+    19500 |    1000
+(1 row)
+
+ tss_system_100
+----------------
+          19500
+(1 row)
+
+ tss_system_0
+--------------
+            0
+(1 row)
+
+ about_25_percent_of_groups | partial_groups
+----------------------------+----------------
+ t                          |              0
+(1 row)
+
+ keys_unique | stale_versions | deleted_rows | hot_rows_sampled_by_row
+-------------+----------------+--------------+-------------------------
+ t           |              0 |            0 | t
+(1 row)
+
+ system_repeatable_differences
+-------------------------------
+                             0
+(1 row)
+
+ where_differences
+-------------------
+                 0
+(1 row)
+
+ ordered_matches
+-----------------
+ t
+(1 row)
+
+CREATE FUNCTION
+ row_groups_total | reads_about_a_quarter
+------------------+-----------------------
+               80 | t
+(1 row)
+
+ bernoulli_reads_all
+---------------------
+ t
+(1 row)
+
+ parameter_reads_all
+---------------------
+ t
+(1 row)
+
+ parameter_matches_bernoulli
+-----------------------------
+                           0
+(1 row)
+
+ system_runs_differ
+--------------------
+ t
+(1 row)
+
+ tss_hot_flushed
+-----------------
+ t
+(1 row)
+
+ overlapping_reads_all
+-----------------------
+ t
+(1 row)
+
+ keys_unique_after_flush | stale_after_flush | about_25_percent_after_flush
+-------------------------+-------------------+------------------------------
+ t                       |                 0 | t
+(1 row)
+
