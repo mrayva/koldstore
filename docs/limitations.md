@@ -171,9 +171,18 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   for hot rows always, it samples row by row like `BERNOULLI` (the same expected size, but every
   row is read). Which row groups a seed picks depends on the segment files, so a `REPEATABLE`
   `SYSTEM` sample changes when a flush or compaction rewrites them (a plain table's changes
-  when its pages do). `EXPLAIN ANALYZE` shows the row groups read and skipped. Other methods
-  (`tsm_system_rows`, `tsm_system_time`) and a primary key type without a hash function are
-  refused while cold data can contribute. `EXPLAIN` shows the sample as a
+  when its pages do). `EXPLAIN ANALYZE` shows the row groups read and skipped.
+  `tsm_system_rows`' `SYSTEM_ROWS (n)` (since 2026-12-27; refused before) returns n rows taken
+  at random from the current hot and cold rows (all of them when there are fewer): the table is
+  read through a sub-query ordered by `random()` with `LIMIT n` (for a partitioned or
+  inheritance parent, n rows from each table, as PostgreSQL samples them, with
+  `row_number() OVER (PARTITION BY tableoid ...)`), so every row is read, unlike PostgreSQL's
+  block sampling. `tsm_system_time` and a primary key type without a hash function are refused
+  while cold data can contribute. `tableoid` of a table read through such a sub-query (also the
+  source of an `INSERT ... SELECT`, `UPDATE ... FROM` and the like) is the table's OID, or each
+  row's partition for a parent (before 2026-12-27 it read 0 in a `SYSTEM_ROWS` sample and
+  failed in the `WHERE` clause of an `INSERT ... SELECT`); one statement cannot use both a
+  parent's `tableoid` and a whole-row reference of it (refused). `EXPLAIN` shows the sample as a
   `koldstore.tablesample_keep(...)` filter (`koldstore.tablesample_keep_system(...)` for
   `SYSTEM`). `TRUNCATE` works (since
   2026-12-17; refused before), including several tables at once, `RESTART IDENTITY`,
@@ -353,7 +362,7 @@ any row or object is changed.
 | `UPDATE` changing a scoped table's scope column | refused (SQLSTATE `0A000`); a key has one scope for life | `scope` |
 | `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | with `koldstore.hydrate_on_write`, supported like the first statement of a transaction, foreign-key actions on cold children included (since 2026-12-18; refused before, and still in a database without `koldstore.pending_cold_masks`); with it off, refused like any plain statement that matches cold rows | `same_txn_cold_dml`, `same_txn_reads`, `cold_dml_scan_guard`, e2e `dml::hydrate_concurrency`, `dml::fk_guard` |
 | `SELECT ... FOR UPDATE / SHARE` | refused when cold data can contribute | `unsupported_constructs` |
-| `TABLESAMPLE BERNOULLI` / `SYSTEM` | supported since 2026-12-27 (row by row, keyed by primary key; `SYSTEM` reads only sampled cold row groups where no key has two cold versions; refused before); other methods refused when cold data can contribute | `tablesample_cold`, `unsupported_constructs` |
+| `TABLESAMPLE BERNOULLI` / `SYSTEM` | supported since 2026-12-27 (row by row, keyed by primary key; `SYSTEM` reads only sampled cold row groups where no key has two cold versions; refused before); `SYSTEM_ROWS` supported since 2026-12-27 (random `LIMIT n` sub-query, n per partition); `SYSTEM_TIME` refused when cold data can contribute | `tablesample_cold`, `unsupported_constructs` |
 | `ctid`, `xmin`, `xmax`, `cmin`, `cmax` | refused when cold data can contribute (a cold row has none) | `unsupported_constructs`, `tableoid_reads` |
 | `tableoid` (in the select list, `WHERE`, `GROUP BY`, or `UPDATE`/`DELETE ... WHERE tableoid = ...` on a partitioned parent) | supported since 2026-12-18 (refused before, like the other system columns) | `tableoid_reads` |
 | `SERIALIZABLE` cold reads | refused by default; runs with a weaker guarantee if `koldstore.reject_serializable_cold_reads = off` | `unsupported_constructs` |

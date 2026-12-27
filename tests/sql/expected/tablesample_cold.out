@@ -186,7 +186,7 @@ psql:<PATH>: ERROR:  sample percentage must be between 0 and 100
 psql:<PATH>: ERROR:  TABLESAMPLE parameter cannot be null
 psql:<PATH>: ERROR:  TABLESAMPLE REPEATABLE parameter cannot be null
 CREATE EXTENSION
-psql:<PATH>: ERROR:  koldstore: TABLESAMPLE (sample methods other than BERNOULLI and SYSTEM) is not supported on managed table sqlreg.ts while it has cold data (upstream issue #125)
+psql:<PATH>: ERROR:  koldstore: TABLESAMPLE (sample methods other than BERNOULLI, SYSTEM and SYSTEM_ROWS) is not supported on managed table sqlreg.ts while it has cold data (upstream issue #125)
 CREATE TABLE
 INSERT 0 20000
  tss_managed
@@ -294,3 +294,114 @@ CREATE FUNCTION
  t                       |                 0 | t
 (1 row)
 
+CREATE EXTENSION
+ rows_10 | distinct_10
+---------+-------------
+      10 |          10
+(1 row)
+
+ rows_0
+--------
+      0
+(1 row)
+
+ rows_more_than_the_table
+--------------------------
+                    19500
+(1 row)
+
+ rows_keys_unique | rows_stale | rows_deleted
+------------------+------------+--------------
+ t                |          0 |            0
+(1 row)
+
+ rows_then_filtered
+--------------------
+ t
+(1 row)
+
+ rows_runs_differ
+------------------
+ t
+(1 row)
+
+  partition   | rows_per_partition
+--------------+--------------------
+ sqlreg.tsp_1 |                 10
+ sqlreg.tsp_2 |                 10
+(2 rows)
+
+PREPARE
+ prepared_rows
+---------------
+            12
+(1 row)
+
+psql:<PATH>: ERROR:  sample size must not be negative
+DEALLOCATE
+TRUNCATE TABLE
+INSERT 0 7
+ rows_copied
+-------------
+           7
+(1 row)
+
+                               plan
+------------------------------------------------------------------
+ Subquery Scan on tss
+   Filter: (tss.v = 'hot'::text)
+   ->  Limit
+         ->  Sort
+               Sort Key: (random())
+                     ->  Custom Scan (KoldMergeScan) on tss tss_1
+                               Planned Access: Seq Scan
+                           ->  Seq Scan on tss tss_1
+(8 rows)
+
+                                   plan
+--------------------------------------------------------------------------
+ Subquery Scan on tsp
+   ->  WindowAgg
+         Run Condition: (row_number() OVER w1 <= '10'::bigint)
+         ->  Sort
+               Sort Key: tsp_1.tableoid, (random())
+                           ->  Custom Scan (KoldMergeScan) on tsp_1 tsp_2
+                                     Planned Access: Seq Scan
+                                 ->  Seq Scan on tsp_1 tsp_2
+                     ->  Seq Scan on tsp_2 tsp_3
+(9 rows)
+
+psql:<PATH>: ERROR:  sample size must not be negative
+psql:<PATH>: ERROR:  TABLESAMPLE parameter cannot be null
+psql:<PATH>: ERROR:  tablesample method system_rows does not support REPEATABLE at character 45
+ sampled_table | count
+---------------+-------
+ sqlreg.tss    |     3
+(1 row)
+
+ g | outer_joined
+---+--------------
+ 1 | sqlreg.tss
+ 2 |
+(2 rows)
+
+CREATE TABLE
+INSERT 0 2
+INSERT 0 2
+INSERT 0 2
+     src      |   ids
+--------------+---------
+ sqlreg.tsp_1 | {1,2,5}
+ sqlreg.tsp_2 | {1500}
+ sqlreg.tss   | {2,3}
+(3 rows)
+
+UPDATE 1
+     src      |   ids
+--------------+---------
+ sqlreg.tsp   | {1500}
+ sqlreg.tsp_1 | {1,2,5}
+ sqlreg.tss   | {2,3}
+(3 rows)
+
+psql:<PATH>: ERROR:  koldstore: a statement cannot use both tableoid and a whole-row reference of managed table sqlreg.tsp while it has cold data

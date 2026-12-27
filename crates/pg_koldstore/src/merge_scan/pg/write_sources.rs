@@ -54,6 +54,18 @@ unsafe fn visit_query(query: *mut pg_sys::Query, in_write: bool) {
         }
         let in_write = in_write || (*query).commandType != pg_sys::CmdType::CMD_SELECT;
         let count = list_len((*query).rtable);
+        // `TABLESAMPLE SYSTEM_ROWS (n)`, in any statement: a sub-query returning n rows of the
+        // merged table (see [`wrap_rows_sample`]).
+        for index in 0..count {
+            let rte = list_nth_ptr((*query).rtable, index).cast::<pg_sys::RangeTblEntry>();
+            if !rte.is_null()
+                && (*rte).rtekind == pg_sys::RTEKind::RTE_RELATION
+                && super::tablesample::is_system_rows((*rte).tablesample)
+                && reads_cold_data((*rte).relid, (*rte).inh, (*rte).rellockmode)
+            {
+                wrap_rows_sample(query, index + 1, rte);
+            }
+        }
         if in_write {
             for index in 0..count {
                 let rte = list_nth_ptr((*query).rtable, index).cast::<pg_sys::RangeTblEntry>();
@@ -156,10 +168,169 @@ unsafe fn reads_cold_data(relid: pg_sys::Oid, inh: bool, lockmode: i32) -> bool 
     }
 }
 
-/// Turns range-table entry `rti` (a plain table reference) of `query` into a security-barrier
-/// sub-query selecting every column of the same table, in attribute order.
-unsafe fn wrap_relation(query: *mut pg_sys::Query, rti: i32, rte: *mut pg_sys::RangeTblEntry) {
+/// Turns `rte`, a table sampled with `SYSTEM_ROWS (n)`, into a sub-query returning n of its rows
+/// (all of them when there are fewer), taken at random from the current hot and cold rows through
+/// the merge scan:
+///
+/// - a table: `(SELECT <every column> FROM table ORDER BY random() LIMIT n)`;
+/// - a partitioned or inheritance parent, which PostgreSQL samples table by table (n rows from
+///   each): `(SELECT <every column> FROM (SELECT <every column>, row_number() OVER (PARTITION BY
+///   tableoid ORDER BY random()) FROM parent) s WHERE row_number <= n)`.
+///
+/// The `WHERE` clause and joins of the query apply to the sampled rows, as for a plain table (a
+/// sub-query with `LIMIT` or a window function takes no conditions from outside).
+/// `tsm_system_rows` takes no `REPEATABLE`, so the order needs no seed.
+unsafe fn wrap_rows_sample(query: *mut pg_sys::Query, rti: i32, rte: *mut pg_sys::RangeTblEntry) {
     unsafe {
+        let Ok(limit) = super::tablesample::rows_limit((*rte).tablesample) else {
+            return;
+        };
+        let per_table = (*rte).inh && pg_sys::has_subclass((*rte).relid);
+        let (rte, _) = wrap_relation(query, rti, rte);
+        let inner = (*rte).subquery;
+        let inner_rte = list_nth_ptr((*inner).rtable, 0).cast::<pg_sys::RangeTblEntry>();
+        (*inner_rte).tablesample = std::ptr::null_mut();
+        let columns = list_len((*inner).targetList);
+
+        let random_order = sort_clause(2, pg_sys::Float8LessOperator, FLOAT8_EQUAL_OPERATOR);
+        let random = pg_sys::makeTargetEntry(
+            super::tablesample::random_call(),
+            (columns + if per_table { 3 } else { 1 }) as pg_sys::AttrNumber,
+            std::ptr::null_mut(),
+            true,
+        );
+        (*random).ressortgroupref = 2;
+        if !per_table {
+            (*inner).targetList = pg_sys::lappend((*inner).targetList, random.cast());
+            (*inner).sortClause = pg_sys::lappend(std::ptr::null_mut(), random_order.cast());
+            (*inner).limitCount = limit.cast();
+            (*inner).limitOption = pg_sys::LimitOption::LIMIT_OPTION_COUNT;
+            return;
+        }
+
+        // row_number() OVER (PARTITION BY tableoid ORDER BY random()), after the columns.
+        let mut window = PgBox::<pg_sys::WindowClause>::alloc_node(pg_sys::NodeTag::T_WindowClause);
+        window.partitionClause =
+            pg_sys::lappend(std::ptr::null_mut(), sort_clause(1, OID_LESS_OPERATOR, OID_EQUAL_OPERATOR).cast());
+        window.orderClause = pg_sys::lappend(std::ptr::null_mut(), random_order.cast());
+        window.frameOptions = pg_sys::FRAMEOPTION_DEFAULTS as i32;
+        window.winref = 1;
+        let mut row_number = PgBox::<pg_sys::WindowFunc>::alloc_node(pg_sys::NodeTag::T_WindowFunc);
+        row_number.winfnoid = pg_sys::Oid::from(pg_sys::F_ROW_NUMBER);
+        row_number.wintype = pg_sys::INT8OID;
+        row_number.winref = 1;
+        row_number.location = -1;
+        let row_number_name = c"koldstore_sample_row";
+        let row_number_entry = pg_sys::makeTargetEntry(
+            row_number.into_pg().cast(),
+            (columns + 1) as pg_sys::AttrNumber,
+            pg_sys::pstrdup(row_number_name.as_ptr()),
+            false,
+        );
+        let table_oid = pg_sys::makeVar(1, pg_sys::TableOidAttributeNumber as i16, pg_sys::OIDOID, -1, pg_sys::InvalidOid, 0);
+        let table_oid_entry = pg_sys::makeTargetEntry(
+            table_oid.cast(),
+            (columns + 2) as pg_sys::AttrNumber,
+            std::ptr::null_mut(),
+            true,
+        );
+        (*table_oid_entry).ressortgroupref = 1;
+        let mut target_list = (*inner).targetList;
+        target_list = pg_sys::lappend(target_list, row_number_entry.cast());
+        target_list = pg_sys::lappend(target_list, table_oid_entry.cast());
+        target_list = pg_sys::lappend(target_list, random.cast());
+        (*inner).targetList = target_list;
+        (*inner).windowClause = pg_sys::lappend(std::ptr::null_mut(), window.into_pg().cast());
+        (*inner).hasWindowFuncs = true;
+
+        // The outer level keeps rows numbered up to n and returns the columns alone.
+        let mut column_names: *mut pg_sys::List = std::ptr::null_mut();
+        let mut outer_targets: *mut pg_sys::List = std::ptr::null_mut();
+        for index in 0..=columns {
+            let entry = list_nth_ptr((*inner).targetList, index).cast::<pg_sys::TargetEntry>();
+            let name = if (*entry).resname.is_null() { pg_sys::pstrdup(c"".as_ptr()) } else { (*entry).resname };
+            column_names = pg_sys::lappend(column_names, pg_sys::makeString(name).cast());
+            if index < columns {
+                let expression = (*entry).expr;
+                let var = pg_sys::makeVar(
+                    1,
+                    (index + 1) as pg_sys::AttrNumber,
+                    pg_sys::exprType(expression.cast()),
+                    pg_sys::exprTypmod(expression.cast()),
+                    pg_sys::exprCollation(expression.cast()),
+                    0,
+                );
+                outer_targets = pg_sys::lappend(
+                    outer_targets,
+                    pg_sys::makeTargetEntry(var.cast(), (index + 1) as pg_sys::AttrNumber, (*entry).resname, false).cast(),
+                );
+            }
+        }
+        let mut sampled = PgBox::<pg_sys::RangeTblEntry>::alloc_node(pg_sys::NodeTag::T_RangeTblEntry);
+        sampled.rtekind = pg_sys::RTEKind::RTE_SUBQUERY;
+        sampled.subquery = inner;
+        sampled.inFromCl = true;
+        // Named like the table, which `EXPLAIN` then shows.
+        let alias_name = if (*rte).eref.is_null() { c"sample".as_ptr() } else { (*(*rte).eref).aliasname.cast_const() };
+        sampled.alias = pg_sys::makeAlias(alias_name, std::ptr::null_mut());
+        sampled.eref = pg_sys::makeAlias(alias_name, column_names);
+
+        let row_number_var = pg_sys::makeVar(1, (columns + 1) as pg_sys::AttrNumber, pg_sys::INT8OID, -1, pg_sys::InvalidOid, 0);
+        let condition = pg_sys::make_opclause(
+            pg_sys::Oid::from(INT8_LESS_EQUAL_OPERATOR),
+            pg_sys::BOOLOID,
+            false,
+            row_number_var.cast(),
+            limit,
+            pg_sys::InvalidOid,
+            pg_sys::InvalidOid,
+        );
+        (*condition.cast::<pg_sys::OpExpr>()).opfuncid = pg_sys::Oid::from(pg_sys::F_INT8LE);
+
+        let mut outer = PgBox::<pg_sys::Query>::alloc_node(pg_sys::NodeTag::T_Query);
+        outer.commandType = pg_sys::CmdType::CMD_SELECT;
+        outer.querySource = pg_sys::QuerySource::QSRC_ORIGINAL;
+        outer.canSetTag = true;
+        outer.rtable = pg_sys::lappend(std::ptr::null_mut(), sampled.into_pg().cast());
+        let mut table_ref = PgBox::<pg_sys::RangeTblRef>::alloc_node(pg_sys::NodeTag::T_RangeTblRef);
+        table_ref.rtindex = 1;
+        outer.jointree = pg_sys::makeFromExpr(
+            pg_sys::lappend(std::ptr::null_mut(), table_ref.into_pg().cast()),
+            condition.cast(),
+        );
+        outer.targetList = outer_targets;
+        (*rte).subquery = outer.into_pg();
+    }
+}
+
+const FLOAT8_EQUAL_OPERATOR: u32 = 670;
+const OID_EQUAL_OPERATOR: u32 = 607;
+const OID_LESS_OPERATOR: u32 = 609;
+const INT8_LESS_EQUAL_OPERATOR: u32 = 414;
+
+/// An ascending sort on the target entry with `ressortgroupref` `reference`.
+unsafe fn sort_clause(reference: u32, less: u32, equal: u32) -> *mut pg_sys::SortGroupClause {
+    unsafe {
+        let mut sort = PgBox::<pg_sys::SortGroupClause>::alloc_node(pg_sys::NodeTag::T_SortGroupClause);
+        sort.tleSortGroupRef = reference;
+        sort.sortop = pg_sys::Oid::from(less);
+        sort.eqop = pg_sys::Oid::from(equal);
+        sort.nulls_first = false;
+        sort.hashable = true;
+        sort.into_pg()
+    }
+}
+
+/// Turns range-table entry `rti` (a plain table reference) of `query` into a security-barrier
+/// sub-query selecting every column of the same table, in attribute order. Returns the entry,
+/// which `query`'s range table may now hold a copy of (see [`replace_table_oid`]).
+unsafe fn wrap_relation(
+    query: *mut pg_sys::Query,
+    rti: i32,
+    rte: *mut pg_sys::RangeTblEntry,
+) -> (*mut pg_sys::RangeTblEntry, bool) {
+    unsafe {
+        let (rte, table_oid_column) = replace_table_oid(query, rti, rte);
         let inner_rte = pg_sys::copyObjectImpl(rte.cast()).cast::<pg_sys::RangeTblEntry>();
         (*inner_rte).lateral = false;
         (*inner_rte).inFromCl = true;
@@ -220,6 +391,26 @@ unsafe fn wrap_relation(query: *mut pg_sys::Query, rti: i32, rte: *mut pg_sys::R
         }
         drop(descriptor);
         drop(relation);
+        // `tableoid`, where a constant cannot stand for it (see `replace_table_oid`): a column after
+        // the table's own.
+        if table_oid_column {
+            let table_oid = pg_sys::makeVar(1, pg_sys::TableOidAttributeNumber as i16, pg_sys::OIDOID, -1, pg_sys::InvalidOid, 0);
+            target_list = pg_sys::lappend(
+                target_list,
+                pg_sys::makeTargetEntry(
+                    table_oid.cast(),
+                    (list_len(target_list) + 1) as pg_sys::AttrNumber,
+                    pg_sys::pstrdup(c"tableoid".as_ptr()),
+                    false,
+                )
+                .cast(),
+            );
+            // The planner sizes a sub-query's columns by the entry's column names.
+            if !(*rte).eref.is_null() {
+                (*(*rte).eref).colnames =
+                    pg_sys::lappend((*(*rte).eref).colnames, pg_sys::makeString(pg_sys::pstrdup(c"tableoid".as_ptr())).cast());
+            }
+        }
         inner.targetList = target_list;
 
         (*rte).rtekind = pg_sys::RTEKind::RTE_SUBQUERY;
@@ -234,5 +425,142 @@ unsafe fn wrap_relation(query: *mut pg_sys::Query, rti: i32, rte: *mut pg_sys::R
         // A `TABLESAMPLE` clause moved into the sub-query with the table, where the merge scan
         // samples hot and cold rows alike.
         (*rte).tablesample = std::ptr::null_mut();
+        (rte, table_oid_column)
+    }
+}
+
+/// What a reference to the wrapped table's `tableoid` becomes (a sub-query has no system columns):
+/// for a table, its OID; for a partitioned or inheritance parent, whose rows come from several
+/// tables, a hidden column after the table's own (`attno`). Returns the range-table entry (a copy,
+/// when the query was rewritten) and whether the hidden column is needed.
+unsafe fn replace_table_oid(
+    query: *mut pg_sys::Query,
+    rti: i32,
+    rte: *mut pg_sys::RangeTblEntry,
+) -> (*mut pg_sys::RangeTblEntry, bool) {
+    unsafe {
+        let mut probe = TableOidSearch { rti, depth: 0, found: false, whole_row: false };
+        pg_sys::query_tree_walker_impl(query, Some(table_oid_search), std::ptr::from_mut(&mut probe).cast(), 0);
+        if !probe.found {
+            return (rte, false);
+        }
+        let per_table = (*rte).inh && pg_sys::has_subclass((*rte).relid);
+        let relation = pgrx::PgRelation::open((*rte).relid);
+        let columns = relation.tuple_desc().len();
+        drop(relation);
+        let mut replacement = TableOidReplacement {
+            relation: (*rte).relid,
+            column: (columns + 1) as pg_sys::AttrNumber,
+            per_table,
+            column_used: false,
+        };
+        let mut has_sub_links = (*query).hasSubLinks;
+        let rewritten = pg_sys::replace_rte_variables(
+            query.cast(),
+            rti,
+            0,
+            Some(table_oid_replacement),
+            std::ptr::from_mut(&mut replacement).cast(),
+            &mut has_sub_links,
+        )
+        .cast::<pg_sys::Query>();
+        if rewritten != query {
+            *query = *rewritten;
+        }
+        (*query).hasSubLinks = has_sub_links;
+        if replacement.column_used && probe.whole_row {
+            // The column would change the row type a whole-row reference to the table has.
+            pgrx::ereport!(
+                pgrx::PgLogLevel::ERROR,
+                pgrx::PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+                {
+                    let relation = pgrx::PgRelation::open(replacement.relation);
+                    format!(
+                        "koldstore: a statement cannot use both tableoid and a whole-row reference of managed table {}.{} while it has cold data",
+                        relation.namespace(),
+                        relation.name()
+                    )
+                },
+                "Select the row's columns instead of the whole row."
+            );
+        }
+        (list_nth_ptr((*query).rtable, rti - 1).cast(), replacement.column_used)
+    }
+}
+
+struct TableOidSearch {
+    rti: i32,
+    depth: u32,
+    found: bool,
+    whole_row: bool,
+}
+
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn table_oid_search(node: *mut pg_sys::Node, context: *mut c_void) -> bool {
+    unsafe {
+        if node.is_null() {
+            return false;
+        }
+        let search = &mut *context.cast::<TableOidSearch>();
+        if (*node).type_ == pg_sys::NodeTag::T_Query {
+            search.depth += 1;
+            let found = pg_sys::query_tree_walker_impl(node.cast(), Some(table_oid_search), context, 0);
+            search.depth -= 1;
+            return found;
+        }
+        if (*node).type_ == pg_sys::NodeTag::T_Var {
+            let var = node.cast::<pg_sys::Var>();
+            if (*var).varno == search.rti && (*var).varlevelsup == search.depth {
+                match i32::from((*var).varattno) {
+                    pg_sys::TableOidAttributeNumber => search.found = true,
+                    0 => search.whole_row = true,
+                    _ => {}
+                }
+            }
+            return false;
+        }
+        pg_sys::expression_tree_walker_impl(node, Some(table_oid_search), context)
+    }
+}
+
+struct TableOidReplacement {
+    relation: pg_sys::Oid,
+    column: pg_sys::AttrNumber,
+    /// The table is a parent: its rows come from several tables.
+    per_table: bool,
+    column_used: bool,
+}
+
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn table_oid_replacement(
+    var: *mut pg_sys::Var,
+    context: *mut pg_sys::replace_rte_variables_context,
+) -> *mut pg_sys::Node {
+    unsafe {
+        let copy = pg_sys::copyObjectImpl(var.cast()).cast::<pg_sys::Var>();
+        if i32::from((*var).varattno) != pg_sys::TableOidAttributeNumber {
+            return copy.cast();
+        }
+        let replacement = &mut *(*context).callback_arg.cast::<TableOidReplacement>();
+        // A reference from above an outer join that can null the table stays a column, which the
+        // join sets to NULL with the rest of the row.
+        match replacement.per_table || !(*var).varnullingrels.is_null() {
+            true => {
+                replacement.column_used = true;
+                (*copy).varattno = replacement.column;
+                (*copy).varattnosyn = replacement.column;
+                copy.cast()
+            }
+            false => pg_sys::makeConst(
+                pg_sys::OIDOID,
+                -1,
+                pg_sys::InvalidOid,
+                4,
+                pg_sys::Datum::from(replacement.relation.to_u32()),
+                false,
+                true,
+            )
+            .cast(),
+        }
     }
 }

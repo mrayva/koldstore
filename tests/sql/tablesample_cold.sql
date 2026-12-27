@@ -128,7 +128,7 @@ CREATE FUNCTION sqlreg.ts_plan(query text) RETURNS SETOF text LANGUAGE plpgsql A
 DECLARE line text;
 BEGIN
   FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || query LOOP
-    IF line ~ '(Scan|Filter)' AND line !~ 'Scan Sources|Status|Hot Scan|Cold Scan|Mirror Scan' THEN
+    IF line ~ '(Scan|Filter|Limit|Sort|WindowAgg|Run Condition)' AND line !~ 'Scan Sources|Status|Hot Scan|Cold Scan|Mirror Scan' THEN
       RETURN NEXT line;
     END IF;
   END LOOP;
@@ -140,9 +140,9 @@ SELECT count(*) FROM sqlreg.ts TABLESAMPLE BERNOULLI (150);
 SELECT count(*) FROM sqlreg.ts TABLESAMPLE BERNOULLI (NULL);
 SELECT count(*) FROM sqlreg.ts TABLESAMPLE BERNOULLI (10) REPEATABLE (NULL);
 
--- Other sample methods still refuse while cold data can contribute.
-CREATE EXTENSION IF NOT EXISTS tsm_system_rows;
-SELECT count(*) FROM sqlreg.ts TABLESAMPLE SYSTEM_ROWS (10);
+-- SYSTEM_TIME still refuses while cold data can contribute.
+CREATE EXTENSION IF NOT EXISTS tsm_system_time;
+SELECT count(*) FROM sqlreg.ts TABLESAMPLE SYSTEM_TIME (10);
 
 -- SYSTEM by row group (since 2026-12-27): 20000 rows in 4 segments of 80 row groups of 250 rows, no
 -- key in two segments. A sampled scan reads only the chosen row groups' cold rows, all of them;
@@ -239,3 +239,55 @@ SELECT count(*) = count(DISTINCT id) AS keys_unique_after_flush,
        count(*) FILTER (WHERE v <> CASE WHEN id % 20 = 0 THEN 'hot' ELSE 'cold' END) AS stale_after_flush,
        count(*) BETWEEN 3800 AND 5600 AS about_25_percent_after_flush
 FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3);
+
+-- SYSTEM_ROWS (n) (tsm_system_rows; since 2026-12-27, refused before): n rows taken at random from
+-- the current hot and cold rows (all of them when there are fewer), read through a sub-query
+-- ordered by random() with LIMIT n. Every row is read. A partitioned table returns n rows from
+-- each partition, as PostgreSQL does. (tss now has updated keys in two segments and 500 deleted.)
+CREATE EXTENSION IF NOT EXISTS tsm_system_rows;
+SELECT count(*) AS rows_10, count(DISTINCT id) AS distinct_10 FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (10);
+SELECT count(*) AS rows_0 FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (0);
+SELECT count(*) AS rows_more_than_the_table FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (100000);
+SELECT count(*) = count(DISTINCT id) AS rows_keys_unique,
+       count(*) FILTER (WHERE v <> CASE WHEN id % 20 = 0 THEN 'hot' ELSE 'cold' END) AS rows_stale,
+       count(*) FILTER (WHERE id % 40 = 1) AS rows_deleted
+FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (5000);
+-- A WHERE clause applies to the n sampled rows, so fewer can match.
+SELECT count(*) BETWEEN 1 AND 999 AS rows_then_filtered FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (1000) WHERE id <= 10000;
+\o /dev/null
+CREATE TEMP TABLE sr3 AS SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (100);
+CREATE TEMP TABLE sr4 AS SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (100);
+\o
+SELECT count(*) > 0 AS rows_runs_differ FROM (SELECT id FROM sr3 EXCEPT SELECT id FROM sr4) d;
+SELECT tableoid::regclass AS partition, count(*) AS rows_per_partition
+FROM sqlreg.tsp TABLESAMPLE SYSTEM_ROWS (10) GROUP BY 1 ORDER BY 1;
+PREPARE rows_sample(bigint) AS SELECT count(*) AS prepared_rows FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS ($1);
+EXECUTE rows_sample(12);
+EXECUTE rows_sample(-1);
+DEALLOCATE rows_sample;
+TRUNCATE sqlreg.ts_copy;
+INSERT INTO sqlreg.ts_copy SELECT * FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (7);
+SELECT count(*) AS rows_copied FROM sqlreg.ts_copy;
+SELECT sqlreg.ts_plan('SELECT * FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (10) WHERE v = ''hot''') AS plan;
+SELECT sqlreg.ts_plan('SELECT * FROM sqlreg.tsp TABLESAMPLE SYSTEM_ROWS (10)') AS plan;
+-- PostgreSQL's argument errors.
+SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (-1);
+SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (NULL);
+SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (5) REPEATABLE (1);
+
+-- tableoid of a managed table read through a sub-query (a sampled one, or a source of a statement
+-- that writes): the table's OID, or each row's partition for a parent. Before 2026-12-27 it read 0
+-- in a SYSTEM_ROWS sample and failed in a WHERE clause of an INSERT ... SELECT.
+SELECT tableoid::regclass AS sampled_table, count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (3) GROUP BY 1;
+SELECT g, t.tableoid::regclass AS outer_joined
+FROM generate_series(1, 2) g LEFT JOIN sqlreg.tss t TABLESAMPLE SYSTEM_ROWS (1) ON g = 1 ORDER BY g;
+CREATE TABLE sqlreg.ts_sources (id int, src regclass);
+INSERT INTO sqlreg.ts_sources SELECT id, tableoid FROM sqlreg.tss WHERE tableoid = 'sqlreg.tss'::regclass AND id <= 3;
+INSERT INTO sqlreg.ts_sources SELECT id, tableoid FROM sqlreg.tsp WHERE tableoid = 'sqlreg.tsp_1'::regclass AND id <= 2;
+INSERT INTO sqlreg.ts_sources SELECT id, tableoid FROM sqlreg.tsp WHERE id IN (5, 1500);
+SELECT src, array_agg(id ORDER BY id) AS ids FROM sqlreg.ts_sources GROUP BY 1 ORDER BY 1;
+UPDATE sqlreg.ts_sources s SET src = 'sqlreg.tsp'::regclass FROM sqlreg.tsp t
+WHERE t.id = s.id AND t.tableoid = 'sqlreg.tsp_2'::regclass;
+SELECT src, array_agg(id ORDER BY id) AS ids FROM sqlreg.ts_sources GROUP BY 1 ORDER BY 1;
+-- A parent's tableoid is a column of the sub-query, which a whole-row reference cannot share.
+SELECT t, t.tableoid FROM sqlreg.tsp t TABLESAMPLE SYSTEM_ROWS (1);

@@ -1243,6 +1243,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.cancel_job(job_id uuid)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$cancel_job_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function tablesample_rows_limit(rows bigint) returns bigint [tablesample_rows_limit_wrapper]": {
+            "add": "koldstore.tablesample_rows_limit(rows bigint)",
+            "name": "tablesample_rows_limit",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.tablesample_rows_limit(rows bigint)\n RETURNS bigint\n LANGUAGE c\n IMMUTABLE PARALLEL SAFE\nAS '$libdir/koldstore', $function$tablesample_rows_limit_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function disable_async_mirror() returns boolean security definer [disable_async_mirror_wrapper]": {
             "add": "koldstore.disable_async_mirror()",
             "name": "disable_async_mirror",

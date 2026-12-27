@@ -31,6 +31,7 @@ use super::pg_list::{list_len, list_nth_ptr, make_pg_string};
 const KEEP_FUNCTION: &str = "tablesample_keep";
 const SEED_FUNCTION: &str = "tablesample_seed";
 const SYSTEM_KEEP_FUNCTION: &str = "tablesample_keep_system";
+const ROWS_LIMIT_FUNCTION: &str = "tablesample_rows_limit";
 
 thread_local! {
     /// The seed of the current execution of each sampled scan without `REPEATABLE`, by the
@@ -77,7 +78,7 @@ pub(super) unsafe fn sample_clause(
 ) -> Result<*mut pg_sys::Expr, String> {
     let clause = (*rte).tablesample;
     if clause.is_null() || !supported(rte) {
-        return Err("sample methods other than BERNOULLI and SYSTEM".to_string());
+        return Err("sample methods other than BERNOULLI, SYSTEM and SYSTEM_ROWS".to_string());
     }
     if key_attnums.is_empty() {
         return Err("a table without a primary key".to_string());
@@ -96,7 +97,26 @@ pub(super) unsafe fn sample_clause(
             pg_sys::InvalidOid,
         )
     };
-    let relation = (*rte).relid;
+    let hash = key_hash_chain((*rte).relid, scanrelid as i32, key_attnums, hash)?;
+    let percent = pg_sys::copyObjectImpl(list_nth_ptr((*clause).args, 0)).cast::<pg_sys::Expr>();
+    if (*clause).tsmhandler.to_u32() == pg_sys::F_SYSTEM {
+        let keep_system =
+            function_oid(SYSTEM_KEEP_FUNCTION, &[pg_sys::INT8OID, pg_sys::FLOAT4OID, pg_sys::INT8OID])?;
+        let salt = int8_const(random_i64());
+        return Ok(function_call(keep_system, pg_sys::BOOLOID, &[hash, percent, salt], pg_sys::InvalidOid));
+    }
+    Ok(function_call(keep, pg_sys::BOOLOID, &[hash, percent], pg_sys::InvalidOid))
+}
+
+/// `hash_n(column_n, ... hash_1(column_1, seed))` over `key_attnums` of `relation`, scanned as
+/// range-table entry `varno`, with each column type's extended hash function.
+unsafe fn key_hash_chain(
+    relation: pg_sys::Oid,
+    varno: i32,
+    key_attnums: &[i16],
+    seed: *mut pg_sys::Expr,
+) -> Result<*mut pg_sys::Expr, String> {
+    let mut hash = seed;
     for &attnum in key_attnums {
         let mut type_oid = pg_sys::InvalidOid;
         let mut typmod = -1;
@@ -112,17 +132,36 @@ pub(super) unsafe fn sample_clause(
                 "a primary key column (attribute {attnum}) whose type has no hash function"
             ));
         }
-        let column = pg_sys::makeVar(scanrelid as i32, attnum, type_oid, typmod, collation, 0);
+        let column = pg_sys::makeVar(varno, attnum, type_oid, typmod, collation, 0);
         hash = function_call(hash_proc, pg_sys::INT8OID, &[column.cast(), hash], collation);
     }
-    let percent = pg_sys::copyObjectImpl(list_nth_ptr((*clause).args, 0)).cast::<pg_sys::Expr>();
-    if (*clause).tsmhandler.to_u32() == pg_sys::F_SYSTEM {
-        let keep_system =
-            function_oid(SYSTEM_KEEP_FUNCTION, &[pg_sys::INT8OID, pg_sys::FLOAT4OID, pg_sys::INT8OID])?;
-        let salt = int8_const(random_i64());
-        return Ok(function_call(keep_system, pg_sys::BOOLOID, &[hash, percent, salt], pg_sys::InvalidOid));
+    Ok(hash)
+}
+
+/// Whether `clause` samples with `tsm_system_rows`' `SYSTEM_ROWS (n)`.
+pub(super) unsafe fn is_system_rows(clause: *mut pg_sys::TableSampleClause) -> bool {
+    if clause.is_null() || list_len((*clause).args) != 1 {
+        return false;
     }
-    Ok(function_call(keep, pg_sys::BOOLOID, &[hash, percent], pg_sys::InvalidOid))
+    let handler = (*clause).tsmhandler;
+    if pg_sys::get_func_rettype(handler) != pg_sys::TSM_HANDLEROID {
+        return false;
+    }
+    let name = pg_sys::get_func_name(handler);
+    !name.is_null() && std::ffi::CStr::from_ptr(name).to_bytes() == b"system_rows"
+}
+
+/// The row count of a `SYSTEM_ROWS (n)` clause, checked when the query runs as
+/// `tsm_system_rows` checks it (`koldstore.tablesample_rows_limit(n)`).
+pub(super) unsafe fn rows_limit(clause: *mut pg_sys::TableSampleClause) -> Result<*mut pg_sys::Expr, String> {
+    let limit_function = function_oid(ROWS_LIMIT_FUNCTION, &[pg_sys::INT8OID])?;
+    let rows = pg_sys::copyObjectImpl(list_nth_ptr((*clause).args, 0)).cast::<pg_sys::Expr>();
+    Ok(function_call(limit_function, pg_sys::INT8OID, &[rows], pg_sys::InvalidOid))
+}
+
+/// `random()`, the order `SYSTEM_ROWS` takes its rows in.
+pub(super) unsafe fn random_call() -> *mut pg_sys::Expr {
+    function_call(pg_sys::Oid::from(pg_sys::F_RANDOM_), pg_sys::FLOAT8OID, &[], pg_sys::InvalidOid)
 }
 
 /// A `SYSTEM` sampling clause found in a scan's filter: the salt its rows are flagged by, and the
@@ -367,6 +406,30 @@ fn tablesample_keep_system(key_hash: Option<i64>, percent: Option<f32>, salt: i6
         return true;
     }
     tablesample_keep(key_hash, percent)
+}
+
+/// The row count of `SYSTEM_ROWS (rows)`, checked as `tsm_system_rows` checks it.
+#[pgrx::pg_extern(immutable, parallel_safe, schema = "koldstore", name = "tablesample_rows_limit")]
+fn tablesample_rows_limit(rows: Option<i64>) -> i64 {
+    match rows {
+        None => {
+            pgrx::ereport!(
+                pgrx::PgLogLevel::ERROR,
+                pgrx::PgSqlErrorCode::ERRCODE_INVALID_TABLESAMPLE_ARGUMENT,
+                "TABLESAMPLE parameter cannot be null"
+            );
+            0
+        }
+        Some(rows) if rows < 0 => {
+            pgrx::ereport!(
+                pgrx::PgLogLevel::ERROR,
+                pgrx::PgSqlErrorCode::ERRCODE_INVALID_TABLESAMPLE_ARGUMENT,
+                "sample size must not be negative"
+            );
+            0
+        }
+        Some(rows) => rows,
+    }
 }
 
 fn validate_percent(percent: Option<f32>) {

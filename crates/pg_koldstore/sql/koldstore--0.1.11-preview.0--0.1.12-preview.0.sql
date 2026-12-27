@@ -474,6 +474,13 @@ STABLE PARALLEL SAFE
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'tablesample_keep_system_wrapper';
 
+CREATE FUNCTION koldstore."tablesample_rows_limit"(
+	"rows" bigint
+) RETURNS bigint
+IMMUTABLE PARALLEL SAFE
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'tablesample_rows_limit_wrapper';
+
 CREATE FUNCTION koldstore."reap_compacted_segments"(
 	"table_name" regclass,
 	"grace_seconds" INT DEFAULT 600
