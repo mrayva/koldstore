@@ -1135,7 +1135,8 @@ SELECT
     (SELECT csi.key_max FROM koldstore.cold_segment_index csi
       WHERE csi.segment_id = cs.segment_id AND csi.column_id = ($2::smallint[])[1]
         AND csi.codec_version = $3::smallint) AS key_max,
-    cs.path
+    cs.path,
+    cs.segment_id
 FROM koldstore.cold_segments cs
 WHERE cs.table_oid = $1::oid AND cs.status = 'active' AND cs.scope_key = ''
   AND ($4::jsonb IS NULL OR cs.scope_id IS NULL

@@ -1,0 +1,79 @@
+SET
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+CREATE INDEX
+INSERT 0 4000
+SELECT 4000
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+SET
+SET
+UPDATE 573
+UPDATE 573
+RESET
+RESET
+ mirrored_1
+------------
+ t
+(1 row)
+
+ reflushed_1
+-------------
+ t
+(1 row)
+
+SET
+SET
+UPDATE 364
+UPDATE 364
+RESET
+RESET
+ mirrored_2
+------------
+ t
+(1 row)
+
+ reflushed_2
+-------------
+ t
+(1 row)
+
+ segments | row_groups
+----------+------------
+        6 |         50
+(1 row)
+
+ hot_rows
+----------
+ 0
+(1 row)
+
+ mismatches
+------------
+ none
+(1 row)
+
+ rare_opened_groups | none_opened_groups | rare_above_2_opened_groups
+--------------------+--------------------+----------------------------
+ 3 / 5              | 0 / 0              | 3 / 5
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.orp -- its WHERE clause also matches 20 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
+UPDATE 0
+psql:<PATH>: ERROR:  koldstore: refusing this UPDATE/DELETE on managed table sqlreg.orp -- its WHERE clause also matches 1 cold row(s) that a plain statement cannot modify (they live in Parquet storage, not the heap). Change them one key at a time with koldstore.update_row()/delete_row(), or narrow the WHERE clause to hot rows; if those keys were changed moments ago, call koldstore.wait_for_async_mirror() and retry (upstream issue #122)
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

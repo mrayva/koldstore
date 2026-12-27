@@ -1080,10 +1080,8 @@ thread_local! {
     static PK_DISJOINT_CACHE: std::cell::RefCell<HashMap<(u32, u64, u64), bool>> =
         std::cell::RefCell::new(HashMap::new());
     /// `(table oid, manifest generation)` -> each active segment's path and key bounds.
-    #[allow(clippy::type_complexity)]
-    static KEY_BOXES_CACHE: std::cell::RefCell<
-        HashMap<(u32, u64), Option<std::rc::Rc<Vec<(String, koldstore_flush::compaction::SegmentRange)>>>>,
-    > = std::cell::RefCell::new(HashMap::new());
+    static KEY_BOXES_CACHE: std::cell::RefCell<HashMap<(u32, u64), Option<std::rc::Rc<Vec<SegmentKeyBox>>>>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// The columns flush writes segment statistics for (`options.cold_metadata.stats_columns`: the
@@ -1378,10 +1376,12 @@ const MAX_RELAX_SEGMENTS: usize = 2048;
 /// in a segment that is read, take its place. That can only happen when a read segment holds an
 /// older version of a key the skipped segment holds. So: look the segments up again with every
 /// statistics column (`candidates`, a subset of what `safe` reads, or with fewer row groups), then
-/// read in full again every segment that this narrowed and that may share keys (by its key bounds)
-/// with a segment that is read and may be older (its lowest `seq` is below the skipped one's
-/// highest), until no more change. Old segments from successive flushes have disjoint keys and stay
-/// skipped; the segments of re-flushed keys are usually the ones read again.
+/// read again every row group this skipped whose key bounds meet those of a row group that is read
+/// in a segment that may be older (its lowest `seq` is below the skipped one's highest), until no
+/// more change ([`restore_row_groups`]). Old segments from successive flushes have disjoint keys and
+/// stay skipped; of a re-flushed segment, whose keys span the table, only the row groups next to the
+/// keys that are read come back. Without row-group key bounds, a whole segment is read again instead
+/// ([`restore_segments`]).
 ///
 /// Returns `safe` unchanged when no statistics predicate adds anything, a segment has no key bounds,
 /// or there are too many segments.
@@ -1429,26 +1429,224 @@ fn relax_overlapping_prune(
     let Some(boxes) = active_segment_key_boxes(table_oid, manifest_generation, catalog)? else {
         return Ok(safe);
     };
-    let mut ranges = Vec::with_capacity(safe.len());
+    let mut keyed = Vec::with_capacity(safe.len());
     for hint in &safe {
-        let Some(range) = boxes
+        let Some(key_box) = boxes
             .iter()
-            .find(|(path, _)| koldstore_storage::join_object_key(table_prefix, path) == hint.object_path)
-            .map(|(_, range)| range)
+            .find(|key_box| koldstore_storage::join_object_key(table_prefix, &key_box.path) == hint.object_path)
         else {
             return Ok(safe);
         };
-        ranges.push(range);
+        keyed.push(key_box);
     }
 
+    // Which segments may hold an older version of a key segment `index` holds: those that may share
+    // keys with it (by key bounds) and may be older (lowest `seq` below its highest). A segment is
+    // never compared with itself: a flush or compaction stores each key once per segment.
+    let older_neighbours: Vec<Vec<usize>> = (0..safe.len())
+        .map(|index| {
+            (0..safe.len())
+                .filter(|&other| {
+                    other != index
+                        && safe[other].min_seq < safe[index].max_seq
+                        && keyed[other].range.may_share_keys(&keyed[index].range)
+                })
+                .collect()
+        })
+        .collect();
+
     // What each safe segment becomes under the narrower lookup: `None` = skipped entirely.
-    let mut proposed: Vec<Option<Option<Vec<usize>>>> = safe
+    let proposed: Vec<Option<Option<Vec<usize>>>> = safe
         .iter()
         .map(|hint| {
             let narrow = narrowed.get(hint.object_path.as_str())?;
             Some(intersect_row_groups(hint.selected_row_groups.clone(), narrow.selected_row_groups.clone()))
         })
         .collect();
+    let segment_ids: Vec<uuid::Uuid> = keyed.iter().map(|key_box| key_box.segment_id).collect();
+    if let Some(groups) = row_group_key_boxes(table_oid, manifest_generation, catalog, &segment_ids)? {
+        if let Some(restored) = restore_row_groups(&safe, &proposed, &older_neighbours, &groups) {
+            return Ok(safe
+                .into_iter()
+                .zip(restored)
+                .filter_map(|(mut hint, read)| {
+                    hint.selected_row_groups = read?;
+                    Some(hint)
+                })
+                .collect());
+        }
+    }
+    Ok(restore_segments(safe, proposed, &older_neighbours))
+}
+
+/// An active segment's relative path, id and primary-key bounds.
+struct SegmentKeyBox {
+    path: String,
+    segment_id: uuid::Uuid,
+    range: koldstore_flush::compaction::SegmentRange,
+}
+
+/// Per key column `(min, max)` of one row group (`None`: unknown, so unbounded).
+type RowGroupKeyBox = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
+
+/// Most row-group box comparisons [`restore_row_groups`] makes in one pass before it gives up
+/// (the caller then restores whole segments).
+const MAX_ROW_GROUP_BOX_CHECKS: usize = 4_000_000;
+
+/// The key bounds of every row group of each segment (in `segment_ids` order), from the catalog's
+/// per-row-group statistics of the key columns; `None` when a segment lacks them for some key
+/// column, or its key columns disagree on the row-group count.
+fn row_group_key_boxes(
+    table_oid: pg_sys::Oid,
+    manifest_generation: u64,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    segment_ids: &[uuid::Uuid],
+) -> Result<Option<Vec<Vec<RowGroupKeyBox>>>, String> {
+    let key_columns: Vec<_> = catalog
+        .primary_key
+        .columns
+        .iter()
+        .filter_map(|key| catalog.column_by_id(key.column_id))
+        .collect();
+    if key_columns.len() != catalog.primary_key.columns.len() {
+        return Ok(None);
+    }
+    let column_ids: Vec<i16> = key_columns.iter().map(|column| column.column_id.get()).collect();
+    let column_codecs: Vec<i16> = key_columns
+        .iter()
+        .map(|column| crate::catalog::index_codec(column.pg_type.type_oid(), true))
+        .collect();
+    let indexes = packed_row_group_indexes(table_oid, manifest_generation, segment_ids, &column_ids, &column_codecs)?;
+    let mut segments = Vec::with_capacity(segment_ids.len());
+    for segment_id in segment_ids {
+        let mut per_column = Vec::with_capacity(column_ids.len());
+        for column_id in &column_ids {
+            let Some(index) = indexes.get(&(*segment_id, *column_id)) else {
+                return Ok(None);
+            };
+            per_column.push(index);
+        }
+        let count = per_column[0].row_group_count;
+        if per_column.iter().any(|index| {
+            index.row_group_count != count
+                || index.row_group_min_values.len() != count
+                || index.row_group_max_values.len() != count
+        }) {
+            return Ok(None);
+        }
+        segments.push(
+            (0..count)
+                .map(|group| {
+                    per_column
+                        .iter()
+                        .map(|index| {
+                            (index.row_group_min_values[group].clone(), index.row_group_max_values[group].clone())
+                        })
+                        .collect()
+                })
+                .collect(),
+        );
+    }
+    Ok(Some(segments))
+}
+
+/// True when the two row groups may hold a common key: their bounds intersect on every key column.
+fn row_group_boxes_meet(left: &RowGroupKeyBox, right: &RowGroupKeyBox) -> bool {
+    left.iter().zip(right).all(|((left_min, left_max), (right_min, right_max))| {
+        let below = matches!((left_min, right_max), (Some(min), Some(max)) if min > max);
+        let above = matches!((right_min, left_max), (Some(min), Some(max)) if min > max);
+        !below && !above
+    })
+}
+
+/// The row-group form of the restore rule: a row group the narrower lookup skipped is read again
+/// only if its key bounds meet those of a row group that is read in a segment that may hold an
+/// older version of its keys (`older_neighbours`), until no more change. A key stored in a skipped
+/// row group and in a read row group lies inside both row groups' bounds, so every other skipped
+/// row group can stay skipped. Returns each segment's row groups to read (`None` = skip the
+/// segment, `Some(None)` = all of them), or `None` when a segment's row-group count does not match
+/// its selection or the comparisons would exceed [`MAX_ROW_GROUP_BOX_CHECKS`].
+#[allow(clippy::type_complexity)]
+fn restore_row_groups(
+    safe: &[SegmentStatsHint],
+    proposed: &[Option<Option<Vec<usize>>>],
+    older_neighbours: &[Vec<usize>],
+    groups: &[Vec<RowGroupKeyBox>],
+) -> Option<Vec<Option<Option<Vec<usize>>>>> {
+    let mask = |count: usize, selection: Option<&Vec<usize>>| -> Option<Vec<bool>> {
+        match selection {
+            None => Some(vec![true; count]),
+            Some(selected) => {
+                let mut mask = vec![false; count];
+                for &group in selected {
+                    *mask.get_mut(group)? = true;
+                }
+                Some(mask)
+            }
+        }
+    };
+    let mut allowed = Vec::with_capacity(safe.len());
+    let mut read = Vec::with_capacity(safe.len());
+    for ((hint, proposal), boxes) in safe.iter().zip(proposed).zip(groups) {
+        allowed.push(mask(boxes.len(), hint.selected_row_groups.as_ref())?);
+        read.push(match proposal {
+            None => vec![false; boxes.len()],
+            Some(selection) => mask(boxes.len(), selection.as_ref())?,
+        });
+    }
+    loop {
+        let mut checks = 0usize;
+        let mut restored = false;
+        for index in 0..safe.len() {
+            for group in 0..groups[index].len() {
+                if !allowed[index][group] || read[index][group] {
+                    continue;
+                }
+                let shadows_a_read_row_group = older_neighbours[index].iter().any(|&other| {
+                    groups[other].iter().enumerate().any(|(other_group, other_box)| {
+                        read[other][other_group] && {
+                            checks += 1;
+                            row_group_boxes_meet(&groups[index][group], other_box)
+                        }
+                    })
+                });
+                if checks > MAX_ROW_GROUP_BOX_CHECKS {
+                    return None;
+                }
+                if shadows_a_read_row_group {
+                    read[index][group] = true;
+                    restored = true;
+                }
+            }
+        }
+        if !restored {
+            break;
+        }
+    }
+    Some(
+        safe.iter()
+            .zip(read)
+            .map(|(hint, read)| {
+                if !read.iter().any(|&group| group) {
+                    return None;
+                }
+                if hint.selected_row_groups.is_none() && read.iter().all(|&group| group) {
+                    return Some(None);
+                }
+                Some(Some(read.iter().enumerate().filter(|(_, &group)| group).map(|(group, _)| group).collect()))
+            })
+            .collect(),
+    )
+}
+
+/// The segment form of the restore rule, when row-group key bounds are not available: a segment
+/// the narrower lookup changed is read again, with its original row groups, if some segment that
+/// is read may hold an older version of one of its keys, until no more change.
+fn restore_segments(
+    safe: Vec<SegmentStatsHint>,
+    mut proposed: Vec<Option<Option<Vec<usize>>>>,
+    older_neighbours: &[Vec<usize>],
+) -> Vec<SegmentStatsHint> {
     let mut changed_by_relax: Vec<bool> = safe
         .iter()
         .zip(&proposed)
@@ -1463,13 +1661,7 @@ fn relax_overlapping_prune(
             if !changed_by_relax[index] {
                 continue;
             }
-            let shadows_a_read_segment = (0..safe.len()).any(|other| {
-                other != index
-                    && proposed[other].is_some()
-                    && safe[other].min_seq < safe[index].max_seq
-                    && ranges[other].may_share_keys(ranges[index])
-            });
-            if shadows_a_read_segment {
+            if older_neighbours[index].iter().any(|&other| proposed[other].is_some()) {
                 proposed[index] = Some(safe[index].selected_row_groups.clone());
                 changed_by_relax[index] = false;
                 restored = true;
@@ -1479,14 +1671,13 @@ fn relax_overlapping_prune(
             break;
         }
     }
-    Ok(safe
-        .into_iter()
+    safe.into_iter()
         .zip(proposed)
         .filter_map(|(mut hint, proposal)| {
             hint.selected_row_groups = proposal?;
             Some(hint)
         })
-        .collect())
+        .collect()
 }
 
 /// Row groups both selections keep; `None` (no narrowing) yields to the other.
@@ -1505,7 +1696,7 @@ fn active_segment_key_boxes(
     table_oid: pg_sys::Oid,
     manifest_generation: u64,
     catalog: &koldstore_migrate::ExistingTableCatalog,
-) -> Result<Option<std::rc::Rc<Vec<(String, koldstore_flush::compaction::SegmentRange)>>>, String> {
+) -> Result<Option<std::rc::Rc<Vec<SegmentKeyBox>>>, String> {
     use pgrx::datum::DatumWithOid;
 
     let cache_key = (table_oid.to_u32(), manifest_generation);
@@ -1528,8 +1719,15 @@ fn active_segment_key_boxes(
             DatumWithOid::from(i32::from(koldstore_sortkey::CODEC_VERSION)),
             DatumWithOid::from(None::<pgrx::JsonB>),
         ];
-        type Boxed =
-            (Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>, i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>);
+        type Boxed = (
+            Vec<Option<Vec<u8>>>,
+            Vec<Option<Vec<u8>>>,
+            i64,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<uuid::Uuid>,
+        );
         let rows: Vec<Boxed> = crate::catalog::owner::with_extension_owner(|| {
             crate::spi::execute_prepared(&statement, &args, |tuples| {
                 let to_vec = |array: Option<pgrx::Array<&[u8]>>| -> Vec<Option<Vec<u8>>> {
@@ -1546,6 +1744,7 @@ fn active_segment_key_boxes(
                         tuple.get::<Vec<u8>>(4)?,
                         tuple.get::<Vec<u8>>(5)?,
                         tuple.get::<String>(6)?,
+                        tuple.get::<pgrx::Uuid>(7)?.map(crate::spi::uuid_from_pgrx),
                     ));
                 }
                 Ok(out)
@@ -1553,9 +1752,10 @@ fn active_segment_key_boxes(
             .map_err(|error| error.to_string())
         })??;
         let mut boxes = Vec::with_capacity(rows.len());
-        let mut complete = !rows.iter().any(|(_, _, scoped, _, _, _)| *scoped != 0);
-        for (mins, maxs, _, key_min, key_max, path) in rows {
-            let (Some(path), true, true) = (path, mins.len() == key_columns.len(), maxs.len() == key_columns.len())
+        let mut complete = !rows.iter().any(|(_, _, scoped, _, _, _, _)| *scoped != 0);
+        for (mins, maxs, _, key_min, key_max, path, segment_id) in rows {
+            let (Some(path), Some(segment_id), true, true) =
+                (path, segment_id, mins.len() == key_columns.len(), maxs.len() == key_columns.len())
             else {
                 complete = false;
                 break;
@@ -1567,7 +1767,11 @@ fn active_segment_key_boxes(
                 break;
             };
             let tuple = if key_columns.len() > 1 { key_min.zip(key_max) } else { None };
-            boxes.push((path, koldstore_flush::compaction::SegmentRange { row_count: 0, bounds, tuple }));
+            boxes.push(SegmentKeyBox {
+                path,
+                segment_id,
+                range: koldstore_flush::compaction::SegmentRange { row_count: 0, bounds, tuple },
+            });
         }
         complete.then(|| std::rc::Rc::new(boxes))
     } else {
@@ -1944,43 +2148,23 @@ fn encode_prune_predicate_bounds(
     Ok(bounds)
 }
 
-fn refine_candidate_row_groups(
+/// The packed row-group index of each `(segment, column)` pair, from the cache or one SPI load
+/// (`column_codecs[i]`: the codec expected for `column_ids[i]`). A pair the catalog has no index
+/// for is left out.
+fn packed_row_group_indexes(
     table_oid: pg_sys::Oid,
     manifest_generation: u64,
-    catalog: &koldstore_migrate::ExistingTableCatalog,
-    mut candidates: Vec<(uuid::Uuid, SegmentStatsHint)>,
-    encoded_bounds: &EncodedPredicateBounds,
-) -> Result<Vec<SegmentStatsHint>, String> {
+    segment_ids: &[uuid::Uuid],
+    column_ids: &[i16],
+    column_codecs: &[i16],
+) -> Result<BTreeMap<(uuid::Uuid, i16), std::sync::Arc<crate::catalog::cache::CachedPackedRowGroupIndex>>, String> {
     use pgrx::datum::DatumWithOid;
 
-    if candidates.is_empty() || encoded_bounds.is_empty() {
-        return Ok(candidates.into_iter().map(|(_, hint)| hint).collect());
-    }
-    let segment_ids = candidates
-        .iter()
-        .map(|(segment_id, _)| *segment_id)
-        .collect::<Vec<_>>();
-    let column_ids = encoded_bounds.keys().copied().collect::<Vec<_>>();
-    // Each column's row-group bounds are only comparable when written with the codec this server
-    // expects for it (printed text: by this major).
-    let column_codecs = column_ids
-        .iter()
-        .map(|&column_id| {
-            catalog.column_by_attnum(column_id).map_or(koldstore_sortkey::CODEC_VERSION, |column| {
-                crate::catalog::index_codec(column.pg_type.type_oid(), column.is_primary_key)
-            })
-        })
-        .collect::<Vec<_>>();
-    let candidate_positions = candidates
-        .iter()
-        .enumerate()
-        .map(|(position, (segment_id, _))| (*segment_id, position))
-        .collect::<BTreeMap<_, _>>();
     let table_oid_u32 = table_oid.to_u32();
     let mut packed_indexes = BTreeMap::new();
     let mut missing_segments = BTreeMap::new();
-    for segment_id in &segment_ids {
-        for &column_id in &column_ids {
+    for segment_id in segment_ids {
+        for &column_id in column_ids {
             let key = crate::catalog::cache::PackedRowGroupCacheKey::new(
                 table_oid_u32,
                 manifest_generation,
@@ -2012,8 +2196,8 @@ fn refine_candidate_row_groups(
                     .map(crate::spi::uuid_to_pgrx)
                     .collect::<Vec<_>>(),
             ),
-            DatumWithOid::from(column_ids.clone()),
-            DatumWithOid::from(column_codecs.clone()),
+            DatumWithOid::from(column_ids.to_vec()),
+            DatumWithOid::from(column_codecs.to_vec()),
         ];
         crate::catalog::cache::record_packed_row_group_spi_load();
         let packed_rows: Vec<PackedRowGroupSpiRow> =
@@ -2092,7 +2276,7 @@ fn refine_candidate_row_groups(
         }
 
         for (segment_id, ()) in missing_segments {
-            for &column_id in &column_ids {
+            for &column_id in column_ids {
                 if packed_indexes.contains_key(&(segment_id, column_id)) {
                     continue;
                 }
@@ -2106,6 +2290,42 @@ fn refine_candidate_row_groups(
             }
         }
     }
+
+    Ok(packed_indexes)
+}
+
+fn refine_candidate_row_groups(
+    table_oid: pg_sys::Oid,
+    manifest_generation: u64,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    mut candidates: Vec<(uuid::Uuid, SegmentStatsHint)>,
+    encoded_bounds: &EncodedPredicateBounds,
+) -> Result<Vec<SegmentStatsHint>, String> {
+    if candidates.is_empty() || encoded_bounds.is_empty() {
+        return Ok(candidates.into_iter().map(|(_, hint)| hint).collect());
+    }
+    let segment_ids = candidates
+        .iter()
+        .map(|(segment_id, _)| *segment_id)
+        .collect::<Vec<_>>();
+    let column_ids = encoded_bounds.keys().copied().collect::<Vec<_>>();
+    // Each column's row-group bounds are only comparable when written with the codec this server
+    // expects for it (printed text: by this major).
+    let column_codecs = column_ids
+        .iter()
+        .map(|&column_id| {
+            catalog.column_by_attnum(column_id).map_or(koldstore_sortkey::CODEC_VERSION, |column| {
+                crate::catalog::index_codec(column.pg_type.type_oid(), column.is_primary_key)
+            })
+        })
+        .collect::<Vec<_>>();
+    let candidate_positions = candidates
+        .iter()
+        .enumerate()
+        .map(|(position, (segment_id, _))| (*segment_id, position))
+        .collect::<BTreeMap<_, _>>();
+    let packed_indexes =
+        packed_row_group_indexes(table_oid, manifest_generation, &segment_ids, &column_ids, &column_codecs)?;
 
     for ((segment_id, column_id), index) in packed_indexes {
         let Some((lower, upper)) = encoded_bounds.get(&column_id) else {

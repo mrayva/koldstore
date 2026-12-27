@@ -57,7 +57,7 @@ SELECT sqlreg.cps_row_groups($q$SELECT count(*) FROM sqlreg.cps WHERE ts BETWEEN
 -- Their new timestamps: the first segment is older than the second, so it is skipped.
 SELECT count(*) AS new_range_rows FROM sqlreg.cps WHERE ts >= '2030-01-01';
 SELECT sqlreg.cps_row_groups($q$SELECT count(*) FROM sqlreg.cps WHERE ts >= '2030-01-01'$q$) AS new_range_row_groups;
--- A range no row moved out of.
+-- A range no row moved out of: one row group, the second segment (ids 1600..1649) cannot shadow it.
 SELECT count(*) AS other_range_rows FROM sqlreg.cps WHERE ts BETWEEN '2026-01-01 00:58:21' AND '2026-01-01 01:06:40';
 SELECT sqlreg.cps_row_groups($q$SELECT count(*) FROM sqlreg.cps WHERE ts BETWEEN '2026-01-01 00:58:21' AND '2026-01-01 01:06:40'$q$) AS other_range_row_groups;
 SELECT count(*) AS total_rows FROM sqlreg.cps;
