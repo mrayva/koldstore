@@ -74,11 +74,14 @@ where
     F: Future,
 {
     tokio::pin!(future);
-    let mut interval = tokio::time::interval(Duration::from_millis(INTERRUPT_POLL_MS));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // First tick completes immediately; call the hook once up front.
-    interval.tick().await;
+    // Call the hook once up front, then every INTERRUPT_POLL_MS. Not by awaiting an interval's
+    // immediate first tick: tokio rounds timer deadlines up to the next millisecond, so on this
+    // current-thread runtime that await parked the backend for up to 1 ms on every call, even when
+    // `future` was ready at once (a cached footer: 11 segments cost 12 ms instead of 0.01 ms).
     call_interrupt_hook();
+    let period = Duration::from_millis(INTERRUPT_POLL_MS);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -106,6 +109,18 @@ mod tests {
     fn untimed_block_on_skips_timeout_path() {
         let value = block_on(async { 7_i32 }, None).expect("untimed");
         assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn ready_future_does_not_wait_for_a_timer_tick() {
+        // Each call used to park until the next millisecond tick (about 1 ms); 500 calls of a
+        // ready future must take far less than 500 ms, with and without a timeout.
+        let started = std::time::Instant::now();
+        for _ in 0..250 {
+            assert_eq!(block_on(async { 1_i32 }, None), Ok(1));
+            assert_eq!(block_on(async { 2_i32 }, Some(Duration::from_secs(5))), Ok(2));
+        }
+        assert!(started.elapsed() < Duration::from_millis(150), "took {:?}", started.elapsed());
     }
 
     #[test]
