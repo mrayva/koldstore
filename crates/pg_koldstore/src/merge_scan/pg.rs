@@ -36,6 +36,7 @@ mod pg_list;
 mod profile;
 pub(crate) mod qual;
 mod spi_query;
+mod tablesample;
 mod tuple;
 mod write_sources;
 
@@ -744,7 +745,26 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
     if row_lock_hydratable(root, rti, rte, snapshot.as_deref()) {
         return;
     }
+    // `TABLESAMPLE BERNOULLI/SYSTEM` is applied by the merge scan itself (see `tablesample`): its
+    // hot child must then be an unsampled scan, not the `SampleScan` PostgreSQL planned.
+    let sample_fraction = if (*rte).tablesample.is_null() {
+        None
+    } else {
+        let key_attnums = sample_key_attnums(snapshot.as_deref());
+        match tablesample::sample_clause(rte, rti, &key_attnums) {
+            Ok(_) => Some(tablesample::constant_fraction(rte).unwrap_or(1.0)),
+            Err(reason) => refuse_cold_read_feature(
+                table_oid,
+                &format!("TABLESAMPLE ({reason})"),
+            ),
+        }
+    };
     reject_unsupported_cold_read_features(root, rti, rte, table_oid);
+    if sample_fraction.is_some() {
+        (*rel).pathlist = std::ptr::null_mut();
+        (*rel).partial_pathlist = std::ptr::null_mut();
+        pg_sys::add_path(rel, pg_sys::create_seqscan_path(root, rel, (*rel).lateral_relids, 0));
+    }
 
     let segment_count = known_manifest.map_or(0, |(segment_count, _)| segment_count);
     // Row-estimate contribution of the active cold segments (upstream #124). A cache/SPI
@@ -788,7 +808,7 @@ unsafe extern "C-unwind" fn set_rel_pathlist(
         table_oid,
         known_manifest.map(|(_, generation)| generation),
         cold_row_count,
-    );
+    ) * sample_fraction.unwrap_or(1.0);
 
     // Strategy selection and CustomPath portfolio live in `path_strategy`.
     install_path_portfolio(
@@ -979,9 +999,9 @@ unsafe fn reject_unsupported_cold_read_features(
     rte: *mut pg_sys::RangeTblEntry,
     table_oid: pg_sys::Oid,
 ) {
-    let feature = if !(*rte).tablesample.is_null() {
-        Some("TABLESAMPLE")
-    } else if (0..list_len((*root).rowMarks)).any(|index| {
+    // `TABLESAMPLE` was checked by the caller: only the supported methods get here.
+    let _ = rte;
+    let feature = if (0..list_len((*root).rowMarks)).any(|index| {
         let mark = list_nth_ptr((*root).rowMarks, index).cast::<pg_sys::PlanRowMark>();
         !mark.is_null() && ((*mark).rti == rti || (*mark).prti == rti)
     }) {
@@ -990,17 +1010,37 @@ unsafe fn reject_unsupported_cold_read_features(
         None
     };
     if let Some(feature) = feature {
-        pgrx::ereport!(
-            pgrx::PgLogLevel::ERROR,
-            pgrx::PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "koldstore: {feature} is not supported on managed table {} while it has cold data \
-                 (upstream issue #125)",
-                crate::txn_writes::relation_display_name(table_oid)
-            ),
-            "cold rows live in Parquet segments, not in the heap; run the query on a table without cold data, or select the rows first and lock them by primary key in a separate statement"
-        );
+        refuse_cold_read_feature(table_oid, feature);
     }
+}
+
+unsafe fn refuse_cold_read_feature(table_oid: pg_sys::Oid, feature: &str) -> ! {
+    pgrx::ereport!(
+        pgrx::PgLogLevel::ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+        format!(
+            "koldstore: {feature} is not supported on managed table {} while it has cold data \
+             (upstream issue #125)",
+            crate::txn_writes::relation_display_name(table_oid)
+        ),
+        "cold rows live in Parquet segments, not in the heap; run the query on a table without cold data, or select the rows first and lock them by primary key in a separate statement"
+    );
+    unreachable!()
+}
+
+/// The columns that identify a row across hot and cold storage (scope, then primary key), which a
+/// sampled scan hashes to decide each row.
+fn sample_key_attnums(snapshot: Option<&koldstore_catalog::ManagedTableSnapshot>) -> Vec<i16> {
+    let Some(snapshot) = snapshot else {
+        return Vec::new();
+    };
+    snapshot
+        .scope_column_id
+        .map(|id| id.get())
+        .into_iter()
+        .chain(snapshot.primary_key_columns.iter().map(|column| column.column_id.get()))
+        .map(|attnum| attnum as i16)
+        .collect()
 }
 
 #[pgrx::pg_guard]
@@ -1057,11 +1097,27 @@ unsafe extern "C-unwind" fn plan_custom_path(
         None
     };
 
+    // A sampled scan applies the sample in its own filter, after the merge; every row it returns
+    // must then pass through `ExecScan`, which a hot child of the scan's own row shape ensures.
+    let rte = sampled_rte(root, scanrelid);
+    let mut actual_clauses = actual_clauses;
+    if !rte.is_null() {
+        let key_attnums = with_hook_disabled(|| {
+            crate::catalog::cache::managed_table_snapshot(table_oid).ok().flatten()
+        });
+        match tablesample::sample_clause(rte, scanrelid, &sample_key_attnums(key_attnums.as_deref())) {
+            Ok(clause) => {
+                actual_clauses = pg_sys::lappend(actual_clauses, clause.cast::<c_void>());
+            }
+            Err(reason) => refuse_cold_read_feature(table_oid, &format!("TABLESAMPLE ({reason})")),
+        }
+    }
     let mut planned_children = custom_plans;
-    if matches!(
+    if (matches!(
         strategy_tag,
         STRATEGY_TAG_ORDERED_PROGRESSIVE | STRATEGY_TAG_UNORDERED_HOT_FIRST
-    ) && !root.is_null()
+    ) || !rte.is_null())
+        && !root.is_null()
         && !rel.is_null()
     {
         planned_children = widen_native_hot_children(root, rel, custom_plans);
@@ -1106,6 +1162,23 @@ unsafe extern "C-unwind" fn plan_custom_path(
 /// `variable not found in subplan target list`. When the index-only tlist
 /// already covers the PK (e.g. `SELECT id ORDER BY id`), [`NativeHotCursor`]
 /// still opens; otherwise execution falls back to SPI JSON.
+/// The range-table entry of `scanrelid` when it has a `TABLESAMPLE` clause, else null.
+unsafe fn sampled_rte(root: *mut pg_sys::PlannerInfo, scanrelid: pg_sys::Index) -> *mut pg_sys::RangeTblEntry {
+    if root.is_null()
+        || (*root).simple_rte_array.is_null()
+        || scanrelid == 0
+        || scanrelid as i32 >= (*root).simple_rel_array_size
+    {
+        return std::ptr::null_mut();
+    }
+    let rte = *(*root).simple_rte_array.add(scanrelid as usize);
+    if rte.is_null() || (*rte).tablesample.is_null() {
+        std::ptr::null_mut()
+    } else {
+        rte
+    }
+}
+
 unsafe fn widen_native_hot_children(
     root: *mut pg_sys::PlannerInfo,
     rel: *mut pg_sys::RelOptInfo,
@@ -1178,6 +1251,7 @@ unsafe extern "C-unwind" fn begin_custom_scan(
         return;
     }
     split_volatile_quals(node);
+    tablesample::reset_execution_seed((*(*node).ss.ps.plan).qual);
     // PostgreSQL attaches PlanState.instrument only after BeginCustomScan
     // returns. EState already carries the same native instrumentation request.
     let instrumentation = estate.as_ref().map_or(0, |estate| estate.es_instrument);

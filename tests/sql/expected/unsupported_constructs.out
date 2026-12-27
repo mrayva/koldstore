@@ -28,8 +28,16 @@ INSERT 0 5
         7
 (1 row)
 
-psql:<PATH>: ERROR:  koldstore: TABLESAMPLE is not supported on managed table sqlreg.u1 while it has cold data (upstream issue #125)
-psql:<PATH>: ERROR:  koldstore: TABLESAMPLE is not supported on managed table sqlreg.u1 while it has cold data (upstream issue #125)
+ bernoulli_0
+-------------
+           0
+(1 row)
+
+ system_100
+------------
+          7
+(1 row)
+
  hot_only_table_tablesample
 ----------------------------
                           5

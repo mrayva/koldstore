@@ -7,7 +7,8 @@
 //! `FROM` of an `UPDATE`, the `USING` of a `DELETE` or `MERGE`, an `IN (SELECT ...)` / `EXISTS`
 //! sub-select (pulled up into a semi-join), an inlined CTE -- so until 2026-12-25 those were read
 //! hot-only: `INSERT INTO archive SELECT * FROM managed` copied no cold rows, `UPDATE ... FROM
-//! managed` skipped the rows whose match was cold, all without an error.
+//! managed` skipped the rows whose match was cold, all without an error. A source with
+//! `TABLESAMPLE` was read hot-only until 2026-12-27.
 //!
 //! [`wrap_cold_read_sources`] runs in the planner hook before planning and turns each such table,
 //! when it has cold data, into a sub-query over the same table: `FROM managed m` becomes `FROM
@@ -62,7 +63,6 @@ unsafe fn visit_query(query: *mut pg_sys::Query, in_write: bool) {
                     && (*rte).inFromCl
                     && rti != (*query).resultRelation
                     && rti != (*query).mergeTargetRelation
-                    && (*rte).tablesample.is_null()
                     && reads_cold_data((*rte).relid, (*rte).inh, (*rte).rellockmode)
                 {
                     wrap_relation(query, rti, rte);
@@ -231,5 +231,8 @@ unsafe fn wrap_relation(query: *mut pg_sys::Query, rti: i32, rte: *mut pg_sys::R
         (*rte).perminfoindex = 0;
         (*rte).inh = false;
         (*rte).securityQuals = std::ptr::null_mut();
+        // A `TABLESAMPLE` clause moved into the sub-query with the table, where the merge scan
+        // samples hot and cold rows alike.
+        (*rte).tablesample = std::ptr::null_mut();
     }
 }

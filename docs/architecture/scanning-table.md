@@ -506,7 +506,8 @@ instrumented execution.
 | `SELECT ctid`, `xmin`, or another PostgreSQL system column from a cold-capable managed relation | Error: KoldMergeScan cannot materialize heap system attributes from Parquet. |
 | `SELECT ... FOR UPDATE/SHARE` that can reach cold rows | Unsupported: cold rows have no heap TID to lock. |
 | `SERIALIZABLE` transaction that can read cold rows | Unsupported as a PostgreSQL-equivalent guarantee: cold reads do not participate in heap predicate locking. |
-| `TABLESAMPLE`, inheritance/partition routing, or `TRUNCATE ... CASCADE` involving managed cold data | Not part of the supported preview contract; these shapes must not be assumed hot+cold complete. |
+| `TABLESAMPLE BERNOULLI` / `SYSTEM` | Supported: the merge scan plans an unsampled heap child and applies the sample as its own filter, `koldstore.tablesample_keep(hash(primary key, seed), percent)`, after the merge. Other sample methods are refused. |
+| Inheritance/partition routing, or `TRUNCATE ... CASCADE` involving managed cold data | Not part of the supported preview contract; these shapes must not be assumed hot+cold complete. |
 | `koldstore.max_merge_seen_keys` exceeded | Error rather than dropping older keys from winner resolution. |
 | `koldstore.cold_reads = off` while cold is required | Error rather than an incomplete hot-only answer. |
 

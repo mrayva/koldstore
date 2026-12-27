@@ -1225,6 +1225,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.wait_for_async_mirror()\n RETURNS bigint\n LANGUAGE c\n STRICT\nAS '$libdir/koldstore', $function$wait_for_async_mirror_wrapper$function$\n",
             "revoke_public": false
         },
+        "function tablesample_seed(salt bigint) returns bigint [tablesample_seed_wrapper]": {
+            "add": "koldstore.tablesample_seed(salt bigint)",
+            "name": "tablesample_seed",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.tablesample_seed(salt bigint)\n RETURNS bigint\n LANGUAGE c\n STABLE PARALLEL SAFE STRICT\nAS '$libdir/koldstore', $function$tablesample_seed_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function spock_pk_object(rel regclass, obj jsonb) returns jsonb [sql:8f43ded2dfa8]": {
             "add": "koldstore.spock_pk_object(rel regclass, obj jsonb)",
             "name": "spock_pk_object",
@@ -1259,6 +1265,12 @@
             "add": "koldstore.table_status(table_name regclass)",
             "name": "table_status",
             "create": "CREATE OR REPLACE FUNCTION koldstore.table_status(table_name regclass)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$table_status_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
+        "function tablesample_keep(key_hash bigint, percent real) returns boolean [tablesample_keep_wrapper]": {
+            "add": "koldstore.tablesample_keep(key_hash bigint, percent real)",
+            "name": "tablesample_keep",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.tablesample_keep(key_hash bigint, percent real)\n RETURNS boolean\n LANGUAGE c\n IMMUTABLE PARALLEL SAFE\nAS '$libdir/koldstore', $function$tablesample_keep_wrapper$function$\n",
             "revoke_public": false
         },
         "function internal_encode_sort_key(value anyelement) returns bytea [internal_encode_sort_key_wrapper]": {

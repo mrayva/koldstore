@@ -1,0 +1,269 @@
+//! `TABLESAMPLE BERNOULLI` / `SYSTEM` over hot + cold data.
+//!
+//! PostgreSQL's sample methods only see the heap, so a sampled scan of a managed table with cold
+//! data is planned as an ordinary merge scan over an unsampled sequential-scan child, and the
+//! sample becomes one more clause of the merge scan's own filter:
+//!
+//! ```text
+//! koldstore.tablesample_keep(hash(primary key, seed), percent)
+//! ```
+//!
+//! The clause is applied once to every row the merge returns, after hot rows have hidden their
+//! cold versions, so a sampled-out hot row can never let a stale cold version through. Each row is
+//! kept with probability `percent / 100`, decided by a hash of its key: `REPEATABLE (seed)` gives
+//! the same sample on every run, also after rows move from the heap to cold storage. Without
+//! `REPEATABLE`, each execution draws its own seed (see [`reset_execution_seed`]). `SYSTEM`, which
+//! PostgreSQL samples by heap page, is sampled row by row here too: it returns a sample of the
+//! same expected size, but reads every row.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::os::raw::c_void;
+
+use pgrx::pg_sys;
+
+use super::pg_list::{list_len, list_nth_ptr, make_pg_string};
+
+const KEEP_FUNCTION: &str = "tablesample_keep";
+const SEED_FUNCTION: &str = "tablesample_seed";
+
+thread_local! {
+    /// The seed of the current execution of each sampled scan without `REPEATABLE`, by the
+    /// random salt its plan carries.
+    static EXECUTION_SEEDS: RefCell<HashMap<i64, i64>> = RefCell::new(HashMap::new());
+}
+
+/// Whether `rte` samples with a method this module supports.
+pub(super) unsafe fn supported(rte: *mut pg_sys::RangeTblEntry) -> bool {
+    let clause = (*rte).tablesample;
+    !clause.is_null()
+        && matches!((*clause).tsmhandler.to_u32(), pg_sys::F_BERNOULLI | pg_sys::F_SYSTEM)
+        && list_len((*clause).args) == 1
+}
+
+/// The sampled fraction, when the percentage is a valid constant: used to scale row estimates.
+pub(super) unsafe fn constant_fraction(rte: *mut pg_sys::RangeTblEntry) -> Option<f64> {
+    let clause = (*rte).tablesample;
+    if clause.is_null() || list_len((*clause).args) != 1 {
+        return None;
+    }
+    let argument = list_nth_ptr((*clause).args, 0).cast::<pg_sys::Node>();
+    if argument.is_null() || (*argument).type_ != pg_sys::NodeTag::T_Const {
+        return None;
+    }
+    let constant = argument.cast::<pg_sys::Const>();
+    if (*constant).constisnull || (*constant).consttype != pg_sys::FLOAT4OID {
+        return None;
+    }
+    let percent = f64::from(f32::from_bits((*constant).constvalue.value() as u32));
+    (0.0..=100.0).contains(&percent).then_some(percent / 100.0)
+}
+
+/// Builds the sampling clause for the merge scan of `rte` (relation `scanrelid`), keyed by
+/// `key_attnums`. Returns an error, for the caller to refuse the query with, when a key column's
+/// type has no hash function or the extension's support functions are missing.
+pub(super) unsafe fn sample_clause(
+    rte: *mut pg_sys::RangeTblEntry,
+    scanrelid: pg_sys::Index,
+    key_attnums: &[i16],
+) -> Result<*mut pg_sys::Expr, String> {
+    let clause = (*rte).tablesample;
+    if clause.is_null() || !supported(rte) {
+        return Err("sample methods other than BERNOULLI and SYSTEM".to_string());
+    }
+    if key_attnums.is_empty() {
+        return Err("a table without a primary key".to_string());
+    }
+    let keep = function_oid(KEEP_FUNCTION, &[pg_sys::INT8OID, pg_sys::FLOAT4OID])?;
+    let mut hash: *mut pg_sys::Expr = if (*clause).repeatable.is_null() {
+        let seed = function_oid(SEED_FUNCTION, &[pg_sys::INT8OID])?;
+        let salt = pg_sys::pg_prng_uint64(&raw mut pg_sys::pg_global_prng_state) as i64;
+        function_call(seed, pg_sys::INT8OID, &[int8_const(salt)], pg_sys::InvalidOid)
+    } else {
+        let repeatable = pg_sys::copyObjectImpl((*clause).repeatable.cast::<c_void>()).cast::<pg_sys::Expr>();
+        function_call(
+            pg_sys::Oid::from(pg_sys::F_HASHFLOAT8EXTENDED),
+            pg_sys::INT8OID,
+            &[repeatable, int8_const(0)],
+            pg_sys::InvalidOid,
+        )
+    };
+    let relation = (*rte).relid;
+    for &attnum in key_attnums {
+        let mut type_oid = pg_sys::InvalidOid;
+        let mut typmod = -1;
+        let mut collation = pg_sys::InvalidOid;
+        pg_sys::get_atttypetypmodcoll(relation, attnum, &mut type_oid, &mut typmod, &mut collation);
+        let cache = pg_sys::lookup_type_cache(
+            pg_sys::getBaseType(type_oid),
+            pg_sys::TYPECACHE_HASH_EXTENDED_PROC as i32,
+        );
+        let hash_proc = if cache.is_null() { pg_sys::InvalidOid } else { (*cache).hash_extended_proc };
+        if hash_proc == pg_sys::InvalidOid {
+            return Err(format!(
+                "a primary key column (attribute {attnum}) whose type has no hash function"
+            ));
+        }
+        let column = pg_sys::makeVar(scanrelid as i32, attnum, type_oid, typmod, collation, 0);
+        hash = function_call(hash_proc, pg_sys::INT8OID, &[column.cast(), hash], collation);
+    }
+    let percent = pg_sys::copyObjectImpl(list_nth_ptr((*clause).args, 0)).cast::<pg_sys::Expr>();
+    Ok(function_call(keep, pg_sys::BOOLOID, &[hash, percent], pg_sys::InvalidOid))
+}
+
+/// Draws a fresh seed for each sampling clause without `REPEATABLE` in `qual`: called when a scan
+/// starts, so each execution of a cached plan samples anew.
+pub(super) unsafe fn reset_execution_seed(qual: *mut pg_sys::List) {
+    let Ok(seed_oid) = function_oid(SEED_FUNCTION, &[pg_sys::INT8OID]) else {
+        return;
+    };
+    let mut salts = Vec::new();
+    for index in 0..list_len(qual) {
+        collect_salts(list_nth_ptr(qual, index).cast(), seed_oid, &mut salts);
+    }
+    if salts.is_empty() {
+        return;
+    }
+    EXECUTION_SEEDS.with(|seeds| {
+        let mut seeds = seeds.borrow_mut();
+        for salt in salts {
+            seeds.insert(salt, random_i64());
+        }
+    });
+}
+
+unsafe fn collect_salts(node: *mut pg_sys::Node, seed_oid: pg_sys::Oid, salts: &mut Vec<i64>) {
+    if node.is_null() || (*node).type_ != pg_sys::NodeTag::T_FuncExpr {
+        return;
+    }
+    let call = node.cast::<pg_sys::FuncExpr>();
+    if (*call).funcid == seed_oid && list_len((*call).args) == 1 {
+        let argument = list_nth_ptr((*call).args, 0).cast::<pg_sys::Node>();
+        if !argument.is_null() && (*argument).type_ == pg_sys::NodeTag::T_Const {
+            let constant = argument.cast::<pg_sys::Const>();
+            if !(*constant).constisnull {
+                salts.push((*constant).constvalue.value() as i64);
+            }
+        }
+        return;
+    }
+    for index in 0..list_len((*call).args) {
+        collect_salts(list_nth_ptr((*call).args, index).cast(), seed_oid, salts);
+    }
+}
+
+fn random_i64() -> i64 {
+    // SAFETY: PostgreSQL's backend-global generator, seeded at backend start.
+    unsafe { pg_sys::pg_prng_uint64(&raw mut pg_sys::pg_global_prng_state) as i64 }
+}
+
+unsafe fn function_oid(name: &str, argument_types: &[pg_sys::Oid]) -> Result<pg_sys::Oid, String> {
+    let mut names = pg_sys::lappend(std::ptr::null_mut(), make_pg_string("koldstore").cast::<c_void>());
+    names = pg_sys::lappend(names, make_pg_string(name).cast::<c_void>());
+    let oid = pg_sys::LookupFuncName(
+        names,
+        argument_types.len() as i32,
+        argument_types.as_ptr(),
+        true,
+    );
+    if oid == pg_sys::InvalidOid {
+        Err(format!(
+            "function koldstore.{name} is missing; run SELECT koldstore.sync_sql_objects(dry_run => false)"
+        ))
+    } else {
+        Ok(oid)
+    }
+}
+
+unsafe fn function_call(
+    function: pg_sys::Oid,
+    result_type: pg_sys::Oid,
+    arguments: &[*mut pg_sys::Expr],
+    input_collation: pg_sys::Oid,
+) -> *mut pg_sys::Expr {
+    let mut list: *mut pg_sys::List = std::ptr::null_mut();
+    for argument in arguments {
+        list = pg_sys::lappend(list, argument.cast::<c_void>());
+    }
+    pg_sys::makeFuncExpr(
+        function,
+        result_type,
+        list,
+        pg_sys::InvalidOid,
+        input_collation,
+        pg_sys::CoercionForm::COERCE_EXPLICIT_CALL,
+    )
+    .cast()
+}
+
+unsafe fn int8_const(value: i64) -> *mut pg_sys::Expr {
+    pg_sys::makeConst(
+        pg_sys::INT8OID,
+        -1,
+        pg_sys::InvalidOid,
+        8,
+        pg_sys::Datum::from(value),
+        false,
+        true,
+    )
+    .cast()
+}
+
+/// Whether a row whose key hashes to `key_hash` is in a `percent` per cent sample.
+/// `key_hash` is null only when the `REPEATABLE` seed was null.
+#[pgrx::pg_extern(immutable, parallel_safe, schema = "koldstore", name = "tablesample_keep")]
+fn tablesample_keep(key_hash: Option<i64>, percent: Option<f32>) -> bool {
+    let Some(percent) = percent else {
+        pgrx::ereport!(
+            pgrx::PgLogLevel::ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_INVALID_TABLESAMPLE_ARGUMENT,
+            "TABLESAMPLE parameter cannot be null"
+        );
+        unreachable!()
+    };
+    if percent.is_nan() || !(0.0..=100.0).contains(&percent) {
+        pgrx::ereport!(
+            pgrx::PgLogLevel::ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_INVALID_TABLESAMPLE_ARGUMENT,
+            "sample percentage must be between 0 and 100"
+        );
+    }
+    let Some(key_hash) = key_hash else {
+        pgrx::ereport!(
+            pgrx::PgLogLevel::ERROR,
+            pgrx::PgSqlErrorCode::ERRCODE_INVALID_TABLESAMPLE_REPEAT,
+            "TABLESAMPLE REPEATABLE parameter cannot be null"
+        );
+        unreachable!()
+    };
+    sample_position(key_hash as u64) < f64::from(percent) / 100.0
+}
+
+/// The seed for the current execution of the sampled scan whose plan carries `salt`.
+#[pgrx::pg_extern(stable, parallel_safe, schema = "koldstore", name = "tablesample_seed")]
+fn tablesample_seed(salt: i64) -> i64 {
+    EXECUTION_SEEDS.with(|seeds| *seeds.borrow_mut().entry(salt).or_insert_with(random_i64))
+}
+
+/// Maps a key hash to `[0, 1)`, after one more mixing round (splitmix64's finalizer) so a hash
+/// function with weak high bits still spreads evenly.
+fn sample_position(hash: u64) -> f64 {
+    let mut mixed = hash;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^= mixed >> 31;
+    (mixed >> 11) as f64 / (1_u64 << 53) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sample_position;
+
+    #[test]
+    fn sample_positions_spread_evenly_over_consecutive_hashes() {
+        let rows = 100_000_u64;
+        let kept = (0..rows).filter(|hash| sample_position(*hash) < 0.1).count();
+        assert!((9_000..11_000).contains(&kept), "kept {kept} of {rows}");
+        assert!((0..rows).all(|hash| (0.0..1.0).contains(&sample_position(hash))));
+    }
+}

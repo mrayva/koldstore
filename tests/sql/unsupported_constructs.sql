@@ -4,6 +4,7 @@
 --
 -- Regression: TABLESAMPLE quietly sampled only the hot heap (cold rows were all
 -- returned), and row-level locks failed late with an "system attribute -1" error.
+-- TABLESAMPLE BERNOULLI / SYSTEM work over cold data since 2026-12-27 (see tablesample_cold).
 
 \set ON_ERROR_STOP off
 \set VERBOSITY terse
@@ -29,8 +30,8 @@ INSERT INTO sqlreg.u2 SELECT g, 'h' || g FROM generate_series(1, 5) g;
 SELECT count(*) AS baseline FROM sqlreg.u1;
 
 -- ------------------------------------------------------------- TABLESAMPLE
-SELECT count(*) FROM sqlreg.u1 TABLESAMPLE BERNOULLI (0);
-SELECT count(*) FROM sqlreg.u1 TABLESAMPLE SYSTEM (100);
+SELECT count(*) AS bernoulli_0 FROM sqlreg.u1 TABLESAMPLE BERNOULLI (0);
+SELECT count(*) AS system_100 FROM sqlreg.u1 TABLESAMPLE SYSTEM (100);
 SELECT count(*) AS hot_only_table_tablesample FROM sqlreg.u2 TABLESAMPLE BERNOULLI (100);
 
 -- ------------------------------------------------------ row-level locking

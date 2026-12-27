@@ -1,0 +1,189 @@
+CREATE TABLE
+INSERT 0 2000
+ managed
+---------
+ t
+(1 row)
+
+ caught_up
+-----------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+SET
+UPDATE 400
+RESET
+ caught_up_again
+-----------------
+ t
+(1 row)
+
+ live | hot
+------+-----
+ 2000 | 400
+(1 row)
+
+ bernoulli_0
+-------------
+           0
+(1 row)
+
+ bernoulli_100
+---------------
+          2000
+(1 row)
+
+ system_100
+------------
+       2000
+(1 row)
+
+SELECT 606
+ about_30_percent | keys_unique | stale_versions | hot_rows_sampled_too
+------------------+-------------+----------------+----------------------
+ t                | t           |              0 | t
+(1 row)
+
+ repeatable_differences
+------------------------
+                      0
+(1 row)
+
+ system_matches_bernoulli
+--------------------------
+                        0
+(1 row)
+
+ other_seed_differs
+--------------------
+ t
+(1 row)
+
+ hot_rows_flushed
+------------------
+ t
+(1 row)
+
+ differences_after_flush
+-------------------------
+                       0
+(1 row)
+
+ runs_differ
+-------------
+ t
+(1 row)
+
+ scans_in_one_statement_differ
+-------------------------------
+ t
+(1 row)
+
+PREPARE
+SET
+SELECT 1
+SELECT 1
+ prepared_executions_differ
+----------------------------
+ t
+(1 row)
+
+RESET
+DEALLOCATE
+ cold_key_100
+--------------
+            1
+(1 row)
+
+ cold_key_0
+------------
+          0
+(1 row)
+
+SET
+UPDATE 1
+RESET
+ caught_up_after_update
+------------------------
+ t
+(1 row)
+
+ updated_key_100
+-----------------
+               1
+(1 row)
+
+ updated_key_0
+---------------
+             0
+(1 row)
+
+ filtered_sample
+-----------------
+ t
+(1 row)
+
+CREATE TABLE
+INSERT 0 2000
+TRUNCATE TABLE
+INSERT 0 606
+ copied_differences
+--------------------
+                  0
+(1 row)
+
+INSERT 0 2000
+DELETE 1948
+ left_after_delete
+-------------------
+               658
+(1 row)
+
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2000
+ tsp_managed
+-------------
+ t
+(1 row)
+
+ tsp_caught_up
+---------------
+ t
+(1 row)
+
+ tsp_1_flushed
+---------------
+ t
+(1 row)
+
+ partitioned_100
+-----------------
+            2000
+(1 row)
+
+ partitioned_about_30_percent | from_cold_partition | from_hot_partition
+------------------------------+---------------------+--------------------
+ t                            | t                   | t
+(1 row)
+
+CREATE FUNCTION
+                                                              plan
+--------------------------------------------------------------------------------------------------------------------------------
+ Custom Scan (KoldMergeScan) on ts
+   Filter: koldstore.tablesample_keep(hashint4extended(id, hashfloat8extended('1'::double precision, '0'::bigint)), '10'::real)
+       Planned Access: Seq Scan
+   ->  Seq Scan on ts
+(4 rows)
+
+psql:<PATH>: ERROR:  sample percentage must be between 0 and 100
+psql:<PATH>: ERROR:  TABLESAMPLE parameter cannot be null
+psql:<PATH>: ERROR:  TABLESAMPLE REPEATABLE parameter cannot be null
+CREATE EXTENSION
+psql:<PATH>: ERROR:  koldstore: TABLESAMPLE (sample methods other than BERNOULLI and SYSTEM) is not supported on managed table sqlreg.ts while it has cold data (upstream issue #125)

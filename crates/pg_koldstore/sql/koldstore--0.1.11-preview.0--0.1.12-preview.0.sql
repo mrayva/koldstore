@@ -449,6 +449,22 @@ STRICT SECURITY DEFINER
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'rewrite_cold_segments_pg_wrapper';
 
+-- TABLESAMPLE over hot + cold data: the merge scan's sampling clause.
+CREATE FUNCTION koldstore."tablesample_keep"(
+	"key_hash" bigint,
+	"percent" real
+) RETURNS bool
+IMMUTABLE PARALLEL SAFE
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'tablesample_keep_wrapper';
+
+CREATE FUNCTION koldstore."tablesample_seed"(
+	"salt" bigint
+) RETURNS bigint
+STABLE STRICT PARALLEL SAFE
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'tablesample_seed_wrapper';
+
 CREATE FUNCTION koldstore."reap_compacted_segments"(
 	"table_name" regclass,
 	"grace_seconds" INT DEFAULT 600
