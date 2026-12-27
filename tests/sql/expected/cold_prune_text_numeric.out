@@ -1,0 +1,115 @@
+CREATE FUNCTION
+CREATE TABLE
+INSERT 0 4000
+ ctn_managed
+-------------
+ t
+(1 row)
+
+ ctn_caught_up
+---------------
+ t
+(1 row)
+
+ ctn_flushed
+-------------
+ t
+(1 row)
+
+ segments | row_groups
+----------+------------
+        1 |          8
+(1 row)
+
+ c_range_rows
+--------------
+         1000
+(1 row)
+
+ c_range_row_groups
+--------------------
+                  2
+(1 row)
+
+ c_above_rows
+--------------
+         1000
+(1 row)
+
+ c_above_row_groups
+--------------------
+                  3
+(1 row)
+
+ ucs_below_row_groups
+----------------------
+                    3
+(1 row)
+
+ name_rows
+-----------
+      1000
+(1 row)
+
+ name_row_groups
+-----------------
+               2
+(1 row)
+
+ unicode_rows
+--------------
+         1000
+(1 row)
+
+ unicode_row_groups
+--------------------
+                  8
+(1 row)
+
+ amount_range_rows
+-------------------
+                67
+(1 row)
+
+ amount_range_row_groups
+-------------------------
+                       1
+(1 row)
+
+ amount_point_rows
+-------------------
+                 1
+(1 row)
+
+ amount_point_row_groups
+-------------------------
+                       1
+(1 row)
+
+ amount_above_rows
+-------------------
+                67
+(1 row)
+
+ amount_above_row_groups
+-------------------------
+                       1
+(1 row)
+
+ amount_negative_row_groups
+----------------------------
+                          0
+(1 row)
+
+ total_rows
+------------
+       4000
+(1 row)
+
+ ctn_caught_up_before_drop
+---------------------------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

@@ -321,19 +321,23 @@ fn extract_column_index(
 /// The row groups of `selected` that footer statistics cannot rule out for every range: a row group
 /// is skipped when its column's min/max lies wholly outside a range. A column without statistics,
 /// with inexact ones, or of a type whose statistics do not map to Sort Key bytes keeps the row group.
-/// A text range is only applied as an equality (byte order is not collation order).
+/// Text ranges compare UTF-8 bytes: the caller passes a text range only when its collation orders
+/// bytes (before 2026-12-26 only equalities were applied). `numeric` uses the footer's
+/// [`NUMERIC_ROW_GROUP_BOUNDS_KEY`] bounds, not Parquet's statistics of its text.
 #[must_use]
 pub fn prune_row_groups_by_column_ranges(
     metadata: &ParquetMetaData,
     selected: &[usize],
     ranges: &[crate::reader::ColumnRange],
 ) -> Vec<usize> {
+    let numeric = ranges
+        .iter()
+        .any(|range| range.sort_key_type == SortKeyType::Numeric)
+        .then(|| decode_numeric_row_group_bounds(metadata))
+        .flatten()
+        .unwrap_or_default();
     let columns: Vec<(Option<usize>, &crate::reader::ColumnRange)> = ranges
         .iter()
-        .filter(|range| {
-            range.sort_key_type != SortKeyType::Text
-                || (range.lower.is_some() && range.lower == range.upper)
-        })
         .map(|range| (parquet_column_index(metadata, &range.column), range))
         .collect();
     selected
@@ -341,6 +345,16 @@ pub fn prune_row_groups_by_column_ranges(
         .copied()
         .filter(|&row_group| {
             columns.iter().all(|(column_index, range)| {
+                if range.sort_key_type == SortKeyType::Numeric {
+                    // Parquet's statistics are of the text; flush's footer bounds are in numeric order.
+                    let Some(Some((min, max))) =
+                        numeric.get(&range.column).and_then(|groups| groups.get(row_group))
+                    else {
+                        return true;
+                    };
+                    return range.lower.as_ref().is_none_or(|lower| max >= lower)
+                        && range.upper.as_ref().is_none_or(|upper| min <= upper);
+                }
                 let Some(column_index) = column_index else {
                     return true;
                 };
@@ -360,6 +374,81 @@ pub fn prune_row_groups_by_column_ranges(
             })
         })
         .collect()
+}
+
+/// Footer key-value entry holding each `numeric` column's row-group bounds in numeric order (the keys of
+/// `koldstore_sortkey::encode_numeric_key`): JSON `{"column": [["<hex min>", "<hex max>"] | null, ...]}`,
+/// one entry per row group. Written by flush since 2026-12-26; files without it are not pruned by it.
+pub const NUMERIC_ROW_GROUP_BOUNDS_KEY: &str = "koldstore.numeric_row_group_bounds";
+
+type RowGroupBounds = Vec<Option<(Vec<u8>, Vec<u8>)>>;
+
+/// Encodes [`NUMERIC_ROW_GROUP_BOUNDS_KEY`]'s value.
+#[must_use]
+pub fn encode_numeric_row_group_bounds<'a>(
+    columns: impl IntoIterator<Item = (&'a str, &'a [Option<(Vec<u8>, Vec<u8>)>])>,
+) -> String {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+    let object: serde_json::Map<String, serde_json::Value> = columns
+        .into_iter()
+        .map(|(column, groups)| {
+            let groups = groups
+                .iter()
+                .map(|bounds| match bounds {
+                    Some((min, max)) => serde_json::json!([hex(min), hex(max)]),
+                    None => serde_json::Value::Null,
+                })
+                .collect();
+            (column.to_string(), serde_json::Value::Array(groups))
+        })
+        .collect();
+    serde_json::Value::Object(object).to_string()
+}
+
+/// Decodes [`NUMERIC_ROW_GROUP_BOUNDS_KEY`] from a file's footer; `None` when absent or malformed.
+/// A column whose list does not have one entry per row group is left out.
+#[must_use]
+pub fn decode_numeric_row_group_bounds(
+    metadata: &ParquetMetaData,
+) -> Option<BTreeMap<String, RowGroupBounds>> {
+    fn unhex(text: &str) -> Option<Vec<u8>> {
+        if text.len() % 2 != 0 {
+            return None;
+        }
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(text.get(index..index + 2)?, 16).ok())
+            .collect()
+    }
+    let value = metadata
+        .file_metadata()
+        .key_value_metadata()?
+        .iter()
+        .find(|entry| entry.key == NUMERIC_ROW_GROUP_BOUNDS_KEY)?
+        .value
+        .as_deref()?;
+    let parsed: serde_json::Value = serde_json::from_str(value).ok()?;
+    let row_groups = metadata.num_row_groups();
+    let mut columns = BTreeMap::new();
+    for (column, groups) in parsed.as_object()? {
+        let Some(groups) = groups.as_array() else {
+            continue;
+        };
+        if groups.len() != row_groups {
+            continue;
+        }
+        let bounds: RowGroupBounds = groups
+            .iter()
+            .map(|group| {
+                let pair = group.as_array()?;
+                Some((unhex(pair.first()?.as_str()?)?, unhex(pair.get(1)?.as_str()?)?))
+            })
+            .collect();
+        columns.insert(column.clone(), bounds);
+    }
+    Some(columns)
 }
 
 fn parquet_column_index(metadata: &ParquetMetaData, column_name: &str) -> Option<usize> {

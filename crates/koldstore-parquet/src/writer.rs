@@ -65,6 +65,9 @@ pub struct WriterOptions {
     pub data_page_row_count_limit: Option<usize>,
     /// Native Parquet `sorting_columns` declared in row-group metadata.
     pub sorting_columns: Vec<SortingColumnSpec>,
+    /// `numeric` columns (stored as text) whose row groups get numeric-order bounds in the footer,
+    /// under [`crate::footer::NUMERIC_ROW_GROUP_BOUNDS_KEY`]. Only the streaming writer writes them.
+    pub numeric_bound_columns: Vec<String>,
 }
 
 /// Independent file-packing limits applied after flush eligibility is resolved.
@@ -139,6 +142,38 @@ impl Write for SharedWriteBuffer {
 pub struct StreamingParquetSegmentWriter {
     writer: ArrowWriter<SharedWriteBuffer>,
     output: SharedWriteBuffer,
+    numeric_bounds: Vec<NumericRowGroupBounds>,
+}
+
+/// Numeric-order bounds of one `numeric` column, one entry per row group written so far (`None`:
+/// unknown, so never pruned).
+struct NumericRowGroupBounds {
+    column: String,
+    row_groups: Vec<Option<(Vec<u8>, Vec<u8>)>>,
+}
+
+/// The smallest and largest [`koldstore_sortkey::encode_numeric_key`] of a column's non-null values
+/// in `batch`; `Some(None)` when all are null, `None` when a value cannot be encoded or the column is
+/// not text.
+fn numeric_batch_bounds(batch: &RecordBatch, column: &str) -> Option<Option<(Vec<u8>, Vec<u8>)>> {
+    use arrow_array::Array;
+
+    let strings = batch
+        .column_by_name(column)?
+        .as_any()
+        .downcast_ref::<arrow_array::StringArray>()?;
+    let mut bounds: Option<(Vec<u8>, Vec<u8>)> = None;
+    for row in 0..strings.len() {
+        if strings.is_null(row) {
+            continue;
+        }
+        let key = koldstore_sortkey::encode_numeric_key(strings.value(row)).ok()?;
+        bounds = Some(match bounds {
+            None => (key.clone(), key),
+            Some((min, max)) => (if key < min { key.clone() } else { min }, if key > max { key } else { max }),
+        });
+    }
+    Some(bounds)
 }
 
 impl StreamingParquetSegmentWriter {
@@ -158,7 +193,13 @@ impl StreamingParquetSegmentWriter {
                     .map_err(ParquetError::General)?,
             ),
         )?;
-        Ok(Self { writer, output })
+        let numeric_bounds = options
+            .numeric_bound_columns
+            .iter()
+            .filter(|column| schema.field_with_name(column).is_ok())
+            .map(|column| NumericRowGroupBounds { column: column.clone(), row_groups: Vec::new() })
+            .collect();
+        Ok(Self { writer, output, numeric_bounds })
     }
 
     /// Writes and flushes one bounded row group.
@@ -167,8 +208,23 @@ impl StreamingParquetSegmentWriter {
     ///
     /// Returns an error when Parquet encoding or row-group flush fails.
     pub fn write_batch(&mut self, batch: &RecordBatch) -> Result<(), ParquetError> {
+        let before = self.writer.flushed_row_groups().len();
         self.writer.write(batch)?;
-        self.writer.flush()
+        self.writer.flush()?;
+        // A batch larger than the row-group cap is split into several groups: each gets the batch's
+        // bounds, which contain its own. An all-null group gets an empty range, never matched.
+        let added = self.writer.flushed_row_groups().len().saturating_sub(before);
+        for state in &mut self.numeric_bounds {
+            let bounds = numeric_batch_bounds(batch, &state.column);
+            for _ in 0..added {
+                state.row_groups.push(match &bounds {
+                    Some(Some(range)) => Some(range.clone()),
+                    Some(None) => Some((vec![0xff], Vec::new())),
+                    None => None,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Returns compressed bytes emitted so far, excluding the final footer.
@@ -193,7 +249,15 @@ impl StreamingParquetSegmentWriter {
     ///
     /// Returns an error when footer encoding fails or the output lock is poisoned.
     pub fn finish_with_metadata(self) -> Result<EncodedParquetSegment, ParquetError> {
-        let Self { writer, output } = self;
+        let Self { mut writer, output, numeric_bounds } = self;
+        if !numeric_bounds.is_empty() {
+            writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+                crate::footer::NUMERIC_ROW_GROUP_BOUNDS_KEY.to_string(),
+                crate::footer::encode_numeric_row_group_bounds(
+                    numeric_bounds.iter().map(|state| (state.column.as_str(), state.row_groups.as_slice())),
+                ),
+            ));
+        }
         // `close` consumes the ArrowWriter and drops its SharedWriteBuffer clone,
         // so `into_bytes` can take the Vec without cloning.
         let metadata = Arc::new(writer.close()?);
@@ -480,11 +544,23 @@ impl Default for WriterOptions {
             bloom_filter_false_positive_rate: Some(0.01),
             data_page_row_count_limit: None,
             sorting_columns: Vec::new(),
+            numeric_bound_columns: Vec::new(),
         }
     }
 }
 
 impl WriterOptions {
+    /// Sets the `numeric` columns whose row groups get numeric-order footer bounds.
+    #[must_use]
+    pub fn with_numeric_bound_columns<I, S>(mut self, columns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.numeric_bound_columns = dedupe_nonblank(columns);
+        self
+    }
+
     /// Sets columns with Parquet statistics enabled.
     #[must_use]
     pub fn with_statistics_columns<I, S>(mut self, columns: I) -> Self

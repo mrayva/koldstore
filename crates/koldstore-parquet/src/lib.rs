@@ -22,7 +22,8 @@ pub use batch_builder::{
 };
 pub use export_read::read_export_file_rows;
 pub use footer::{
-    extract_packed_segment_metadata, prune_row_groups_by_column_ranges, ColumnStats, FooterSummary, PackedColumnIndex,
+    decode_numeric_row_group_bounds, extract_packed_segment_metadata, prune_row_groups_by_column_ranges, ColumnStats,
+    FooterSummary, PackedColumnIndex, NUMERIC_ROW_GROUP_BOUNDS_KEY,
     PackedSegmentMetadata, RowGroupStats, SegmentFooterMetadata,
 };
 pub use footer_cache as parquet_footer_cache;

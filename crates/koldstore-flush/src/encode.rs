@@ -44,6 +44,14 @@ pub fn writer_options_from_encode_input(input: &StreamEncodeInput) -> WriterOpti
             .cloned()
             .chain(input.primary_key_columns.iter().cloned()),
     )
+    // Numeric is stored as text: its row groups' numeric-order bounds go into the footer.
+    .with_numeric_bound_columns(
+        input
+            .parquet_columns
+            .iter()
+            .filter(|column| column.pg_type == koldstore_parquet::PgType::Numeric)
+            .map(|column| column.name.clone()),
+    )
 }
 
 /// Input for one streaming flush encode pass.

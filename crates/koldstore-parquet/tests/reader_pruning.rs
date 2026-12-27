@@ -682,9 +682,11 @@ fn footer_column_ranges_prune_row_groups_of_columns_without_segment_statistics()
     assert!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("grp", SortKeyType::Int4, None, int4(-1))]).is_empty());
     // Only the row groups passed in are considered.
     assert_eq!(prune_row_groups_by_column_ranges(&metadata, &[0, 2], std::slice::from_ref(&grp)), Vec::<usize>::new());
-    // code = 'b': the middle row group; a text range is not applied (byte order is not collation order).
+    // code = 'b': the middle row group. Text ranges compare bytes (the planner passes them only for
+    // byte-ordered collations): code BETWEEN 'b' AND 'bz' -> the middle group, code > 'b' -> the last.
     assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("code", SortKeyType::Text, text("b"), text("b"))]), vec![1]);
-    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("code", SortKeyType::Text, text("b"), text("bz"))]), all.to_vec());
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("code", SortKeyType::Text, text("b"), text("bz"))]), vec![1]);
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("code", SortKeyType::Text, text("b\u{1}"), None)]), vec![2]);
     // An unknown column, or a type whose statistics do not map, keeps every row group.
     assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("missing", SortKeyType::Int4, int4(15), int4(25))]), all.to_vec());
     assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("grp", SortKeyType::Int8, Some(encode_sort_key(&SortKeyValue::Int8(15)).unwrap()), None)]), all.to_vec());
@@ -700,4 +702,68 @@ fn footer_column_ranges_prune_row_groups_of_columns_without_segment_statistics()
     let mut read: Vec<i64> = rows.iter().map(|row| row.pk_json["id"].as_i64().unwrap()).collect();
     read.sort_unstable();
     assert_eq!(read, vec![3, 4]);
+}
+
+#[test]
+fn streaming_writer_records_numeric_row_group_bounds_in_numeric_order() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use koldstore_parquet::{
+        decode_numeric_row_group_bounds, prune_row_groups_by_column_ranges, ColumnRange,
+        StreamingParquetSegmentWriter, WriterOptions,
+    };
+    use koldstore_sortkey::{encode_numeric_key, SortKeyType};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("amount", DataType::Utf8, true),
+    ]));
+    // Row groups (one per batch): 9/10.5, 100/-3, null/null, 2/NaN. As text "10.5" < "9", so
+    // Parquet's own statistics could not prune by value.
+    let batches = [
+        (vec![1_i64, 2], vec![Some("9"), Some("10.5")]),
+        (vec![3, 4], vec![Some("100"), Some("-3")]),
+        (vec![5, 6], vec![None, None]),
+        (vec![7, 8], vec![Some("2.00"), Some("NaN")]),
+    ];
+    let mut writer = StreamingParquetSegmentWriter::try_new(
+        schema.clone(),
+        WriterOptions::default().with_numeric_bound_columns(["amount", "missing"]),
+    )
+    .unwrap();
+    for (ids, amounts) in batches {
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(amounts))],
+        )
+        .unwrap();
+        writer.write_batch(&batch).unwrap();
+    }
+    let metadata = writer.finish_with_metadata().unwrap().metadata;
+    assert_eq!(metadata.num_row_groups(), 4);
+    let bounds = decode_numeric_row_group_bounds(&metadata).unwrap();
+    assert_eq!(bounds.keys().collect::<Vec<_>>(), vec!["amount"]);
+    let key = |text: &str| encode_numeric_key(text).unwrap();
+    assert_eq!(bounds["amount"][0], Some((key("9"), key("10.5"))));
+    assert_eq!(bounds["amount"][1], Some((key("-3"), key("100"))));
+
+    let all = [0, 1, 2, 3];
+    let range = |lower: Option<&str>, upper: Option<&str>| ColumnRange {
+        column: "amount".to_string(),
+        sort_key_type: SortKeyType::Numeric,
+        lower: lower.map(key),
+        upper: upper.map(key),
+    };
+    let prune = |range: ColumnRange| prune_row_groups_by_column_ranges(&metadata, &all, &[range]);
+    // amount BETWEEN 10 AND 11: the first group (9..10.5, which text order would put outside), the
+    // second (-3..100) and the last (2..NaN); never the all-null group.
+    assert_eq!(prune(range(Some("10"), Some("11"))), vec![0, 1, 3]);
+    // amount = 2 (written as 2.00): the second and last groups; amount < 0: the second.
+    assert_eq!(prune(range(Some("2"), Some("2"))), vec![1, 3]);
+    assert_eq!(prune(range(Some("10.6"), Some("99"))), vec![1, 3]);
+    assert_eq!(prune(range(None, Some("-0.5"))), vec![1]);
+    // amount > 1000: NaN sorts above every number, as in PostgreSQL.
+    assert_eq!(prune(range(Some("1000.01"), None)), vec![3]);
 }

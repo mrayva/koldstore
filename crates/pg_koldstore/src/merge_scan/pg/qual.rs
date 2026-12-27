@@ -400,6 +400,92 @@ pub(super) unsafe fn segment_prune_predicates(
         .collect()
 }
 
+/// Range predicates (`<`, `<=`, `>`, `>=`) on `text` / `varchar` columns whose comparison orders
+/// strings by their bytes, for the reader's row-group (footer) pruning only.
+///
+/// Parquet's string statistics are UTF-8 bytes, and in a UTF-8 database byte order is collation order
+/// only for a C-ordered collation (`C`, `POSIX`, `ucs_basic`, `pg_c_utf8`). [`segment_prune_predicates`]
+/// never yields these: the catalog's text bounds of other text-form types (`inet`, `name`, ...) are
+/// not in their type's order, so these stay out of segment pruning. Since 2026-12-26.
+pub(super) unsafe fn footer_text_range_predicates(
+    scanrelid: pg_sys::Index,
+    qual: *mut pg_sys::List,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    params: pg_sys::ParamListInfo,
+) -> Vec<SegmentPrunePredicate> {
+    if pg_sys::GetDatabaseEncoding() != pg_sys::pg_enc::PG_UTF8 as i32 {
+        return Vec::new();
+    }
+    let catalog = QualCatalog { scanrelid, catalog };
+    let mut predicates = Vec::new();
+    for node in list_node_pointers(qual) {
+        collect_footer_text_ranges(node.cast::<pg_sys::Expr>(), catalog, params, &mut predicates);
+    }
+    predicates
+}
+
+unsafe fn collect_footer_text_ranges(
+    expr: *mut pg_sys::Expr,
+    catalog: QualCatalog<'_>,
+    params: pg_sys::ParamListInfo,
+    predicates: &mut Vec<SegmentPrunePredicate>,
+) {
+    if expr.is_null() {
+        return;
+    }
+    match (*expr).type_ {
+        pg_sys::NodeTag::T_BoolExpr => {
+            let bool_expr = expr.cast::<pg_sys::BoolExpr>();
+            if (*bool_expr).boolop == pg_sys::BoolExprType::AND_EXPR {
+                for node in list_node_pointers((*bool_expr).args) {
+                    collect_footer_text_ranges(node.cast::<pg_sys::Expr>(), catalog, params, predicates);
+                }
+            }
+        }
+        pg_sys::NodeTag::T_OpExpr => {
+            let op_expr = expr.cast::<pg_sys::OpExpr>();
+            let Some(opname) = cstr_to_str(pg_sys::get_opname((*op_expr).opno)) else {
+                return;
+            };
+            if !matches!(opname, "<" | "<=" | ">" | ">=")
+                || !operator_is_pg_catalog((*op_expr).opno)
+                || !collation_orders_bytes((*op_expr).inputcollid)
+            {
+                return;
+            }
+            let args = list_node_pointers((*op_expr).args);
+            if args.len() != 2 {
+                return;
+            }
+            for (column_arg, literal_arg, reversed) in [(args[0], args[1], false), (args[1], args[0], true)] {
+                let Some((column, literal)) = var_and_sort_key_literal(column_arg, literal_arg, catalog, params)
+                else {
+                    continue;
+                };
+                if column.pg_type != koldstore_schema::PgType::Text
+                    || literal.sort_key_type() != koldstore_sortkey::SortKeyType::Text
+                {
+                    return;
+                }
+                if let Some(predicate) = prune_predicate_from_op(column, literal, opname, reversed) {
+                    predicates.push(predicate);
+                }
+                return;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `collation` orders strings by their bytes (UTF-8 code point order in a UTF-8 database).
+unsafe fn collation_orders_bytes(collation: pg_sys::Oid) -> bool {
+    if collation == pg_sys::InvalidOid {
+        return false;
+    }
+    let locale = pg_sys::pg_newlocale_from_collation(collation);
+    !locale.is_null() && (*locale).collate_is_c
+}
+
 /// A containment predicate on a `text[]` / `jsonb` column, as clauses over the column's segment term
 /// filter (see `koldstore_parquet::term_filter`).
 #[derive(Debug, Clone, PartialEq, Eq)]

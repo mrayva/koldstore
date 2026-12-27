@@ -110,8 +110,13 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     Within a segment, the catalog's per-row-group min/max skips row groups for a
     range inside the segment's min/max. A column without segment statistics skips
     row groups by the Parquet footer's per-row-group min/max (integer, date,
-    timestamp, boolean and uuid columns, and `text`/`varchar` equality; segments
-    written since 2026-12-26), but only while each key has one cold version. A
+    timestamp, boolean, uuid and `numeric` columns, `text`/`varchar` equality, and
+    `text`/`varchar` ranges whose collation orders bytes: `C`, `POSIX`, `ucs_basic`,
+    `pg_c_utf8`; segments written since 2026-12-26), but only while each key has one
+    cold version. `numeric` is stored as text, so flush writes its row groups'
+    numeric-order bounds into the footer itself (only segments flushed by a build
+    with this change carry them); under a linguistic collation a text
+    range still reads every row group. A
     clause none of these narrows still reads every segment it cannot rule out.
     Since 2026-12-23
     the read also loads the change-log mirror's keys once (up to 100000)

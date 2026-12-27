@@ -19,7 +19,9 @@ use koldstore_parquet::{
 use pgrx::pg_sys;
 
 use super::profile::{elapsed_ms, ColdReadProfile, ProfileCollectionMode, SegmentReadProfile};
-use super::qual::{segment_prune_predicates, segment_term_predicates, session_scope_equality};
+use super::qual::{
+    footer_text_range_predicates, segment_prune_predicates, segment_term_predicates, session_scope_equality,
+};
 use super::with_hook_disabled;
 
 /// Returns whether safe bounds prove that no active cold segment can match.
@@ -518,9 +520,11 @@ fn plan_cold_segments(
         indexed_filter_column_ids.dedup();
     }
     // Columns without segment statistics can still skip row groups by their footer statistics, under
-    // the same single-version condition.
+    // the same single-version condition; so can text ranges under a byte-ordered collation, which
+    // segment statistics never take.
     let footer_ranges = if single_version {
-        footer_column_ranges(catalog, &all_predicates, &indexed_filter_column_ids)?
+        let text_ranges = unsafe { footer_text_range_predicates(*scanrelid, *qual, catalog, *params) };
+        footer_column_ranges(catalog, &all_predicates, &text_ranges, &indexed_filter_column_ids)?
     } else {
         Vec::new()
     };
@@ -1261,23 +1265,31 @@ fn compute_cold_pk_ranges_disjoint(
 
 /// Footer-statistics bounds for the predicates on columns without segment statistics
 /// (`stats_column_ids` lists those with them). Only types whose Parquet statistics map exactly to
-/// Sort Key bytes take part, and text only as `text` / `varchar` equality: a printed-text type's
-/// form can differ between PostgreSQL versions, and `money` depends on `lc_monetary`.
+/// Sort Key bytes take part, text only as `text` / `varchar` (equality, or a range from
+/// `text_ranges`, whose collation orders bytes): a printed-text type's form can differ between
+/// PostgreSQL versions, and `money` depends on `lc_monetary`. `numeric` uses the bounds flush writes
+/// into the footer instead of Parquet's statistics (of its text). Text ranges and numeric apply on
+/// statistics columns too: their row groups have no catalog bounds in a usable order.
 fn footer_column_ranges(
     catalog: &koldstore_migrate::ExistingTableCatalog,
     predicates: &[SegmentPrunePredicate],
+    text_ranges: &[SegmentPrunePredicate],
     stats_column_ids: &[i16],
 ) -> Result<Vec<FooterRange>, String> {
     use koldstore_sortkey::SortKeyType;
 
     let mut eligible: Vec<(SegmentPrunePredicate, ColumnRef, SortKeyType)> = Vec::new();
-    for predicate in predicates {
-        if stats_column_ids.contains(&predicate.column_id) {
-            continue;
-        }
+    let text_range_columns: Vec<i16> = text_ranges.iter().map(|predicate| predicate.column_id).collect();
+    for predicate in predicates.iter().chain(text_ranges) {
         let Some(column) = catalog.column_by_attnum(predicate.column_id) else {
             continue;
         };
+        if stats_column_ids.contains(&predicate.column_id)
+            && !text_range_columns.contains(&predicate.column_id)
+            && column.pg_type != koldstore_schema::PgType::Numeric
+        {
+            continue;
+        }
         let type_oid = column.pg_type.type_oid();
         let Some(sort_key_type) = SortKeyType::from_type_oid_for_bounds(type_oid) else {
             continue;
@@ -1294,7 +1306,9 @@ fn footer_column_ranges(
             SortKeyType::Text => {
                 type_oid == pg_sys::TEXTOID.to_u32() || type_oid == pg_sys::VARCHAROID.to_u32()
             }
-            SortKeyType::Numeric => false,
+            // Stored as text; flush writes each row group's numeric-order bounds into the footer
+            // (`koldstore_parquet::NUMERIC_ROW_GROUP_BOUNDS_KEY`).
+            SortKeyType::Numeric => true,
         };
         if exact {
             eligible.push((predicate.clone(), ColumnRef::new(column.column_id, column.name.clone()), sort_key_type));
