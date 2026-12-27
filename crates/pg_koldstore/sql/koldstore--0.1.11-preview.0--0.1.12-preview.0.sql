@@ -474,6 +474,16 @@ STABLE PARALLEL SAFE
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'tablesample_keep_system_wrapper';
 
+CREATE FUNCTION koldstore."tablesample_keep_rows"(
+	"key_hash" bigint,
+	"percent" real,
+	"salt" bigint,
+	"rows" bigint
+) RETURNS bool
+STABLE PARALLEL SAFE
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'tablesample_keep_rows_wrapper';
+
 CREATE FUNCTION koldstore."tablesample_rows_limit"(
 	"rows" bigint
 ) RETURNS bigint

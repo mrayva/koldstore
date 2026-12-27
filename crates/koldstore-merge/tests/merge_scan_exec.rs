@@ -129,6 +129,7 @@ fn versioned_segment(path: &str, min_seq: i64, max_seq: i64) -> SegmentStatsHint
         max_seq: SeqId::new(max_seq).unwrap(),
         selected_row_groups: None,
         scope_id: None,
+        shadow_only: false,
     }
 }
 
@@ -192,6 +193,7 @@ fn newest_first_segment_groups_reject_reversed_sequence_range() {
         max_seq: SeqId::new(10).unwrap(),
         selected_row_groups: None,
         scope_id: None,
+        shadow_only: false,
     }])
     .unwrap_err();
 

@@ -1477,6 +1477,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.set_table_auto_flush(table_name regclass, enabled boolean)\n RETURNS boolean\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$set_table_auto_flush_pg_wrapper$function$\n",
             "revoke_public": false
         },
+        "function tablesample_keep_rows(key_hash bigint, percent real, salt bigint, rows bigint) returns boolean [tablesample_keep_rows_wrapper]": {
+            "add": "koldstore.tablesample_keep_rows(key_hash bigint, percent real, salt bigint, rows bigint)",
+            "name": "tablesample_keep_rows",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.tablesample_keep_rows(key_hash bigint, percent real, salt bigint, rows bigint)\n RETURNS boolean\n LANGUAGE c\n STABLE PARALLEL SAFE\nAS '$libdir/koldstore', $function$tablesample_keep_rows_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function enqueue_flush_job(table_name regclass, force boolean DEFAULT false) returns uuid security definer [enqueue_flush_job_pg_wrapper]": {
             "add": "koldstore.enqueue_flush_job(table_name regclass, force boolean)",
             "name": "enqueue_flush_job",

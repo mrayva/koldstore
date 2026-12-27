@@ -56,6 +56,11 @@ pub struct SegmentStatsHint {
     /// every scope's read must include.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_id: Option<String>,
+    /// Read only so its rows hide older versions of their keys: every row is taken as a delete
+    /// marker (`TABLESAMPLE SYSTEM` over overlapping keys reads, besides the sampled row groups,
+    /// the newer row groups that may hold a newer version of a sampled key).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shadow_only: bool,
 }
 
 /// Resolves the Parquet field name for a logical column in one segment schema.

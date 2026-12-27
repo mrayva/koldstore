@@ -128,6 +128,13 @@ pub(super) struct ColdRowStream {
     /// `TABLESAMPLE SYSTEM`: read only a sample of each segment's row groups (see
     /// [`Self::enable_row_group_sample`]).
     row_group_sample: Option<koldstore_parquet::RowGroupSample>,
+    /// `TABLESAMPLE SYSTEM` over overlapping keys: the segment hints already name the sampled row
+    /// groups, plus shadow-only ones (see [`sample_overlapping_row_groups`]).
+    row_groups_presampled: bool,
+    /// The segment groups as planned, before [`Self::enable_row_group_sample`] replaced them.
+    unsampled_groups: Option<Vec<Vec<SegmentStatsHint>>>,
+    /// The manifest the segments were planned from (key bounds for the overlapping sample).
+    manifest: std::sync::Arc<crate::catalog::cache::CachedManifestScanContext>,
 }
 
 type ColdBatch = (Vec<ColdRow>, Vec<SegmentReadProfile>);
@@ -199,18 +206,60 @@ impl ColdRowStream {
 
     /// Whether only a sample of the row groups is read (see [`Self::enable_row_group_sample`]).
     pub(super) fn row_group_sampled(&self) -> bool {
-        self.row_group_sample.is_some()
+        self.row_group_sample.is_some() || self.row_groups_presampled
     }
 
-    /// Reads only `sample`'s share of each segment's row groups, for `TABLESAMPLE SYSTEM`. Done
-    /// only when every key has a single cold version (see `pk_ranges_disjoint`): skipping the row
-    /// group with a key's newest version could otherwise let an older one through. Returns whether
-    /// the sample is in effect.
+    /// Reads only `sample`'s share of each segment's row groups, for `TABLESAMPLE SYSTEM`. When
+    /// every key has a single cold version (see `pk_ranges_disjoint`) the reader applies the sample.
+    /// Otherwise skipping the row group with a key's newest version could let an older one
+    /// through, so the sampled row groups are chosen here, together with the newer row groups that
+    /// may hide one of their keys, which are read as delete markers only (see
+    /// [`sample_overlapping_row_groups`]); when the key bounds that needs are missing, nothing is
+    /// sampled here and the scan's filter samples row by row. Returns whether the sample is in
+    /// effect.
     pub(super) fn enable_row_group_sample(&mut self, sample: koldstore_parquet::RowGroupSample) -> bool {
+        if self.row_group_sampled() {
+            return true;
+        }
         if self.pk_ranges_disjoint {
             self.row_group_sample = Some(sample);
+            return true;
         }
-        self.row_group_sample.is_some()
+        // Footer ranges the reader would still apply could skip a shadow row group.
+        if !self.footer_ranges.is_empty() || self.next_group != 0 {
+            return false;
+        }
+        let segments: Vec<SegmentStatsHint> = self.segment_groups.iter().flatten().cloned().collect();
+        let sampled = match sample_overlapping_row_groups(
+            self.table_oid,
+            &self.manifest,
+            self.catalog.as_ref(),
+            &segments,
+            sample,
+        ) {
+            Ok(Some(sampled)) => sampled,
+            Ok(None) => return false,
+            Err(error) => {
+                pgrx::debug1!("koldstore: TABLESAMPLE SYSTEM samples row by row: {error}");
+                return false;
+            }
+        };
+        let Ok(groups) = group_segments_newest_first(sampled) else {
+            return false;
+        };
+        self.unsampled_groups = Some(std::mem::replace(&mut self.segment_groups, groups));
+        self.row_groups_presampled = true;
+        true
+    }
+
+    /// Undoes [`Self::enable_row_group_sample`]: every planned row group is read again.
+    pub(super) fn disable_row_group_sample(&mut self) {
+        if let Some(groups) = self.unsampled_groups.take() {
+            self.segment_groups = groups;
+        }
+        self.row_group_sample = None;
+        self.row_groups_presampled = false;
+        self.next_group = 0;
     }
 
     /// Inclusive range every cold key of this scan lies in, for a single integer primary key.
@@ -359,7 +408,8 @@ impl ColdRowStream {
         hot_key: Option<&[u8]>,
     ) -> Result<(), String> {
         for group in &mut self.segment_groups {
-            for hint in group {
+            // A shadow-only read must keep every row group that may hide a sampled key.
+            for hint in group.iter_mut().filter(|hint| !hint.shadow_only) {
                 let Some(selected) = super::cold_frontier::competitive_row_groups_for_path(
                     table_oid,
                     scope_key,
@@ -450,6 +500,9 @@ pub(super) fn prepare_cold_row_stream(
                 pk_ranges_disjoint: planned.pk_ranges_disjoint,
                 integer_key_range: planned.integer_key_range,
                 row_group_sample: None,
+                row_groups_presampled: false,
+                unsampled_groups: None,
+                manifest: planned.manifest,
             }),
         ))
     })
@@ -1493,20 +1546,7 @@ fn restore_overlap(
         keyed.push(key_box);
     }
 
-    // Which segments may hold an older version of a key segment `index` holds: those that may share
-    // keys with it (by key bounds) and may be older (lowest `seq` below its highest). A segment is
-    // never compared with itself: a flush or compaction stores each key once per segment.
-    let older_neighbours: Vec<Vec<usize>> = (0..safe.len())
-        .map(|index| {
-            (0..safe.len())
-                .filter(|&other| {
-                    other != index
-                        && safe[other].min_seq < safe[index].max_seq
-                        && keyed[other].range.may_share_keys(&keyed[index].range)
-                })
-                .collect()
-        })
-        .collect();
+    let older_neighbours = older_neighbour_lists(&safe, &keyed);
     let segment_ids: Vec<uuid::Uuid> = keyed.iter().map(|key_box| key_box.segment_id).collect();
     if let Some(groups) = row_group_key_boxes(table_oid, manifest_generation, catalog, &segment_ids)? {
         if let Some(restored) = restore_row_groups(&safe, &proposed, &older_neighbours, &groups) {
@@ -1521,6 +1561,94 @@ fn restore_overlap(
         }
     }
     Ok(restore_segments(safe, proposed, &older_neighbours))
+}
+
+/// `TABLESAMPLE SYSTEM` over segments whose keys overlap: each segment's row groups that `sample`
+/// keeps (as the reader keeps them when keys do not overlap), and, by the restore rule
+/// ([`restore_row_groups`]), the newer row groups that may hold a newer version of one of their
+/// keys. Those are returned as separate shadow-only hints, whose rows are read as delete markers: a
+/// key is then in the sample exactly when the row group holding its newest version is, and an
+/// older version in a sampled row group is never returned in its place. `None` when row-group key
+/// bounds are not available (the caller samples row by row).
+fn sample_overlapping_row_groups(
+    table_oid: pg_sys::Oid,
+    manifest: &crate::catalog::cache::CachedManifestScanContext,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    segments: &[SegmentStatsHint],
+    sample: koldstore_parquet::RowGroupSample,
+) -> Result<Option<Vec<SegmentStatsHint>>, String> {
+    if segments.iter().any(|hint| hint.scope_id.is_some() || hint.shadow_only) {
+        return Ok(None);
+    }
+    let Some(boxes) = active_segment_key_boxes(table_oid, manifest.generation, catalog)? else {
+        return Ok(None);
+    };
+    let mut keyed = Vec::with_capacity(segments.len());
+    for hint in segments {
+        let Some(key_box) = boxes.iter().find(|key_box| {
+            koldstore_storage::join_object_key(&manifest.table_prefix, &key_box.path) == hint.object_path
+        }) else {
+            return Ok(None);
+        };
+        keyed.push(key_box);
+    }
+    let segment_ids: Vec<uuid::Uuid> = keyed.iter().map(|key_box| key_box.segment_id).collect();
+    let Some(groups) = row_group_key_boxes(table_oid, manifest.generation, catalog, &segment_ids)? else {
+        return Ok(None);
+    };
+    let older_neighbours = older_neighbour_lists(segments, &keyed);
+    let mut sampled_groups = Vec::with_capacity(segments.len());
+    let mut proposed = Vec::with_capacity(segments.len());
+    for (hint, boxes) in segments.iter().zip(&groups) {
+        let candidates: Vec<usize> = match &hint.selected_row_groups {
+            Some(selected) => selected.clone(),
+            None => (0..boxes.len()).collect(),
+        };
+        let kept = sample.for_segment(&hint.object_path).retain(&candidates);
+        proposed.push((!kept.is_empty()).then(|| Some(kept.clone())));
+        sampled_groups.push(kept);
+    }
+    let Some(read) = restore_row_groups(segments, &proposed, &older_neighbours, &groups) else {
+        return Ok(None);
+    };
+    let mut hints = Vec::new();
+    for (((hint, boxes), sampled), read) in segments.iter().zip(&groups).zip(sampled_groups).zip(read) {
+        let read: Vec<usize> = match read {
+            None => Vec::new(),
+            Some(None) => (0..boxes.len()).collect(),
+            Some(Some(read)) => read,
+        };
+        let shadow: Vec<usize> = read.into_iter().filter(|group| !sampled.contains(group)).collect();
+        if !sampled.is_empty() {
+            let mut sampled_hint = hint.clone();
+            sampled_hint.selected_row_groups = Some(sampled);
+            hints.push(sampled_hint);
+        }
+        if !shadow.is_empty() {
+            let mut shadow_hint = hint.clone();
+            shadow_hint.selected_row_groups = Some(shadow);
+            shadow_hint.shadow_only = true;
+            hints.push(shadow_hint);
+        }
+    }
+    Ok(Some(hints))
+}
+
+/// For each segment, the segments that may hold an older version of one of its keys: those that
+/// may share keys with it (by key bounds) and may be older (lowest `seq` below its highest). A
+/// segment is never compared with itself: a flush or compaction stores each key once per segment.
+fn older_neighbour_lists(segments: &[SegmentStatsHint], keyed: &[&SegmentKeyBox]) -> Vec<Vec<usize>> {
+    (0..segments.len())
+        .map(|index| {
+            (0..segments.len())
+                .filter(|&other| {
+                    other != index
+                        && segments[other].min_seq < segments[index].max_seq
+                        && keyed[other].range.may_share_keys(&keyed[index].range)
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Footer-statistics pruning for segments whose keys overlap: reads each segment's footer (cached
@@ -2117,6 +2245,7 @@ fn load_segment_index_candidates(
                                 max_seq,
                                 selected_row_groups: None,
                                 scope_id,
+                                shadow_only: false,
                             },
                             column_id,
                             std::sync::Arc::new(crate::catalog::cache::CachedPackedRowGroupIndex {
@@ -2764,6 +2893,9 @@ fn read_cold_segments_with<T>(
             missing_values.as_ref()
         };
         for mut row in segment_rows {
+            if hint.shadow_only {
+                row.deleted = true;
+            }
             remap_json_to_logical_names(&mut row.pk_json, &physical_names);
             remap_row_to_logical_names(&mut row.row_image, &physical_names);
             fill_missing_logical_values(&mut row.row_image, &missing_logical_names, missing_values);
@@ -2908,6 +3040,7 @@ mod tests {
             max_seq: SeqId::new(10).unwrap(),
             selected_row_groups: None,
             scope_id: None,
+            shadow_only: false,
         };
 
         assert_eq!(

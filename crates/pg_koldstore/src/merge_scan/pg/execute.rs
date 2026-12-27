@@ -677,6 +677,11 @@ impl MergeRowStream {
         Ok(true)
     }
 
+    /// Reads every row group from here on (a second `SYSTEM_ROWS` pass; see `tablesample`).
+    pub(super) fn disable_row_group_sample(&mut self) {
+        self.cold.disable_row_group_sample();
+    }
+
     pub(super) fn reset(&mut self) {
         self.cold.reset();
         self.resolver.reset();

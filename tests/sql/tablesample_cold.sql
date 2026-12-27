@@ -1,7 +1,7 @@
 -- TABLESAMPLE BERNOULLI / SYSTEM over hot + cold data (since 2026-12-27; refused before when cold
 -- data could contribute). The merge scan keeps each row with probability percent / 100, decided by
 -- a hash of its primary key and the seed, after hot rows have hidden their cold versions. SYSTEM
--- reads only a sample of the cold row groups where no key has two cold versions (see the end).
+-- reads only a sample of the cold row groups, also when a key has two cold versions (see the end).
 
 \set VERBOSITY terse
 \set ON_ERROR_STOP off
@@ -51,13 +51,12 @@ SELECT count(*) AS differences_after_flush FROM (
   UNION ALL
   (SELECT id FROM sqlreg.ts TABLESAMPLE BERNOULLI (30) REPEATABLE (7) EXCEPT SELECT id FROM s1)
 ) d;
--- The flushed hot versions are a second cold version of their keys, so SYSTEM now samples row by
--- row, like BERNOULLI.
-SELECT count(*) AS system_matches_bernoulli FROM (
-  (SELECT id FROM s1 EXCEPT SELECT id FROM sqlreg.ts TABLESAMPLE SYSTEM (30) REPEATABLE (7))
-  UNION ALL
-  (SELECT id FROM sqlreg.ts TABLESAMPLE SYSTEM (30) REPEATABLE (7) EXCEPT SELECT id FROM s1)
-) d;
+-- The flushed hot versions are a second cold version of their keys. SYSTEM still samples cold
+-- rows by row group (since 2026-12-27; row by row before), and returns no stale version.
+SELECT count(*) = count(DISTINCT id) AS overlap_keys_unique,
+       count(*) FILTER (WHERE v <> CASE WHEN id % 5 = 0 THEN 'hot' ELSE 'cold' END) AS overlap_stale
+FROM sqlreg.ts TABLESAMPLE SYSTEM (30) REPEATABLE (7);
+SELECT count(*) AS overlap_system_100 FROM sqlreg.ts TABLESAMPLE SYSTEM (100);
 
 -- Without REPEATABLE each run, and each execution of a prepared statement, samples anew.
 -- (The row counts are random, so the CREATE ... AS statements print nothing.)
@@ -129,6 +128,10 @@ DECLARE line text;
 BEGIN
   FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || query LOOP
     IF line ~ '(Scan|Filter|Limit|Sort|WindowAgg|Run Condition)' AND line !~ 'Scan Sources|Status|Hot Scan|Cold Scan|Mirror Scan' THEN
+      -- A sample without REPEATABLE carries random salts, and SYSTEM_ROWS an estimated percentage.
+      IF line ~ 'tablesample_seed' THEN
+        line := regexp_replace(line, '''-?[0-9.]+''::(bigint|real)', '''N''::\1', 'g');
+      END IF;
       RETURN NEXT line;
     END IF;
   END LOOP;
@@ -230,19 +233,40 @@ CREATE TEMP TABLE sr2 AS SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (50);
 \o
 SELECT count(*) > 0 AS system_runs_differ FROM (SELECT id FROM sr1 EXCEPT SELECT id FROM sr2) d;
 
--- Once the hot versions are flushed, their keys have two cold versions: SYSTEM samples every row
--- group row by row again, and the stale versions stay hidden.
+-- Once the hot versions are flushed, the updated and deleted keys have two cold versions. SYSTEM
+-- still reads only the sampled row groups (since 2026-12-27; before, every row group, sampled row
+-- by row), plus the newer row groups that may hold a newer version of a sampled key, which are
+-- read as delete markers only: a key is in the sample when the row group holding its newest
+-- version is. Keys never updated keep their row group, so they are sampled exactly as before.
 SELECT sqlreg.flush_table('sqlreg.tss'::regclass) IS NOT NULL AS tss_hot_flushed;
-SELECT read = total AS overlapping_reads_all
+SELECT read < total AS overlapping_reads_fewer
 FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3)');
+\o /dev/null
+CREATE TEMP TABLE ss2 AS SELECT id, v FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3);
+\o
 SELECT count(*) = count(DISTINCT id) AS keys_unique_after_flush,
        count(*) FILTER (WHERE v <> CASE WHEN id % 20 = 0 THEN 'hot' ELSE 'cold' END) AS stale_after_flush,
-       count(*) BETWEEN 3800 AND 5600 AS about_25_percent_after_flush
-FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3);
+       count(*) FILTER (WHERE id % 40 = 1) AS deleted_after_flush
+FROM ss2;
+SELECT count(*) AS unchanged_keys_differences FROM (
+  (SELECT id FROM ss1 WHERE v = 'cold' EXCEPT SELECT id FROM ss2 WHERE v = 'cold')
+  UNION ALL
+  (SELECT id FROM ss2 WHERE v = 'cold' EXCEPT SELECT id FROM ss1 WHERE v = 'cold')
+) d;
+SELECT count(*) AS repeatable_after_flush_differences FROM (
+  (SELECT id FROM ss2 EXCEPT SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3))
+  UNION ALL
+  (SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3) EXCEPT SELECT id FROM ss2)
+) d;
+SELECT array_agg(id ORDER BY id) = (SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM ss2 ORDER BY id LIMIT 100) f)
+  AS ordered_matches_after_flush
+FROM (SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM (25) REPEATABLE (3) ORDER BY id LIMIT 100) o;
+SELECT count(*) AS system_100_after_flush FROM sqlreg.tss TABLESAMPLE SYSTEM (100);
+SELECT count(*) AS system_0_after_flush FROM sqlreg.tss TABLESAMPLE SYSTEM (0);
 
 -- SYSTEM_ROWS (n) (tsm_system_rows; since 2026-12-27, refused before): n rows taken at random from
 -- the current hot and cold rows (all of them when there are fewer), read through a sub-query
--- ordered by random() with LIMIT n. Every row is read. A partitioned table returns n rows from
+-- ordered by random() with LIMIT n. A partitioned table returns n rows from
 -- each partition, as PostgreSQL does. (tss now has updated keys in two segments and 500 deleted.)
 CREATE EXTENSION IF NOT EXISTS tsm_system_rows;
 SELECT count(*) AS rows_10, count(DISTINCT id) AS distinct_10 FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (10);
@@ -274,6 +298,41 @@ SELECT sqlreg.ts_plan('SELECT * FROM sqlreg.tsp TABLESAMPLE SYSTEM_ROWS (10)') A
 SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (-1);
 SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (NULL);
 SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (5) REPEATABLE (1);
+
+-- With a constant n, the scan first reads a SYSTEM sample sized for about 2n rows (since
+-- 2026-12-27): SYSTEM_ROWS (10) of tss's 19500 rows opens only a few row groups.
+SELECT read < total / 4 AS rows_reads_a_sample
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (10)');
+-- When the estimate is too high and the sample returns fewer than n rows, the scan reads every row
+-- again, leaving out those already returned. tsr has 20000 cold rows, 18000 of them deleted since.
+CREATE TABLE sqlreg.tsr (id int PRIMARY KEY, v text NOT NULL);
+INSERT INTO sqlreg.tsr SELECT g, 'cold' FROM generate_series(1, 20000) g;
+SELECT koldstore.manage_table(
+  table_name => 'sqlreg.tsr'::regclass, storage => 'sqlreg_fs', hot_row_limit => 1, min_flush_rows => 1,
+  max_rows_per_file => 5000, parquet_row_group_size => 250, migration_order_by => 'id', auto_flush => false
+) IS NOT NULL AS tsr_managed;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS tsr_caught_up;
+SELECT sqlreg.flush_table('sqlreg.tsr'::regclass) IS NOT NULL AS tsr_flushed;
+SET koldstore.hydrate_on_write = on;
+SET koldstore.guard_scan_writes = off;
+SET koldstore.max_hydrate_rows = 20000;
+DELETE FROM sqlreg.tsr WHERE id > 2000;
+RESET koldstore.max_hydrate_rows;
+RESET koldstore.guard_scan_writes;
+RESET koldstore.hydrate_on_write;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS tsr_caught_up_again;
+SELECT count(*) AS tsr_live FROM sqlreg.tsr;
+SELECT count(*) AS short_sample_rows, count(DISTINCT id) AS short_sample_distinct,
+       count(*) FILTER (WHERE id > 2000) AS short_sample_deleted
+FROM sqlreg.tsr TABLESAMPLE SYSTEM_ROWS (1500);
+SELECT read = total AS short_sample_second_pass_reads_all
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tsr TABLESAMPLE SYSTEM_ROWS (1500)');
+SELECT count(*) AS all_live_rows FROM sqlreg.tsr TABLESAMPLE SYSTEM_ROWS (3000);
+-- Rescanned (the inner side of a nested loop), each pass starts anew.
+SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off;
+SELECT g, (SELECT count(*) FROM (SELECT id FROM sqlreg.tsr TABLESAMPLE SYSTEM_ROWS (1500) WHERE id > g - g) s) AS per_row
+FROM generate_series(1, 2) g;
+RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_material;
 
 -- tableoid of a managed table read through a sub-query (a sampled one, or a source of a statement
 -- that writes): the table's OID, or each row's partition for a parent. Before 2026-12-27 it read 0

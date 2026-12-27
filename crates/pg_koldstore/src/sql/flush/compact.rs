@@ -896,6 +896,7 @@ pub(crate) fn history_segment_hints(
                     max_seq: to_seq(max_seq)?,
                     selected_row_groups: None,
                     scope_id: None,
+                    shadow_only: false,
                 });
             }
             Ok(out)
@@ -1056,6 +1057,7 @@ fn list_active_segments(
                         max_seq: to_seq(max_seq)?,
                         selected_row_groups: None,
                         scope_id: scope_id.clone(),
+                        shadow_only: false,
                     },
                     row_count,
                     bounds,

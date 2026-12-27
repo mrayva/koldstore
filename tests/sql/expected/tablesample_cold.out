@@ -69,9 +69,14 @@ SELECT 606
                        0
 (1 row)
 
- system_matches_bernoulli
---------------------------
-                        0
+ overlap_keys_unique | overlap_stale
+---------------------+---------------
+ t                   |             0
+(1 row)
+
+ overlap_system_100
+--------------------
+               2000
 (1 row)
 
  runs_differ
@@ -284,14 +289,39 @@ CREATE FUNCTION
  t
 (1 row)
 
- overlapping_reads_all
------------------------
+ overlapping_reads_fewer
+-------------------------
  t
 (1 row)
 
- keys_unique_after_flush | stale_after_flush | about_25_percent_after_flush
--------------------------+-------------------+------------------------------
- t                       |                 0 | t
+ keys_unique_after_flush | stale_after_flush | deleted_after_flush
+-------------------------+-------------------+---------------------
+ t                       |                 0 |                   0
+(1 row)
+
+ unchanged_keys_differences
+----------------------------
+                          0
+(1 row)
+
+ repeatable_after_flush_differences
+------------------------------------
+                                  0
+(1 row)
+
+ ordered_matches_after_flush
+-----------------------------
+ t
+(1 row)
+
+ system_100_after_flush
+------------------------
+                  19500
+(1 row)
+
+ system_0_after_flush
+----------------------
+                    0
 (1 row)
 
 CREATE EXTENSION
@@ -346,17 +376,18 @@ INSERT 0 7
            7
 (1 row)
 
-                               plan
-------------------------------------------------------------------
+                                                                                 plan
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Subquery Scan on tss
    Filter: (tss.v = 'hot'::text)
    ->  Limit
          ->  Sort
                Sort Key: (random())
                      ->  Custom Scan (KoldMergeScan) on tss tss_1
+                           Filter: koldstore.tablesample_keep_rows(hashint4extended(id, koldstore.tablesample_seed('N'::bigint)), 'N'::real, 'N'::bigint, 'N'::bigint)
                                Planned Access: Seq Scan
                            ->  Seq Scan on tss tss_1
-(8 rows)
+(9 rows)
 
                                    plan
 --------------------------------------------------------------------------
@@ -374,6 +405,72 @@ INSERT 0 7
 psql:<PATH>: ERROR:  sample size must not be negative
 psql:<PATH>: ERROR:  TABLESAMPLE parameter cannot be null
 psql:<PATH>: ERROR:  tablesample method system_rows does not support REPEATABLE at character 45
+ rows_reads_a_sample
+---------------------
+ t
+(1 row)
+
+CREATE TABLE
+INSERT 0 20000
+ tsr_managed
+-------------
+ t
+(1 row)
+
+ tsr_caught_up
+---------------
+ t
+(1 row)
+
+ tsr_flushed
+-------------
+ t
+(1 row)
+
+SET
+SET
+SET
+DELETE 18000
+RESET
+RESET
+RESET
+ tsr_caught_up_again
+---------------------
+ t
+(1 row)
+
+ tsr_live
+----------
+     2000
+(1 row)
+
+ short_sample_rows | short_sample_distinct | short_sample_deleted
+-------------------+-----------------------+----------------------
+              1500 |                  1500 |                    0
+(1 row)
+
+ short_sample_second_pass_reads_all
+------------------------------------
+ t
+(1 row)
+
+ all_live_rows
+---------------
+          2000
+(1 row)
+
+SET
+SET
+SET
+ g | per_row
+---+---------
+ 1 |    1500
+ 2 |    1500
+(2 rows)
+
+RESET
+RESET
+RESET
  sampled_table | count
 ---------------+-------
  sqlreg.tss    |     3

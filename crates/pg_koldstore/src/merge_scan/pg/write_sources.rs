@@ -61,6 +61,7 @@ unsafe fn visit_query(query: *mut pg_sys::Query, in_write: bool) {
             if !rte.is_null()
                 && (*rte).rtekind == pg_sys::RTEKind::RTE_RELATION
                 && super::tablesample::is_system_rows((*rte).tablesample)
+                && !super::tablesample::is_rows_sample((*rte).tablesample)
                 && reads_cold_data((*rte).relid, (*rte).inh, (*rte).rellockmode)
             {
                 wrap_rows_sample(query, index + 1, rte);
@@ -172,7 +173,9 @@ unsafe fn reads_cold_data(relid: pg_sys::Oid, inh: bool, lockmode: i32) -> bool 
 /// (all of them when there are fewer), taken at random from the current hot and cold rows through
 /// the merge scan:
 ///
-/// - a table: `(SELECT <every column> FROM table ORDER BY random() LIMIT n)`;
+/// - a table: `(SELECT <every column> FROM table ORDER BY random() LIMIT n)`, the table scanned
+///   with a marked clause when n is a constant, so that it reads a sample first (see
+///   `tablesample::rows_sample_clause`);
 /// - a partitioned or inheritance parent, which PostgreSQL samples table by table (n rows from
 ///   each): `(SELECT <every column> FROM (SELECT <every column>, row_number() OVER (PARTITION BY
 ///   tableoid ORDER BY random()) FROM parent) s WHERE row_number <= n)`.
@@ -186,10 +189,16 @@ unsafe fn wrap_rows_sample(query: *mut pg_sys::Query, rti: i32, rte: *mut pg_sys
             return;
         };
         let per_table = (*rte).inh && pg_sys::has_subclass((*rte).relid);
+        // A table (not a parent) keeps a marked clause, for its scan to read a sample first.
+        let rows_sample = if per_table {
+            None
+        } else {
+            super::tablesample::rows_sample_clause((*rte).tablesample, (*rte).relid)
+        };
         let (rte, _) = wrap_relation(query, rti, rte);
         let inner = (*rte).subquery;
         let inner_rte = list_nth_ptr((*inner).rtable, 0).cast::<pg_sys::RangeTblEntry>();
-        (*inner_rte).tablesample = std::ptr::null_mut();
+        (*inner_rte).tablesample = rows_sample.unwrap_or(std::ptr::null_mut());
         let columns = list_len((*inner).targetList);
 
         let random_order = sort_clause(2, pg_sys::Float8LessOperator, FLOAT8_EQUAL_OPERATOR);

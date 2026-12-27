@@ -897,6 +897,7 @@ fn cached_from_context(
                 max_seq,
                 selected_row_groups: None,
                 scope_id: segment.scope_id,
+                shadow_only: false,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

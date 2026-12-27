@@ -344,6 +344,9 @@ struct KoldMergeScanState {
     volatile_qual: *mut pg_sys::ExprState,
     /// The salt of the scan's `TABLESAMPLE SYSTEM` clause, or 0 (see `tablesample::set_presampled`).
     system_salt: i64,
+    /// `SYSTEM_ROWS (n)`'s n when the scan samples in two passes, or 0 (see
+    /// `tablesample::rows_needs_second_pass`).
+    rows_target: i64,
 }
 
 /// Allocation-free exact-PK probe lifecycle.
@@ -1268,8 +1271,13 @@ unsafe extern "C-unwind" fn begin_custom_scan(
     }
     split_volatile_quals(node);
     tablesample::reset_execution_seed((*(*node).ss.ps.plan).qual);
-    (*KoldMergeScanState::from_custom(node)).system_salt =
-        tablesample::system_sample((*(*node).ss.ps.plan).qual).map_or(0, |sample| sample.salt);
+    let sample = tablesample::system_sample((*(*node).ss.ps.plan).qual);
+    let provider = KoldMergeScanState::from_custom(node);
+    (*provider).system_salt = sample.as_ref().map_or(0, |sample| sample.salt);
+    (*provider).rows_target = sample.as_ref().and_then(|sample| sample.rows).unwrap_or(0);
+    if (*provider).rows_target > 0 {
+        tablesample::rows_reset((*provider).system_salt);
+    }
     // PostgreSQL attaches PlanState.instrument only after BeginCustomScan
     // returns. EState already carries the same native instrumentation request.
     let instrumentation = estate.as_ref().map_or(0, |estate| estate.es_instrument);
@@ -1610,6 +1618,32 @@ unsafe extern "C-unwind" fn exec_custom_scan(
     if node.is_null() {
         return std::ptr::null_mut();
     }
+    loop {
+        let slot = exec_custom_scan_pass(node);
+        if !tuple_slot_is_empty(slot) {
+            return slot;
+        }
+        // `SYSTEM_ROWS (n)`: a first pass over a sample that let fewer than n rows through is
+        // followed by one over every row (see `tablesample::rows_needs_second_pass`).
+        let provider = KoldMergeScanState::from_custom(node);
+        if (*provider).rows_target <= 0
+            || !tablesample::rows_needs_second_pass((*provider).system_salt, (*provider).rows_target)
+        {
+            return slot;
+        }
+        restart_scan(node);
+        SCAN_STATES.with(|states| {
+            if let Some(slot) = states.borrow_mut().get_mut(&(node as usize)) {
+                if let ScanEmitMode::Stream { stream, .. } = &mut slot.state.get_mut().mode {
+                    stream.disable_row_group_sample();
+                }
+            }
+        });
+    }
+}
+
+/// One pass of [`exec_custom_scan`].
+unsafe fn exec_custom_scan_pass(node: *mut pg_sys::CustomScanState) -> *mut pg_sys::TupleTableSlot {
 
     // PostgreSQL's nodeCustom.c runs CHECK_FOR_INTERRUPTS immediately before
     // this provider callback. Do not duplicate that per-tuple work here.
@@ -1930,6 +1964,15 @@ unsafe extern "C-unwind" fn rescan_custom_scan(node: *mut pg_sys::CustomScanStat
     if node.is_null() {
         return;
     }
+    restart_scan(node);
+    let provider = KoldMergeScanState::from_custom(node);
+    if (*provider).rows_target > 0 {
+        tablesample::rows_reset((*provider).system_salt);
+    }
+}
+
+/// Rewinds the scan to its first row (for a rescan, or a second `SYSTEM_ROWS` pass).
+unsafe fn restart_scan(node: *mut pg_sys::CustomScanState) {
     pg_sys::ExecScanReScan(&raw mut (*node).ss);
     if let Some(child) = hot_child_planstate(node) {
         pg_sys::ExecReScan(child);
