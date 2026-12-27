@@ -115,7 +115,7 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     `pg_c_utf8`; segments written since 2026-12-26), but only while each key has one
     cold version. `numeric` is stored as text, so flush writes its row groups'
     numeric-order bounds into the footer itself (only segments flushed by a build
-    with this change carry them); under a linguistic collation a text
+    with this change carry them; `koldstore.rewrite_cold_segments` rewrites older ones); under a linguistic collation a text
     range still reads every row group. A
     clause none of these narrows still reads every segment it cannot rule out.
     Since 2026-12-23

@@ -230,6 +230,49 @@ pub fn plan_compaction_units(
     plan
 }
 
+/// Adds a unit for every segment marked in `stale` that `plan` does not rewrite yet, for
+/// `koldstore.rewrite_cold_segments` (files written before the current footer statistics). A stale
+/// segment in an overlap component is rewritten with its whole component (rewriting part of one
+/// could unmask an older version a delete marker hides); a lone one is a unit of its own. Units over
+/// `max_unit_rows` are counted in `skipped_over_cap` (an oversized component is in `oversized`
+/// already). Afterwards only units holding a stale segment are kept, so nothing else is compacted.
+#[must_use]
+pub fn plan_stale_rewrite_units(
+    mut plan: CompactionPlan,
+    segments: &[SegmentRange],
+    stale: &[bool],
+    max_unit_rows: i64,
+) -> CompactionPlan {
+    let is_stale = |index: &usize| stale.get(*index).copied().unwrap_or(false);
+    let cap = max_unit_rows.max(1);
+    let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for unit in plan.units.iter().chain(&plan.oversized) {
+        covered.extend(unit.members.iter().copied());
+    }
+    for component in overlap_components(segments) {
+        if !component.iter().any(is_stale) || component.iter().any(|index| covered.contains(index)) {
+            continue;
+        }
+        let rows: i64 = component.iter().map(|index| segments[*index].row_count).sum();
+        let overlapping = component.len() > 1;
+        let unit = CompactionUnit { members: component, rows, overlapping };
+        if rows > cap {
+            plan.skipped_over_cap += 1;
+            if overlapping {
+                plan.oversized.push(unit);
+            }
+        } else {
+            plan.units.push(unit);
+        }
+    }
+    plan.units.retain(|unit| unit.members.iter().any(is_stale));
+    let before = plan.oversized.len();
+    plan.oversized.retain(|unit| unit.members.iter().any(is_stale));
+    plan.skipped_over_cap = plan.skipped_over_cap.saturating_sub(before - plan.oversized.len());
+    plan.units.sort_by_key(|unit| unit.members.first().copied());
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +287,34 @@ mod tests {
             bounds: vec![(vec![a.0], vec![a.1]), (vec![b.0], vec![b.1])],
             tuple: None,
         }
+    }
+
+    #[test]
+    fn stale_rewrite_takes_lone_stale_segments_and_whole_overlap_components_only() {
+        // 0: full, stale; 1: full, current; 2+3: overlap, 3 stale; 4+5: small current run; 6: small stale
+        let segments = [
+            seg(100, 0, 9),
+            seg(100, 10, 19),
+            seg(50, 20, 30),
+            seg(50, 25, 35),
+            seg(10, 40, 41),
+            seg(10, 42, 43),
+            seg(10, 44, 45),
+        ];
+        let stale = [true, false, false, true, false, false, true];
+        let base = plan_compaction_units(&segments, 100, 1000);
+        let plan = plan_stale_rewrite_units(base, &segments, &stale, 1000);
+        let members: Vec<_> = plan.units.iter().map(|unit| unit.members.clone()).collect();
+        // The small run 4,5,6 holds stale 6, so it is kept whole; 0 alone; 2,3 together; 1 untouched.
+        assert_eq!(members, vec![vec![0], vec![2, 3], vec![4, 5, 6]]);
+        assert!(plan.units.iter().any(|unit| unit.members == vec![2, 3] && unit.overlapping));
+        // Nothing stale: nothing at all, not even the small run.
+        let none = plan_stale_rewrite_units(plan_compaction_units(&segments, 100, 1000), &segments, &[false; 7], 1000);
+        assert!(none.units.is_empty() && none.oversized.is_empty());
+        // A lone stale segment over the cap is counted, not planned.
+        let big = plan_stale_rewrite_units(CompactionPlan::default(), &[seg(5000, 0, 9)], &[true], 1000);
+        assert!(big.units.is_empty());
+        assert_eq!(big.skipped_over_cap, 1);
     }
 
     #[test]

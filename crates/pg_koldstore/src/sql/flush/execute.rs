@@ -381,6 +381,7 @@ pub(super) fn build_stream_encode_input(
                 .position(|column| column.column_id == scope_id)
         }),
         mirror_scope: ctx.mirror_has_scope,
+        legacy_footer_statistics: crate::failpoints::armed("legacy_footer_statistics"),
     };
     Ok((encode_input, primary_key_columns))
 }

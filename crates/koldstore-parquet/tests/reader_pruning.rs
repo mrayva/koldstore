@@ -767,3 +767,44 @@ fn streaming_writer_records_numeric_row_group_bounds_in_numeric_order() {
     // amount > 1000: NaN sorts above every number, as in PostgreSQL.
     assert_eq!(prune(range(Some("1000.01"), None)), vec![3]);
 }
+
+#[test]
+fn footer_statistics_current_tells_files_from_before_and_after_2026_12_26_apart() {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use koldstore_parquet::{footer_statistics_current, StreamingParquetSegmentWriter, WriterOptions};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("note", DataType::Utf8, true),
+        Field::new("amount", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1_i64, 2])),
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+            Arc::new(StringArray::from(vec![Some("1.5"), Some("2")])),
+        ],
+    )
+    .unwrap();
+    let write = |options: WriterOptions| {
+        let mut writer = StreamingParquetSegmentWriter::try_new(schema.clone(), options).unwrap();
+        writer.write_batch(&batch).unwrap();
+        writer.finish_with_metadata().unwrap().metadata
+    };
+    let base = WriterOptions::default().with_statistics_columns(["id"]).with_numeric_bound_columns(["amount"]);
+    let current = write(base.clone());
+    assert!(footer_statistics_current(&current, &["amount"]));
+    // Old files: statistics only for the statistics columns, no numeric bounds.
+    let legacy = write(base.clone().with_legacy_footer_statistics(true).with_numeric_bound_columns(Vec::<String>::new()));
+    assert!(!footer_statistics_current(&legacy, &[]));
+    // Chunk statistics but no numeric bounds (written between the two changes): stale only for a
+    // table with a numeric column in the file.
+    let no_numeric = write(base.with_numeric_bound_columns(Vec::<String>::new()));
+    assert!(footer_statistics_current(&no_numeric, &[]));
+    assert!(footer_statistics_current(&no_numeric, &["missing"]));
+    assert!(!footer_statistics_current(&no_numeric, &["amount"]));
+}

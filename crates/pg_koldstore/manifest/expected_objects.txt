@@ -214,6 +214,7 @@ function register_storage(name text, storage_type text, base_path text, credenti
 function release_leader_lease(table_name regclass) returns boolean security definer [release_leader_lease_pg_wrapper]
 function renew_leader_lease(table_name regclass) returns jsonb security definer [renew_leader_lease_pg_wrapper]
 function restore_from_dump(tables text[] DEFAULT NULL::text[]) returns jsonb security definer [restore_from_dump_pg_wrapper]
+function rewrite_cold_segments(table_name regclass, max_rows bigint DEFAULT 500000, grace_seconds integer DEFAULT 600) returns jsonb security definer [rewrite_cold_segments_pg_wrapper]
 function set_partition_auto_manage(table_name regclass, enabled boolean) returns boolean security definer [set_partition_auto_manage_pg_wrapper]
 function set_table_auto_flush(table_name regclass, enabled boolean) returns boolean security definer [set_table_auto_flush_pg_wrapper]
 function set_table_follower(table_name regclass, enabled boolean) returns boolean security definer [set_table_follower_pg_wrapper]

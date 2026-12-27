@@ -64,6 +64,23 @@ pub fn hit(name: &str) -> Result<(), String> {
 ///
 /// Returns an error when the failpoint is armed for abort, or when the wait
 /// barrier / SPI call fails.
+/// Whether failpoint `name` is armed (any action), for behaviour switches rather than errors. Always
+/// false outside the test-failpoints build.
+pub fn armed(name: &str) -> bool {
+    #[cfg(feature = "test-failpoints")]
+    {
+        current_failpoint()
+            .as_deref()
+            .and_then(|armed| armed.to_str().ok())
+            .is_some_and(|armed| FailpointAction::parse_prefix(armed).1 == name)
+    }
+    #[cfg(not(feature = "test-failpoints"))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 pub fn hit_typed(point: FlushFailpoint) -> Result<(), String> {
     hit(point.as_str())
 }

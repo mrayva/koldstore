@@ -439,6 +439,16 @@ STRICT SECURITY DEFINER
 LANGUAGE c
 AS 'MODULE_PATHNAME', 'compact_table_pg_wrapper';
 
+-- Rewrite cold segments written without the current footer statistics (2026-12-26).
+CREATE FUNCTION koldstore."rewrite_cold_segments"(
+	"table_name" regclass,
+	"max_rows" bigint DEFAULT 500000,
+	"grace_seconds" INT DEFAULT 600
+) RETURNS jsonb
+STRICT SECURITY DEFINER
+LANGUAGE c
+AS 'MODULE_PATHNAME', 'rewrite_cold_segments_pg_wrapper';
+
 CREATE FUNCTION koldstore."reap_compacted_segments"(
 	"table_name" regclass,
 	"grace_seconds" INT DEFAULT 600

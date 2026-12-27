@@ -451,6 +451,39 @@ pub fn decode_numeric_row_group_bounds(
     Some(columns)
 }
 
+/// Whether a segment file carries the footer statistics flush writes since 2026-12-26: row-group
+/// (chunk) min/max for every top-level column, and numeric-order bounds
+/// ([`NUMERIC_ROW_GROUP_BOUNDS_KEY`]) for each of `numeric_columns` (physical names) the file holds.
+/// Files written before then are rewritten by `koldstore.rewrite_cold_segments` to get them.
+#[must_use]
+pub fn footer_statistics_current(metadata: &ParquetMetaData, numeric_columns: &[&str]) -> bool {
+    let schema = metadata.file_metadata().schema_descr();
+    let top_level: Vec<usize> = (0..schema.num_columns())
+        .filter(|index| schema.column(*index).path().parts().len() == 1)
+        .collect();
+    let chunk_statistics = metadata.row_groups().iter().all(|group| {
+        group.num_rows() == 0
+            || top_level
+                .iter()
+                .all(|index| group.columns().get(*index).is_some_and(|chunk| chunk.statistics().is_some()))
+    });
+    if !chunk_statistics {
+        return false;
+    }
+    let present: Vec<&str> = numeric_columns
+        .iter()
+        .copied()
+        .filter(|name| parquet_column_index(metadata, name).is_some())
+        .collect();
+    if present.is_empty() {
+        return true;
+    }
+    let Some(bounds) = decode_numeric_row_group_bounds(metadata) else {
+        return false;
+    };
+    present.iter().all(|name| bounds.contains_key(*name))
+}
+
 fn parquet_column_index(metadata: &ParquetMetaData, column_name: &str) -> Option<usize> {
     metadata
         .file_metadata()

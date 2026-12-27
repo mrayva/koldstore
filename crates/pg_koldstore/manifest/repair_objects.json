@@ -1585,6 +1585,12 @@
             "create": "CREATE OR REPLACE FUNCTION koldstore.internal_apply_flush_row_counts(p_table_oid oid, p_mirror_pruned bigint, p_hot_pruned bigint, p_cold_rows_added bigint)\n RETURNS void\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'koldstore'\nAS $function$\nBEGIN\n  PERFORM koldstore.internal_ensure_manifest_row(p_table_oid);\n  UPDATE koldstore.manifest\n  SET\n    mirror_row_count = GREATEST(0, mirror_row_count - p_mirror_pruned),\n    hot_row_count = GREATEST(0, hot_row_count - p_hot_pruned),\n    cold_row_count = GREATEST(0, cold_row_count + p_cold_rows_added),\n    updated_at = now()\n  WHERE table_oid = p_table_oid\n    AND scope_key = '';\nEND;\n$function$\n",
             "revoke_public": true
         },
+        "function rewrite_cold_segments(table_name regclass, max_rows bigint DEFAULT 500000, grace_seconds integer DEFAULT 600) returns jsonb security definer [rewrite_cold_segments_pg_wrapper]": {
+            "add": "koldstore.rewrite_cold_segments(table_name regclass, max_rows bigint, grace_seconds integer)",
+            "name": "rewrite_cold_segments",
+            "create": "CREATE OR REPLACE FUNCTION koldstore.rewrite_cold_segments(table_name regclass, max_rows bigint DEFAULT 500000, grace_seconds integer DEFAULT 600)\n RETURNS jsonb\n LANGUAGE c\n STRICT SECURITY DEFINER\nAS '$libdir/koldstore', $function$rewrite_cold_segments_pg_wrapper$function$\n",
+            "revoke_public": false
+        },
         "function unmanage_table(table_name regclass, rehydrate boolean DEFAULT NULL::boolean, drop_cold boolean DEFAULT NULL::boolean) returns bigint security definer [unmanage_table_pg_wrapper]": {
             "add": "koldstore.unmanage_table(table_name regclass, rehydrate boolean, drop_cold boolean)",
             "name": "unmanage_table",

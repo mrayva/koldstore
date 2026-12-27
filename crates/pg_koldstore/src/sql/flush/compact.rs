@@ -29,7 +29,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use koldstore_common::SeqId;
-use koldstore_flush::compaction::{plan_compaction_units, CompactionUnit, SegmentRange};
+use koldstore_flush::compaction::{plan_compaction_units, plan_stale_rewrite_units, CompactionUnit, SegmentRange};
 use koldstore_flush::plan_activate_compaction;
 use koldstore_manifest::write_manifest_with_client;
 use koldstore_merge::scan::plan::SegmentStatsHint;
@@ -79,7 +79,58 @@ pub(crate) fn compact_table_value(
         std::time::Duration::from_secs(10),
     )
     .map_err(|error| format!("a flush or compaction is still running for this table: {error}"))?;
-    compact_locked(table_oid, max_rows, grace_seconds, false)
+    compact_locked(table_oid, max_rows, grace_seconds, false, false)
+}
+
+/// `koldstore.rewrite_cold_segments`: rewrites the segments written without the current footer
+/// statistics (row-group min/max of every column, numeric-order bounds), so footer pruning covers
+/// them. A compaction pass restricted to the units that hold such a segment; see
+/// [`koldstore_parquet::footer_statistics_current`].
+pub(crate) fn rewrite_cold_segments_value(
+    table_oid: pgrx::pg_sys::Oid,
+    max_rows: i64,
+    grace_seconds: i32,
+) -> Result<Value, String> {
+    if max_rows < 1 {
+        return Err("max_rows must be at least 1".to_string());
+    }
+    crate::sql::table_metadata::refuse_on_follower(table_oid, "rewrite")?;
+    crate::sql::leader_lease::require_lease(table_oid, "rewrite")?;
+    let _lock = crate::sql::job_lock::TableJobLockGuard::lock_bounded(
+        table_oid,
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|error| format!("a flush or compaction is still running for this table: {error}"))?;
+    compact_locked(table_oid, max_rows, grace_seconds, false, true)
+}
+
+/// Whether `segment`'s file lacks the current footer statistics (read from its footer only).
+fn segment_footer_is_stale(
+    client: &koldstore_storage::ObjectStoreClient,
+    ctx: &FlushPreparedContext,
+    segment: &ListedSegment,
+) -> Result<bool, String> {
+    let numeric: Vec<&str> = ctx
+        .catalog
+        .columns
+        .iter()
+        .filter(|column| column.pg_type == koldstore_schema::PgType::Numeric)
+        .filter_map(|column| {
+            koldstore_merge::scan::plan::physical_name_for_segment_column(
+                column.column_id.get(),
+                &column.name,
+                &segment.hint,
+                ctx.storage.schema_version,
+            )
+        })
+        .collect();
+    let metadata = koldstore_parquet::read_object_footer(
+        client.store(),
+        &segment.hint.object_path,
+        segment.hint.byte_size,
+        client.timeout(),
+    )?;
+    Ok(!koldstore_parquet::footer_statistics_current(&metadata, &numeric))
 }
 
 /// One bounded pass for the maintenance worker. `Ok(None)` when the table is busy (a flush or
@@ -91,19 +142,21 @@ fn auto_compact_table(
     let Some(_lock) = crate::sql::job_lock::TableJobLockGuard::try_lock(table_oid)? else {
         return Ok(None);
     };
-    let report = compact_locked(table_oid, max_rows, 0, true)?;
+    let report = compact_locked(table_oid, max_rows, 0, true, false)?;
     Ok(report["compacted"].as_bool().unwrap_or(false).then_some(report))
 }
 
 /// The pass itself, with the table's job lock held. `auto` makes unsupported tables a quiet
 /// no-op instead of an error, skips reaping (the reap tick does it), and restricts overlap
 /// components to tables whose rewrite is stable (ordered by the key): for others every pass
-/// would reread and rewrite the same layout.
+/// would reread and rewrite the same layout. `rewrite_stale` plans only the units that hold a segment
+/// without the current footer statistics, and publishes them even when nothing else is gained.
 fn compact_locked(
     table_oid: pgrx::pg_sys::Oid,
     max_rows: i64,
     grace_seconds: i32,
     auto: bool,
+    rewrite_stale: bool,
 ) -> Result<Value, String> {
     let refuse = |message: String| -> Result<Value, String> {
         if auto {
@@ -128,10 +181,16 @@ fn compact_locked(
         .map_err(|error| error.to_string())
     };
     let mut client = None;
+    if rewrite_stale {
+        client = Some(open_client()?);
+    }
     let reaped = if auto {
         0
     } else {
-        let opened = open_client()?;
+        let opened = match client.take() {
+            Some(opened) => opened,
+            None => open_client()?,
+        };
         let reaped = reap_compacted_segments(table_oid, &opened, grace_seconds)?;
         client = Some(opened);
         reaped
@@ -201,6 +260,7 @@ fn compact_locked(
     let mut planned: Vec<(CompactionUnit, Vec<&ListedSegment>, Option<String>, bool, bool, bool)> =
         Vec::new();
     let mut skipped_over_cap = 0_usize;
+    let (mut stale_found, mut stale_rows) = (0_usize, 0_i64);
     for (scope, group) in groups {
         let drop_markers = drop_markers_in(&scope);
         // A kept marker carries only its key, so it can be placed only when the segment order is
@@ -229,6 +289,19 @@ fn compact_locked(
             i64::try_from(ctx.max_rows_per_file).unwrap_or(i64::MAX),
             max_rows,
         );
+        if rewrite_stale {
+            let opened = client.as_ref().ok_or("storage client not open")?;
+            let mut stale = Vec::with_capacity(group.len());
+            for segment in &group {
+                let is_stale = segment_footer_is_stale(opened, &ctx, segment)?;
+                if is_stale {
+                    stale_found += 1;
+                    stale_rows += segment.row_count;
+                }
+                stale.push(is_stale);
+            }
+            plan = plan_stale_rewrite_units(plan, &ranges, &stale, max_rows);
+        }
         skipped_over_cap += plan.skipped_over_cap;
         // An explicit call streams components over the cap when the rewrite is key-ordered (slices
         // come out in key order, so the result stays key-disjoint); the maintenance worker leaves
@@ -277,6 +350,7 @@ fn compact_locked(
     let (mut segments_removed, mut segments_added) = (0_usize, 0_usize);
     let (mut rows_read, mut rows_written, mut dropped_versions) = (0_i64, 0_i64, 0_i64);
     let (mut bytes_removed, mut bytes_added) = (0_i64, 0_i64);
+    let mut stale_rewritten = 0_usize;
     for (unit, members, scope, exact_tuples, streamed, drop_markers) in &planned {
         // A streamed unit holds at most `max_rows` rows at a time, whatever its size, but it reads
         // all of it: it runs only as the first unit of a call, which then has no budget left.
@@ -303,6 +377,7 @@ fn compact_locked(
             scope.as_deref(),
             *drop_markers,
             streamed.then_some(max_rows),
+            rewrite_stale,
         )?
         else {
             units_without_gain += 1;
@@ -310,6 +385,9 @@ fn compact_locked(
         };
         units_done += 1;
         segments_removed += members.len();
+        if rewrite_stale {
+            stale_rewritten += members.len();
+        }
         segments_added += outcome.segments_written;
         rows_read += unit.rows;
         rows_written += outcome.rows_written;
@@ -326,7 +404,7 @@ fn compact_locked(
             .sum::<i64>();
         bytes_added += outcome.bytes_written;
     }
-    Ok(json!({
+    let mut report = json!({
         "compacted": units_done > 0,
         "units": units_done,
         "units_left_for_next_call": units_left,
@@ -343,7 +421,17 @@ fn compact_locked(
         "reaped_segments": reaped,
         "held_by_registered_backups": held_by_backups(table_oid)?,
         "grace_seconds": grace_seconds,
-    }))
+    });
+    if rewrite_stale {
+        // Every member of a rewritten unit now has current footer statistics; a unit can also hold
+        // current segments (an overlap component or a run of small ones), so this may exceed the
+        // stale count.
+        report["stale_segments"] = json!(stale_found);
+        report["stale_rows"] = json!(stale_rows);
+        report["segments_rewritten"] = json!(stale_rewritten);
+        report["done"] = json!(units_left == 0 && skipped_over_cap == 0 && units_without_gain == 0);
+    }
+    Ok(report)
 }
 
 struct UnitOutcome {
@@ -428,6 +516,7 @@ fn compact_unit(
     scope: Option<&str>,
     drop_markers: bool,
     stream_slice_rows: Option<i64>,
+    always_publish: bool,
 ) -> Result<Option<UnitOutcome>, String> {
     let catalog = &ctx.catalog;
     let unknown_printed = compacted_unknown_printed_columns(ctx, members)?;
@@ -597,7 +686,7 @@ fn compact_unit(
 
     let Some(slice_rows) = stream_slice_rows else {
         let rows = read_members(&hints)?;
-        if !rewrite_batch(rows, true)? {
+        if !rewrite_batch(rows, !always_publish)? {
             return Ok(None);
         }
         return finish_unit(

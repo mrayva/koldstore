@@ -180,6 +180,7 @@ Every SQL-callable function the extension installs today:
 | `koldstore.validate_cold_storage(...)` | `jsonb` | Catalog vs object store: `{ok, problems[]}` |
 | `koldstore.purge_deferred_cold_objects(...)` | `jsonb` | Deletes retained cold objects whose window has passed |
 | `koldstore.compact_table(...)` | `jsonb` | Rewrites overlapping / small cold segments; report of what changed |
+| `koldstore.rewrite_cold_segments(...)` | `jsonb` | Rewrites cold segments written without the current footer statistics |
 | `koldstore.reap_compacted_segments(...)` | `bigint` | Deletes replaced segments' objects past their grace period |
 | `koldstore.register_backup(...)` / `koldstore.unregister_backup(...)` | `timestamptz` / `boolean` | Registers a backup whose cold objects must be kept (see below) |
 
@@ -903,6 +904,26 @@ Segments without primary-key bounds (written by a very old release) make the cal
 `koldstore.rebuild_segment_summaries` has run, since delete markers can only be dropped when every segment's
 key range is known. Owner or superuser.
 
+
+### `koldstore.rewrite_cold_segments`
+
+```sql
+SELECT koldstore.rewrite_cold_segments('app.events');                           -- up to 500000 rows per call
+SELECT koldstore.rewrite_cold_segments('app.events', max_rows => 2000000, grace_seconds => 3600);
+```
+
+Since 2026-12-26 flush writes row-group min/max for every column into each segment's Parquet footer, and
+numeric-order bounds for `numeric` columns, so a filter on a column without segment statistics can skip row
+groups (see `docs/limitations.md`). Segments written before then lack them. `rewrite_cold_segments` reads each
+active segment's footer (not the whole object) and rewrites the ones without them: a compaction pass
+(`koldstore.compact_table`) restricted to the units that hold such a segment, each published even when it
+removes nothing. A lone segment is rewritten on its own; one whose key range overlaps others is rewritten with
+its whole overlap component, which also merges their versions as compaction does. Everything else about
+compaction applies: the table's flush lock, atomic publication, `grace_seconds` before replaced objects are
+reaped, registered backups, `koldstore.cdc_retention_seconds`, and the limits on composite keys and other order
+columns. `max_rows` bounds the rows one call reads; call it again until the report says `"done": true`. The
+report adds `stale_segments` and `stale_rows` (found this call), and `segments_rewritten`. Owner or superuser.
+The maintenance worker does not run it.
 ### `koldstore.register_backup` / `koldstore.unregister_backup`
 
 ```sql

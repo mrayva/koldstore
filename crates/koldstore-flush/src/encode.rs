@@ -49,9 +49,10 @@ pub fn writer_options_from_encode_input(input: &StreamEncodeInput) -> WriterOpti
         input
             .parquet_columns
             .iter()
-            .filter(|column| column.pg_type == koldstore_parquet::PgType::Numeric)
+            .filter(|column| column.pg_type == koldstore_parquet::PgType::Numeric && !input.legacy_footer_statistics)
             .map(|column| column.name.clone()),
     )
+    .with_legacy_footer_statistics(input.legacy_footer_statistics)
 }
 
 /// Input for one streaming flush encode pass.
@@ -106,6 +107,9 @@ pub struct StreamEncodeInput {
     pub scope_column_index: Option<usize>,
     /// The mirror has a `scope_id` column: select it, so a delete marker keeps its row's scope.
     pub mirror_scope: bool,
+    /// Test only (failpoint `legacy_footer_statistics`): write the footer statistics of files from
+    /// before 2026-12-26, for testing `koldstore.rewrite_cold_segments`.
+    pub legacy_footer_statistics: bool,
 }
 
 /// Exclusive lower-bound cursor for one mirror flush page fetch.
@@ -989,6 +993,7 @@ mod tests {
             order_key_column: None,
             scope_column_index: None,
             mirror_scope: false,
+            legacy_footer_statistics: false,
         }
     }
 

@@ -22,14 +22,14 @@ pub use batch_builder::{
 };
 pub use export_read::read_export_file_rows;
 pub use footer::{
-    decode_numeric_row_group_bounds, extract_packed_segment_metadata, prune_row_groups_by_column_ranges, ColumnStats,
+    decode_numeric_row_group_bounds, extract_packed_segment_metadata, footer_statistics_current, prune_row_groups_by_column_ranges, ColumnStats,
     FooterSummary, PackedColumnIndex, NUMERIC_ROW_GROUP_BOUNDS_KEY,
     PackedSegmentMetadata, RowGroupStats, SegmentFooterMetadata,
 };
 pub use footer_cache as parquet_footer_cache;
 pub use koldstore_common::{canonical_postgres_type_name, CellValue};
 pub use koldstore_schema::{PgIntegerArrayOid, PgType, SchemaError};
-pub use object_reader::{ObjectStoreParquetReader, ObjectStoreReadSnapshot, ObjectStoreReadStats};
+pub use object_reader::{read_object_footer, ObjectStoreParquetReader, ObjectStoreReadSnapshot, ObjectStoreReadStats};
 pub use page_prune::{row_selection_for_equality_values, PagePruneDecision};
 pub use pg_type_codec::{
     arrow_array_for_column, arrow_array_from_json, arrow_data_type, cell_from_arrow_cell,

@@ -365,6 +365,29 @@ pub fn compact_table_pg(
         .unwrap_or_else(|error| pgrx::error!("compact_table failed: {error}"))
 }
 
+/// Rewrites the cold segments written without the current footer statistics.
+///
+/// SQL contract: `koldstore.rewrite_cold_segments(table_name regclass, max_rows bigint default 500000,
+/// grace_seconds integer default 600) → jsonb`.
+///
+/// Segments flushed before 2026-12-26 lack row-group min/max for columns without segment statistics
+/// and numeric-order bounds, so footer pruning cannot skip their row groups. This is a compaction
+/// pass over only the units that hold such a segment (a lone one, or its overlap component), each
+/// published even when it removes nothing; same grace period, backups and limits as
+/// `koldstore.compact_table`. Call it until the report says `done`.
+#[cfg(feature = "pg")]
+#[pgrx::pg_extern(name = "rewrite_cold_segments", schema = "koldstore", security_definer)]
+pub fn rewrite_cold_segments_pg(
+    table_name: pgrx::PgRelation,
+    max_rows: pgrx::default!(i64, 500000),
+    grace_seconds: pgrx::default!(i32, 600),
+) -> pgrx::JsonB {
+    crate::security::require_relation_owner_or_superuser(table_name.oid(), "rewrite this table's cold segments");
+    compact::rewrite_cold_segments_value(table_name.oid(), max_rows, grace_seconds)
+        .map(pgrx::JsonB)
+        .unwrap_or_else(|error| pgrx::error!("rewrite_cold_segments failed: {error}"))
+}
+
 /// Deletes the objects of compacted segments past their grace period.
 ///
 /// SQL contract: `koldstore.reap_compacted_segments(table_name regclass, grace_seconds integer

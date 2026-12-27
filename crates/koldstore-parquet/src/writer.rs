@@ -68,6 +68,9 @@ pub struct WriterOptions {
     /// `numeric` columns (stored as text) whose row groups get numeric-order bounds in the footer,
     /// under [`crate::footer::NUMERIC_ROW_GROUP_BOUNDS_KEY`]. Only the streaming writer writes them.
     pub numeric_bound_columns: Vec<String>,
+    /// Test only: no row-group statistics outside `statistics_columns`, as files written before
+    /// 2026-12-26 have (they had statistics disabled for every other column).
+    pub legacy_footer_statistics: bool,
 }
 
 /// Independent file-packing limits applied after flush eligibility is resolved.
@@ -545,11 +548,20 @@ impl Default for WriterOptions {
             data_page_row_count_limit: None,
             sorting_columns: Vec::new(),
             numeric_bound_columns: Vec::new(),
+            legacy_footer_statistics: false,
         }
     }
 }
 
 impl WriterOptions {
+    /// Test only: writes the footer statistics of files from before 2026-12-26 (see
+    /// [`Self::legacy_footer_statistics`]).
+    #[must_use]
+    pub fn with_legacy_footer_statistics(mut self, legacy: bool) -> Self {
+        self.legacy_footer_statistics = legacy;
+        self
+    }
+
     /// Sets the `numeric` columns whose row groups get numeric-order footer bounds.
     #[must_use]
     pub fn with_numeric_bound_columns<I, S>(mut self, columns: I) -> Self
@@ -630,7 +642,11 @@ impl WriterOptions {
             // Every column gets row-group (chunk) min/max, so a filter on a column without segment
             // statistics can still skip row groups by the footer; long values are truncated (a
             // valid lower/upper bound). Segment-statistics columns get page statistics below.
-            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_statistics_enabled(if self.legacy_footer_statistics {
+                EnabledStatistics::None
+            } else {
+                EnabledStatistics::Chunk
+            })
             .set_statistics_truncate_length(Some(64))
             .set_sorting_columns(sorting_columns);
         if let Some(limit) = self.data_page_row_count_limit {

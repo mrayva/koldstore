@@ -295,3 +295,24 @@ mod tests {
         assert!(snapshot.read_duration > Duration::ZERO);
     }
 }
+
+/// Reads only the footer of the Parquet object `key` (through the footer cache), blocking on the
+/// object-store runtime for at most `timeout`.
+///
+/// # Errors
+///
+/// Returns an error when the object cannot be read, is not Parquet, or the read times out.
+pub fn read_object_footer(
+    store: Arc<dyn ObjectStore>,
+    key: &str,
+    file_size: Option<u64>,
+    timeout: Option<Duration>,
+) -> Result<Arc<ParquetMetaData>, String> {
+    let mut reader = ObjectStoreParquetReader::from_key(store, key)?;
+    if let Some(size) = file_size {
+        reader = reader.with_file_size(size);
+    }
+    koldstore_storage::block_on_object_store(async move { reader.get_metadata(None).await }, timeout)
+        .map_err(|_| format!("reading the footer of {key} timed out"))?
+        .map_err(|error| format!("reading the footer of {key}: {error}"))
+}
