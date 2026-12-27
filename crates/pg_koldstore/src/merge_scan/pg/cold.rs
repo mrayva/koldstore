@@ -1707,7 +1707,13 @@ fn load_segment_index_candidates(
     );
     if let Some(cached) = crate::catalog::cache::cached_segment_index_candidates(&cache_key) {
         return Ok(SegmentIndexCandidateLoad {
-            candidates: Some(std::sync::Arc::clone(&cached.candidates)),
+            candidates: Some(refine_and_keep_nonempty(
+                table_oid,
+                manifest_generation,
+                catalog,
+                cached.candidates.to_vec(),
+                &encoded_bounds,
+            )?),
             shape: cached.shape,
             plan,
             query,
@@ -1847,30 +1853,48 @@ fn load_segment_index_candidates(
         crate::catalog::cache::cache_packed_row_group_index(key, Some(packed_index));
         candidates.push((segment_id, hint));
     }
-    let candidates =
-        refine_candidate_row_groups(table_oid, manifest_generation, catalog, candidates, &encoded_bounds)?
-            .into_iter()
-            .filter(|candidate| {
-                candidate
-                    .selected_row_groups
-                    .as_ref()
-                    .is_none_or(|row_groups| !row_groups.is_empty())
-            })
-            .collect::<Vec<_>>();
-    let shared: std::sync::Arc<[SegmentStatsHint]> = candidates.into();
+    // Cached before refinement: the key names only this column's bounds, while refinement also
+    // applies every other predicate's (a cached narrowed list once made `id > 25` reuse the row
+    // groups `id > 25 AND status = 'x'` had kept, and return too few rows).
     crate::catalog::cache::cache_segment_index_candidates(
         cache_key,
         std::sync::Arc::new(crate::catalog::cache::CachedSegmentIndexCandidates {
             shape,
-            candidates: std::sync::Arc::clone(&shared),
+            candidates: candidates.clone().into(),
         }),
     );
     Ok(SegmentIndexCandidateLoad {
-        candidates: Some(shared),
+        candidates: Some(refine_and_keep_nonempty(
+            table_oid,
+            manifest_generation,
+            catalog,
+            candidates,
+            &encoded_bounds,
+        )?),
         shape,
         plan,
         query,
     })
+}
+
+/// [`refine_candidate_row_groups`], then drops the segments left with no row group.
+fn refine_and_keep_nonempty(
+    table_oid: pg_sys::Oid,
+    manifest_generation: u64,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    candidates: Vec<(uuid::Uuid, SegmentStatsHint)>,
+    encoded_bounds: &EncodedPredicateBounds,
+) -> Result<std::sync::Arc<[SegmentStatsHint]>, String> {
+    Ok(refine_candidate_row_groups(table_oid, manifest_generation, catalog, candidates, encoded_bounds)?
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .selected_row_groups
+                .as_ref()
+                .is_none_or(|row_groups| !row_groups.is_empty())
+        })
+        .collect::<Vec<_>>()
+        .into())
 }
 
 type EncodedPredicateBounds = BTreeMap<i16, (Option<Vec<u8>>, Option<Vec<u8>>)>;

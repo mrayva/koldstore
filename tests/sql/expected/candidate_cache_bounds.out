@@ -1,0 +1,67 @@
+SET
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE TABLE
+CREATE INDEX
+INSERT 0 5000
+SELECT 5000
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ segments
+----------
+        5
+(1 row)
+
+ mismatches
+------------
+ none
+(1 row)
+
+ opened_rare | opened_all | opened_rare_again
+-------------+------------+-------------------
+           1 |          5 |                 1
+(1 row)
+
+CREATE TABLE
+INSERT 0 5000
+SELECT 5000
+ managed
+---------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+ segments
+----------
+        5
+(1 row)
+
+ mismatches
+------------
+ none
+(1 row)
+
+ unmanaged
+-----------
+ t
+(1 row)
+
+ unmanaged
+-----------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

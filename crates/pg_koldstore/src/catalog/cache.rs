@@ -29,11 +29,11 @@ type ManifestScanCache = OptionalLookupCache<ManifestScanCacheKey, Arc<CachedMan
 const PACKED_ROW_GROUP_CACHE_LIMIT: usize = 128;
 #[cfg(feature = "pg")]
 const COLD_COLUMN_BOUNDS_CACHE_LIMIT: usize = 128;
-/// Cap for refined cold_segment_index candidate lookups.
+/// Cap for cached cold_segment_index candidate lookups.
 ///
 /// Point-PK traffic can produce many distinct bound keys; LRU eviction keeps
 /// residency bounded while still amortizing repeated cold PK probes (bench /
-/// hot keys). Values are `Arc<[SegmentStatsHint]>` after row-group refine.
+/// hot keys). Values are the candidates before row-group refinement.
 #[cfg(feature = "pg")]
 const SEGMENT_INDEX_CANDIDATE_CACHE_LIMIT: usize = 64;
 
@@ -169,14 +169,19 @@ impl SegmentIndexCandidateCacheKey {
     }
 }
 
-/// Refined segment candidates for one segment-index SPI lookup.
+/// Segment candidates for one segment-index SPI lookup, before row-group refinement.
+///
+/// The cache key holds only the lookup column's bounds, so what is cached must depend on nothing
+/// else: the row groups each query's other predicates rule out are applied after the cache, every
+/// time (from the packed row-group cache, without SPI).
 #[cfg(feature = "pg")]
 #[derive(Debug, Clone)]
 pub struct CachedSegmentIndexCandidates {
     /// Bound shape that produced the SPI statement.
     pub shape: SegmentIndexLookupShape,
-    /// Post-refine hints (`selected_row_groups` already applied).
-    pub candidates: Arc<[SegmentStatsHint]>,
+    /// Each candidate's segment id with its hint as the lookup returned it
+    /// (`selected_row_groups` is `None`).
+    pub candidates: Arc<[(uuid::Uuid, SegmentStatsHint)]>,
 }
 
 #[cfg(feature = "pg")]
