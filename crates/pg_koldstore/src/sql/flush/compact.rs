@@ -1275,6 +1275,81 @@ const AUTO_COMPACTION_TICK_ROWS: i64 = 200_000;
 
 /// One maintenance pass of automatic compaction (`koldstore.auto_compaction`). `Ok(None)` when it
 /// is off or nothing was compacted.
+/// Tables the maintenance worker found with nothing to rewrite, by the manifest generation they had
+/// then: checked again only once that changes (a flush, compaction or rewrite publishes a new one).
+/// Per worker process; a restart rechecks every table once.
+static REWRITE_CHECKED: std::sync::Mutex<BTreeMap<u32, i64>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// One bounded `rewrite_cold_segments` pass for the maintenance worker
+/// (`koldstore.auto_rewrite_cold_segments`), with automatic compaction's limits.
+pub(crate) fn auto_rewrite_tick() -> Result<Option<Value>, String> {
+    if !crate::guc::auto_rewrite_cold_segments() {
+        return Ok(None);
+    }
+    let tables: Vec<pgrx::pg_sys::Oid> = pgrx::Spi::connect(|client| {
+        client
+            .select(
+                "SELECT DISTINCT table_oid FROM koldstore.cold_segments cs \
+                 WHERE status = 'active' \
+                   AND NOT EXISTS (SELECT 1 FROM koldstore.schemas s WHERE s.table_oid = cs.table_oid \
+                       AND s.active AND coalesce((s.options->>'follower')::boolean, false)) \
+                 ORDER BY table_oid",
+                None,
+                &[],
+            )?
+            .map(|row| {
+                Ok(row
+                    .get::<pgrx::pg_sys::Oid>(1)?
+                    .unwrap_or(pgrx::pg_sys::InvalidOid))
+            })
+            .collect::<Result<Vec<_>, pgrx::spi::Error>>()
+    })
+    .map_err(|error| error.to_string())?;
+    let mut budget = AUTO_COMPACTION_TICK_ROWS;
+    let (mut tables_rewritten, mut rows_read, mut segments_rewritten) = (0_i64, 0_i64, 0_i64);
+    let mut checked = REWRITE_CHECKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    checked.retain(|oid, _| tables.iter().any(|table| table.to_u32() == *oid));
+    for table_oid in tables {
+        if budget <= 0 {
+            break;
+        }
+        let generation = super::spi::manifest_generation(table_oid)?;
+        if checked.get(&table_oid.to_u32()) == Some(&generation) {
+            continue;
+        }
+        let Some(_lock) = crate::sql::job_lock::TableJobLockGuard::try_lock(table_oid)? else {
+            continue;
+        };
+        // One table's failure (storage hiccup, dropped mid-pass) must not starve the others.
+        match compact_locked(table_oid, budget, 0, true, true) {
+            Ok(report) => {
+                let units = report["units"].as_i64().unwrap_or(0);
+                if units == 0 {
+                    // Nothing stale, or nothing the automatic mode may rewrite: wait for a change.
+                    checked.insert(table_oid.to_u32(), generation);
+                    continue;
+                }
+                let read = report["rows_read"].as_i64().unwrap_or(0);
+                budget -= read.max(1);
+                rows_read += read;
+                segments_rewritten += report["segments_replaced"].as_i64().unwrap_or(0);
+                tables_rewritten += 1;
+            }
+            Err(error) => pgrx::warning!(
+                "koldstore auto-rewrite: table oid {} skipped: {error}",
+                table_oid.to_u32()
+            ),
+        }
+    }
+    Ok((tables_rewritten > 0).then(|| {
+        json!({
+            "tables_rewritten": tables_rewritten,
+            "segments_rewritten": segments_rewritten,
+            "rows_read": rows_read,
+        })
+    }))
+}
+
 pub(crate) fn auto_compaction_tick() -> Result<Option<Value>, String> {
     if !crate::guc::auto_compaction() {
         return Ok(None);

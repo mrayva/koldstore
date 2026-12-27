@@ -101,3 +101,94 @@ async fn rewrite_gives_old_segments_footer_statistics() -> Result<()> {
     }
     Ok(())
 }
+
+/// `koldstore.auto_rewrite_cold_segments`: the maintenance worker rewrites an old segment on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_worker_rewrites_old_segments() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    common::require_pgrx_server().await?;
+    let Some(target) = common::scenario_pg_matrix().into_iter().next() else {
+        anyhow::bail!("no PostgreSQL target");
+    };
+    let db = common::TestDb::start(target, "auto_rewrite_cold_segments").await?;
+    let dbname: String = db.client.query_one("SELECT current_database()::text", &[]).await?.get(0);
+    let result = async {
+        let relation = db.relation("events");
+        db.client
+            .batch_execute(&format!(
+                r#"
+                CREATE TABLE {relation} (id bigint PRIMARY KEY, grp int NOT NULL, note text);
+                INSERT INTO {relation} SELECT g, (g - 1) / 500, 'n' || g FROM generate_series(1, 4000) g;
+                "#
+            ))
+            .await?;
+        db.client
+            .execute(
+                r#"
+                SELECT koldstore.manage_table(
+                  table_name => $1::text::regclass, storage => $2, hot_row_limit => 1, min_flush_rows => 1,
+                  max_rows_per_file => 4000, parquet_row_group_size => 500, migration_order_by => 'id',
+                  auto_flush => false)
+                "#,
+                &[&relation, &db.storage_name],
+            )
+            .await?;
+        common::fence_async_mirror(&db.client).await?;
+        db.client.batch_execute("SET koldstore.failpoint = 'error:legacy_footer_statistics';").await?;
+        let flushed = db.flush_table_with_force(&relation, true).await;
+        db.client.batch_execute("SET koldstore.failpoint = '';").await?;
+        anyhow::ensure!(flushed? >= 4000, "expected the rows to flush");
+        let query = format!("SELECT count(*) FROM {relation} WHERE grp = 5");
+        let before = row_groups_read(&common::explain_analyze(&db.client, &query).await?);
+        anyhow::ensure!(before == 8, "old segment read {before} of 8 row groups");
+
+        db.client
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{dbname}\" SET koldstore.flush_check_interval_seconds = 1; \
+                 ALTER DATABASE \"{dbname}\" SET koldstore.auto_rewrite_cold_segments = on"
+            ))
+            .await?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let replaced: i64 = db
+                .client
+                .query_one(
+                    "SELECT count(*)::bigint FROM koldstore.cold_segments \
+                     WHERE table_oid = $1::text::regclass::oid AND status = 'compacted'",
+                    &[&relation],
+                )
+                .await?
+                .get(0);
+            if replaced > 0 {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "the maintenance worker never rewrote the segment");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let plan = common::explain_analyze(&db.client, &query).await?;
+        anyhow::ensure!(row_groups_read(&plan) == 1, "after the worker's rewrite:\n{plan}");
+        let rows: i64 = db.client.query_one(&query, &[]).await?.get(0);
+        let total: i64 = db.client.query_one(&format!("SELECT count(*) FROM {relation}"), &[]).await?.get(0);
+        anyhow::ensure!(rows == 500 && total == 4000, "rows {rows} / {total}");
+        let again: serde_json::Value = db
+            .client
+            .query_one(
+                "SELECT koldstore.rewrite_cold_segments($1::text::regclass, grace_seconds => 3600)::text",
+                &[&relation],
+            )
+            .await?
+            .get::<_, String>(0)
+            .parse()?;
+        anyhow::ensure!(again["stale_segments"] == 0, "left work behind: {again}");
+        Ok(())
+    }
+    .await;
+    db.client
+        .batch_execute(&format!(
+            "ALTER DATABASE \"{dbname}\" RESET koldstore.auto_rewrite_cold_segments; \
+             ALTER DATABASE \"{dbname}\" RESET koldstore.flush_check_interval_seconds"
+        ))
+        .await?;
+    result
+}

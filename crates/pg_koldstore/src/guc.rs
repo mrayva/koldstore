@@ -47,6 +47,8 @@ static COLD_OBJECT_AUTO_PURGE: GucSetting<bool> = GucSetting::<bool>::new(true);
 #[cfg(feature = "pg")]
 static AUTO_COMPACTION: GucSetting<bool> = GucSetting::<bool>::new(false);
 #[cfg(feature = "pg")]
+static AUTO_REWRITE_COLD_SEGMENTS: GucSetting<bool> = GucSetting::<bool>::new(false);
+#[cfg(feature = "pg")]
 static DUMP_COLD_AS_METADATA: GucSetting<bool> = GucSetting::<bool>::new(false);
 #[cfg(feature = "pg")]
 static MAX_SCOPES_PER_FLUSH: GucSetting<i32> =
@@ -604,6 +606,14 @@ pub fn define_gucs() {
         flags,
     );
     GucRegistry::define_bool_guc(
+        c"koldstore.auto_rewrite_cold_segments",
+        c"Rewrites cold segments written without the current footer statistics from the maintenance worker.",
+        c"Off (default). When on, each database's maintenance worker runs a bounded koldstore.rewrite_cold_segments() pass per tick, with the limits of koldstore.auto_compaction (no streamed units; overlap components only for tables ordered by a single-column key). A table found with nothing to rewrite is checked again only after its manifest generation changes. Replaced objects are deleted after the compaction grace, so enable it only once backups are arranged accordingly. Superuser-only.",
+        &AUTO_REWRITE_COLD_SEGMENTS,
+        GucContext::Suset,
+        flags,
+    );
+    GucRegistry::define_bool_guc(
         c"koldstore.dump_cold_as_metadata",
         c"Makes COPY TO and pg_dump carry only the hot rows of managed tables.",
         c"Off (default): COPY table TO and pg_dump export the merged hot+cold rows. On: they export the heap only; the cold rows stay in object storage and travel as metadata via koldstore.export_table_metadata() / koldstore.import_table_metadata().",
@@ -930,6 +940,11 @@ pub const fn definitions() -> &'static [GucDefinition] {
         },
         GucDefinition {
             name: settings::AUTO_COMPACTION_GUC,
+            internal: false,
+            default_value: "off",
+        },
+        GucDefinition {
+            name: settings::AUTO_REWRITE_COLD_SEGMENTS_GUC,
             internal: false,
             default_value: "off",
         },
@@ -1656,6 +1671,20 @@ pub fn max_scopes_per_flush() -> i32 {
     #[cfg(not(feature = "pg"))]
     {
         settings::DEFAULT_MAX_SCOPES_PER_FLUSH
+    }
+}
+
+/// Whether the maintenance worker runs `koldstore.rewrite_cold_segments` on its own.
+#[must_use]
+pub fn auto_rewrite_cold_segments() -> bool {
+    #[cfg(feature = "pg")]
+    {
+        AUTO_REWRITE_COLD_SEGMENTS.get()
+    }
+
+    #[cfg(not(feature = "pg"))]
+    {
+        false
     }
 }
 
