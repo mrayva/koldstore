@@ -1159,17 +1159,6 @@ unsafe extern "C-unwind" fn plan_custom_path(
     scan.cast::<pg_sys::Plan>()
 }
 
-/// Widens each native-hot-merge child to a physical relation tlist.
-///
-/// Ordered progressive and unordered hot-first need PK (and full row images)
-/// from `ExecProcNode`; a query-shaped projection like `SELECT body` would
-/// omit those attributes and force SPI JSON keyset fallback.
-///
-/// [`IndexOnlyScan`] children are left unchanged: a physical tlist asks for
-/// heap columns the index-only path cannot emit, and setrefs then fails with
-/// `variable not found in subplan target list`. When the index-only tlist
-/// already covers the PK (e.g. `SELECT id ORDER BY id`), [`NativeHotCursor`]
-/// still opens; otherwise execution falls back to SPI JSON.
 /// The range-table entry of `scanrelid` when it has a `TABLESAMPLE` clause, else null.
 unsafe fn sampled_rte(root: *mut pg_sys::PlannerInfo, scanrelid: pg_sys::Index) -> *mut pg_sys::RangeTblEntry {
     if root.is_null()
@@ -1187,6 +1176,36 @@ unsafe fn sampled_rte(root: *mut pg_sys::PlannerInfo, scanrelid: pg_sys::Index) 
     }
 }
 
+/// `plan` returning the full row `physical`, or `None` when it cannot (an index-only scan cannot
+/// project arbitrary heap columns). A `Result` over another plan -- the gating node PostgreSQL puts
+/// over a scan whose rel has a condition that uses no column of it, such as one on an outer query's
+/// row (`WHERE outer.id > 0`) -- passes its input's columns through, so that input is widened
+/// first: widening the `Result` alone left it projecting columns its input did not return
+/// ("variable not found in subplan target list").
+unsafe fn widen_plan(plan: *mut pg_sys::Plan, physical: *mut pg_sys::List) -> Option<*mut pg_sys::Plan> {
+    if (*plan).type_ == pg_sys::NodeTag::T_IndexOnlyScan {
+        return None;
+    }
+    if (*plan).type_ == pg_sys::NodeTag::T_Result && !(*plan).lefttree.is_null() {
+        (*plan).lefttree = widen_plan((*plan).lefttree, physical)?;
+        (*plan).targetlist = physical;
+        return Some(plan);
+    }
+    let widened = pg_sys::change_plan_targetlist(plan, physical, (*plan).parallel_safe);
+    Some(if widened.is_null() { plan } else { widened })
+}
+
+/// Widens each native-hot-merge child to a physical relation tlist.
+///
+/// Ordered progressive and unordered hot-first need PK (and full row images)
+/// from `ExecProcNode`; a query-shaped projection like `SELECT body` would
+/// omit those attributes and force SPI JSON keyset fallback.
+///
+/// [`IndexOnlyScan`] children are left unchanged: a physical tlist asks for
+/// heap columns the index-only path cannot emit, and setrefs then fails with
+/// `variable not found in subplan target list`. When the index-only tlist
+/// already covers the PK (e.g. `SELECT id ORDER BY id`), [`NativeHotCursor`]
+/// still opens; otherwise execution falls back to SPI JSON.
 unsafe fn widen_native_hot_children(
     root: *mut pg_sys::PlannerInfo,
     rel: *mut pg_sys::RelOptInfo,
@@ -1206,18 +1225,7 @@ unsafe fn widen_native_hot_children(
         if child.is_null() {
             continue;
         }
-        // Index-only scans cannot project arbitrary heap columns.
-        let node = if (*child).type_ == pg_sys::NodeTag::T_IndexOnlyScan {
-            child
-        } else {
-            let parallel_safe = (*child).parallel_safe;
-            let widened = pg_sys::change_plan_targetlist(child, physical, parallel_safe);
-            if widened.is_null() {
-                child
-            } else {
-                widened
-            }
-        };
+        let node = widen_plan(child, physical).unwrap_or(child);
         widened_list = pg_sys::lappend(widened_list, node.cast::<c_void>());
     }
     if widened_list.is_null() {

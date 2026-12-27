@@ -1,0 +1,87 @@
+CREATE TABLE
+INSERT 0 200
+ managed
+---------
+ t
+(1 row)
+
+ caught_up
+-----------
+ t
+(1 row)
+
+ flushed
+---------
+ t
+(1 row)
+
+SET
+UPDATE 20
+RESET
+INSERT 0 5
+ caught_up_again
+-----------------
+ t
+(1 row)
+
+ live | updated | inserted
+------+---------+----------
+  205 |      20 |        5
+(1 row)
+
+ id | rows_seen
+----+-----------
+ -1 |         0
+  1 |       205
+(2 rows)
+
+ id | max_v
+----+-------
+ -1 |
+  1 | new
+(2 rows)
+
+ id | with_column_condition
+----+-----------------------
+ -1 |                     0
+  1 |                   205
+(2 rows)
+
+ id | key_range
+----+-----------
+ -1 |         0
+  1 |        10
+(2 rows)
+
+ id |   last_keys
+----+---------------
+ -1 |
+  1 | {203,204,205}
+(2 rows)
+
+ id  | rows_seen
+-----+-----------
+   5 |         0
+ 150 |       205
+ 203 |       205
+(3 rows)
+
+ exists_matches
+----------------
+             10
+(1 row)
+
+ id |  n
+----+-----
+ -1 |   0
+  1 | 205
+(2 rows)
+
+CREATE TABLE
+INSERT 0 2
+ id |  n
+----+-----
+ -1 |   0
+  1 | 205
+(2 rows)
+
