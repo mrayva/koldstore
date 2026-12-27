@@ -94,8 +94,10 @@ SELECT sqlreg.same_rows('sqlreg.nk_ev', 'sqlreg.nk_ev_ctl', 'id', ARRAY[
   $$ts >= timestamptz '2026-02-20 00:00:00+00'$$, $$id IN (77, 300)$$,
   $$ts > timestamptz '2026-01-16 05:00:00+00'$$
 ]) AS ev_mismatches_after_reflush;
--- overlapping key ranges: pruning by the mutable column is off again, the exact path is used
-SELECT sqlreg.candidate_segments($$SELECT * FROM sqlreg.nk_ev WHERE ts >= timestamptz '2026-01-10 00:00:00+00' AND ts < timestamptz '2026-01-10 12:00:00+00'$$) >= 15 AS overlapping_reads_all;
+-- overlapping key ranges: until 2026-12-26 pruning by the mutable column was off again and every
+-- segment was read. Now a segment is skipped unless a read segment may hold an older version of one
+-- of its keys (the rows above still match the control table).
+SELECT sqlreg.candidate_segments($$SELECT * FROM sqlreg.nk_ev WHERE ts >= timestamptz '2026-01-10 00:00:00+00' AND ts < timestamptz '2026-01-10 12:00:00+00'$$) AS overlapping_candidates;
 SET koldstore.max_merge_seen_keys = 0;
 SELECT id, ts FROM sqlreg.nk_ev WHERE id IN (77, 300) ORDER BY id;
 SELECT count(*) AS exact_total, count(DISTINCT id) AS exact_distinct FROM sqlreg.nk_ev;

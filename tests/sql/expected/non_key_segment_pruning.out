@@ -80,9 +80,9 @@ RESET
                            0
 (1 row)
 
- overlapping_reads_all
------------------------
- t
+ overlapping_candidates
+------------------------
+                      3
 (1 row)
 
 SET

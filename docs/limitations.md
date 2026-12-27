@@ -102,9 +102,18 @@ PostgreSQL operation keeps its normal semantics across both tiers.
     their min/max range (`category = 'hot'` with every segment spanning
     `'even'`..`'odd'`); segments written before then (flush or compaction)
     carry none until `koldstore.rebuild_segment_summaries()` gives them one, and a
-    segment with more than 32768 distinct values in the column gets none. A clause none of these narrows (a range inside every segment's
-    min/max, a column without segment statistics, overlapping key ranges) still
-    reads every segment. Since 2026-12-23
+    segment with more than 32768 distinct values in the column gets none. Since
+    2026-12-26 these columns also prune when there is a single active segment, and
+    when keys overlap (a cold row updated and flushed again): a segment is then
+    skipped unless a segment that is read may hold an older version of one of its
+    keys, so usually only the small segments of re-flushed keys are read whole.
+    Within a segment, the catalog's per-row-group min/max skips row groups for a
+    range inside the segment's min/max. A column without segment statistics skips
+    row groups by the Parquet footer's per-row-group min/max (integer, date,
+    timestamp, boolean and uuid columns, and `text`/`varchar` equality; segments
+    written since 2026-12-26), but only while each key has one cold version. A
+    clause none of these narrows still reads every segment it cannot rule out.
+    Since 2026-12-23
     the read also loads the change-log mirror's keys once (up to 100000)
     instead of probing it per cold batch. The check also runs when the transaction
     already wrote the table. Uncommitted work is invisible to the async mirror,
@@ -563,8 +572,11 @@ use, and stale cold versions of updated rows never match. The cold side of such 
 filtered scan of the segments that min/max statistics and Bloom filters cannot rule out; list
 the columns you filter on in `pruning_columns` / `bloom_filter_columns` to narrow it. Segment-level
 min/max pruning on such a column (one that is neither a key, scope nor order column, and so may
-change) applies only while the active segments' key ranges are disjoint, so no older version of a
-row can survive in a segment that was not pruned. The
+change) never lets an older version of a row survive in a segment that was read: while the active
+segments' key ranges are disjoint (or there is one segment) it applies freely; when they overlap, a
+segment is only skipped if no segment that is read may hold an older version of one of its keys
+(since 2026-12-26). Footer statistics of columns without segment statistics prune row groups only
+in the disjoint case. The
 `merge/cold_index_predicates` e2e test pins this against a plain-table reference. One-dimensional `text[]` and
 `smallint[]`, `int[]`, `bigint[]`, `real[]`, `double precision[]`, `numeric[]`, `uuid[]`, `bool[]`, `date[]`, `timestamp[]`, `timestamptz[]` and `interval[]` are supported, including
 NULL elements, `NaN`/`Infinity`, explicit lower bounds (`[0:2]={x,y,z}`) and multi-dimensional values (scalar

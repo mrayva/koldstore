@@ -265,6 +265,17 @@ pub async fn read_clean_cold_rows_from_object_store_async(
         )?;
     }
 
+    if !options.column_ranges.is_empty() {
+        let before = selected_row_groups.len();
+        selected_row_groups = crate::footer::prune_row_groups_by_column_ranges(
+            builder.metadata(),
+            &selected_row_groups,
+            &options.column_ranges,
+        );
+        stats_pruned |= selected_row_groups.len() < before;
+        pruning_applied = true;
+    }
+
     if pruning_applied {
         if selected_row_groups.is_empty() {
             if !collect_profile {

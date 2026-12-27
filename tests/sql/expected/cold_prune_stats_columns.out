@@ -1,0 +1,185 @@
+CREATE FUNCTION
+CREATE TABLE
+CREATE INDEX
+INSERT 0 4000
+ cps_managed
+-------------
+ t
+(1 row)
+
+ cps_caught_up
+---------------
+ t
+(1 row)
+
+ cps_flushed
+-------------
+ t
+(1 row)
+
+ segments | row_groups
+----------+------------
+        1 |          8
+(1 row)
+
+ range_rows
+------------
+        299
+(1 row)
+
+ range_row_groups
+------------------
+                1
+(1 row)
+
+ point_rows
+------------
+          1
+(1 row)
+
+ point_row_groups
+------------------
+                1
+(1 row)
+
+SET
+UPDATE 50
+RESET
+ cps_caught_up_again
+---------------------
+ t
+(1 row)
+
+ cps_flushed_again
+-------------------
+ t
+(1 row)
+
+ segments
+----------
+        2
+(1 row)
+
+ old_range_rows
+----------------
+            450
+(1 row)
+
+ moved_rows_at_old_ts
+----------------------
+                    0
+(1 row)
+
+ old_range_row_groups
+----------------------
+                    2
+(1 row)
+
+ new_range_rows
+----------------
+             50
+(1 row)
+
+ new_range_row_groups
+----------------------
+                    1
+(1 row)
+
+ other_range_rows
+------------------
+              500
+(1 row)
+
+ other_range_row_groups
+------------------------
+                      2
+(1 row)
+
+ total_rows
+------------
+       4000
+(1 row)
+
+ cps_caught_up_before_drop
+---------------------------
+ t
+(1 row)
+
+DROP TABLE
+CREATE TABLE
+INSERT 0 4000
+ cpn_managed
+-------------
+ t
+(1 row)
+
+ cpn_caught_up
+---------------
+ t
+(1 row)
+
+ cpn_flushed
+-------------
+ t
+(1 row)
+
+ grp_rows
+----------
+      300
+(1 row)
+
+ grp_row_groups
+----------------
+              1
+(1 row)
+
+ code_rows
+-----------
+       500
+(1 row)
+
+ code_row_groups
+-----------------
+               2
+(1 row)
+
+ code_range_row_groups
+-----------------------
+                     8
+(1 row)
+
+SET
+UPDATE 50
+RESET
+ cpn_caught_up_again
+---------------------
+ t
+(1 row)
+
+ cpn_flushed_again
+-------------------
+ t
+(1 row)
+
+ grp16_rows
+------------
+         50
+(1 row)
+
+ grp9000_rows
+--------------
+           50
+(1 row)
+
+ grp_rows_after
+----------------
+            300
+(1 row)
+
+ cpn_caught_up_before_drop
+---------------------------
+ t
+(1 row)
+
+DROP TABLE
+DROP FUNCTION

@@ -130,6 +130,21 @@ where
         let mask = projection_mask(builder.parquet_schema(), &application_columns);
         builder = builder.with_projection(mask);
     }
+    if !effective.column_ranges.is_empty() {
+        let selected = effective
+            .row_groups
+            .clone()
+            .unwrap_or_else(|| (0..builder.metadata().num_row_groups()).collect());
+        let selected = crate::footer::prune_row_groups_by_column_ranges(
+            builder.metadata(),
+            &selected,
+            &effective.column_ranges,
+        );
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        effective.row_groups = Some(selected);
+    }
     if let Some(row_groups) = &effective.row_groups {
         builder = builder.with_row_groups(row_groups.clone());
     }

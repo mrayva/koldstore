@@ -551,7 +551,11 @@ impl WriterOptions {
         let mut builder = WriterProperties::builder()
             .set_compression(parquet_compression(&self.compression)?)
             .set_max_row_group_row_count(Some(row_group_size))
-            .set_statistics_enabled(EnabledStatistics::None)
+            // Every column gets row-group (chunk) min/max, so a filter on a column without segment
+            // statistics can still skip row groups by the footer; long values are truncated (a
+            // valid lower/upper bound). Segment-statistics columns get page statistics below.
+            .set_statistics_enabled(EnabledStatistics::Chunk)
+            .set_statistics_truncate_length(Some(64))
             .set_sorting_columns(sorting_columns);
         if let Some(limit) = self.data_page_row_count_limit {
             builder = builder.set_data_page_row_count_limit(limit.max(1));

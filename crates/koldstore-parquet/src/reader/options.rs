@@ -11,6 +11,9 @@ pub struct ParquetReadOptions {
     pub row_groups: Option<Vec<usize>>,
     pub seq_range: Option<SeqRange>,
     pub pk_values: Option<PkValues>,
+    /// Bounds on columns the catalog keeps no statistics for: row groups whose footer statistics
+    /// rule a bound out are skipped. Only pass these where skipping rows by the column is safe.
+    pub column_ranges: Vec<ColumnRange>,
     /// Stop after collecting this many decoded rows (`None` = read all selected).
     pub row_limit: Option<usize>,
     /// Outer wall-clock budget for one segment open/read (`None` = disabled).
@@ -95,6 +98,13 @@ impl ParquetReadOptions {
         self
     }
 
+    /// Adds a bound on a column, checked against row-group footer statistics.
+    #[must_use]
+    pub fn with_column_range(mut self, range: ColumnRange) -> Self {
+        self.column_ranges.push(range);
+        self
+    }
+
     /// Caps how many decoded rows are retained (early-stop the batch stream).
     #[must_use]
     pub fn with_row_limit(mut self, limit: usize) -> Self {
@@ -145,6 +155,18 @@ pub struct SeqRange {
     pub column: String,
     pub min: SeqId,
     pub max: SeqId,
+}
+
+/// Inclusive Sort Key V1 bounds on one column (`None` = unbounded), for row-group pruning by
+/// footer statistics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRange {
+    /// Physical Parquet column name.
+    pub column: String,
+    /// How the column's statistics map to Sort Key bytes.
+    pub sort_key_type: koldstore_sortkey::SortKeyType,
+    pub lower: Option<Vec<u8>>,
+    pub upper: Option<Vec<u8>>,
 }
 
 /// PK values for pruning.

@@ -117,6 +117,8 @@ pub(super) struct ColdRowStream {
     primary_key_columns: Vec<ColumnRef>,
     schema_version: i32,
     pk_probe: Option<(ColumnRef, Vec<String>)>,
+    /// Bounds checked against each row group's footer statistics (see [`footer_column_ranges`]).
+    footer_ranges: Vec<FooterRange>,
     /// No primary key is stored in more than one active segment (see [`cold_pk_ranges_disjoint`]).
     pk_ranges_disjoint: bool,
     /// Inclusive range of the integer primary keys in the active segments (see [`cold_integer_key_range`]).
@@ -163,7 +165,18 @@ struct ColdSegmentReadRequest<'a> {
     primary_key_columns: &'a [ColumnRef],
     current_schema_version: i32,
     pk_probe: Option<&'a (ColumnRef, Vec<String>)>,
+    footer_ranges: &'a [FooterRange],
     profile_mode: ProfileCollectionMode,
+}
+
+/// A bound on a column the catalog keeps no statistics for, checked against row-group footer
+/// statistics when a segment is read.
+#[derive(Debug, Clone)]
+struct FooterRange {
+    column: ColumnRef,
+    sort_key_type: koldstore_sortkey::SortKeyType,
+    lower: Option<Vec<u8>>,
+    upper: Option<Vec<u8>>,
 }
 
 impl ColdRowStream {
@@ -249,6 +262,7 @@ impl ColdRowStream {
             primary_key_columns: &self.primary_key_columns,
             current_schema_version: self.schema_version,
             pk_probe: self.pk_probe.as_ref(),
+            footer_ranges: &self.footer_ranges,
             profile_mode,
         })?;
         Ok(Some((rows, profiles)))
@@ -291,6 +305,7 @@ impl ColdRowStream {
             primary_key_columns: &self.primary_key_columns,
             current_schema_version: self.schema_version,
             pk_probe: self.pk_probe.as_ref(),
+            footer_ranges: &self.footer_ranges,
             profile_mode,
         })?;
         Ok(Some((rows, profiles)))
@@ -391,6 +406,7 @@ pub(super) fn prepare_cold_row_stream(
                 primary_key_columns: request.snapshot.primary_key_columns.clone(),
                 schema_version: request.snapshot.schema_version,
                 pk_probe: planned.pk_probe,
+                footer_ranges: planned.footer_ranges,
                 pk_ranges_disjoint: planned.pk_ranges_disjoint,
                 integer_key_range: planned.integer_key_range,
             }),
@@ -405,6 +421,7 @@ struct PlannedColdSegments {
     segments: Vec<SegmentStatsHint>,
     projection_columns: Vec<ColumnRef>,
     pk_probe: Option<(ColumnRef, Vec<String>)>,
+    footer_ranges: Vec<FooterRange>,
     pk_ranges_disjoint: bool,
     integer_key_range: Option<(i64, i64)>,
 }
@@ -485,9 +502,13 @@ fn plan_cold_segments(
             scoped_segment_count,
             scopes.as_deref(),
         );
+    // One segment stores each key once, which is all the condition asks: with a single segment in
+    // scope its other statistics columns prune too (term filters and vector sketches below already
+    // took this case).
+    let single_version = pk_ranges_disjoint || scoped_segment_count <= 1;
     // Columns listed in `pruning_columns` get segment statistics too, but are not indexes, so the
     // catalog above does not know them. Looked up only when a predicate needs them.
-    if pk_ranges_disjoint
+    if single_version
         && all_predicates
             .iter()
             .any(|predicate| !indexed_filter_column_ids.contains(&predicate.column_id))
@@ -496,10 +517,19 @@ fn plan_cold_segments(
         indexed_filter_column_ids.sort_unstable();
         indexed_filter_column_ids.dedup();
     }
+    // Columns without segment statistics can still skip row groups by their footer statistics, under
+    // the same single-version condition.
+    let footer_ranges = if single_version {
+        footer_column_ranges(catalog, &all_predicates, &indexed_filter_column_ids)?
+    } else {
+        Vec::new()
+    };
+    // Kept for the overlapping-keys lookup below, which may use every statistics column.
+    let relaxable_predicates = (!single_version && scope_column_id.is_none()).then(|| all_predicates.clone());
     let prune_predicates = retain_pre_merge_cold_prune_predicates(all_predicates, |column_id| {
         let column = catalog.column_by_attnum(column_id)?;
         let mut policy = cold_prune_column_policy(column, scope_column_id, segment_order_column_id);
-        if pk_ranges_disjoint && indexed_filter_column_ids.contains(&column_id) {
+        if single_version && indexed_filter_column_ids.contains(&column_id) {
             policy.is_order_column = true;
         }
         Some(policy)
@@ -537,10 +567,27 @@ fn plan_cold_segments(
         .unwrap_or_else(|| manifest_stats.segments.clone());
     // Segments of other scopes cannot hold a row this scan may return (counted as catalog-pruned).
     segments.retain(|segment| in_scope(segment));
+    // Some key is stored in two segments: prune by the other statistics columns where that cannot
+    // let an older version through (see `relax_overlapping_prune`).
+    if let Some(all_predicates) = relaxable_predicates {
+        segments = relax_overlapping_prune(
+            &RelaxRequest {
+                table_oid: *table_oid,
+                manifest_generation: manifest_stats.generation,
+                table_prefix: &manifest_stats.table_prefix,
+                catalog,
+                scope_column_id,
+                segment_order_column_id,
+                collect_profile: profile_mode.collects_counts(),
+            },
+            all_predicates,
+            segments,
+        )?;
+    }
     // Term filters on `text[]` / `jsonb` columns prune under the same single-version-per-key condition as
     // any other mutable column. Only a segment that carries a filter can be excluded, so no column needs to
     // be known as indexed here.
-    if pk_ranges_disjoint || scoped_segment_count <= 1 {
+    if single_version {
         let term_predicates = unsafe { segment_term_predicates(*scanrelid, *qual, catalog, *params) };
         for predicate in &term_predicates {
             let excluded = term_filter_excluded_paths(*table_oid, predicate)?;
@@ -551,7 +598,7 @@ fn plan_cold_segments(
     }
     // Nearest-neighbour queries: a segment whose vector ball cannot reach the closest rows is skipped. The
     // hint only exists for a filter-free single-table shape; the same single-version condition applies.
-    if let Some(hint) = knn.filter(|_| (pk_ranges_disjoint || scoped_segment_count <= 1) && qual.is_null()) {
+    if let Some(hint) = knn.filter(|_| single_version && qual.is_null()) {
         let excluded = knn_excluded_paths(*table_oid, &snapshot.mirror_relation, hint, &segments)?;
         if !excluded.is_empty() {
             segments.retain(|segment| !path_in_excluded(&segment.object_path, &excluded));
@@ -623,8 +670,9 @@ fn plan_cold_segments(
         segments,
         projection_columns,
         pk_probe,
+        footer_ranges,
         // A single segment stores each key once, so its rows need no cross-segment dedup either.
-        pk_ranges_disjoint: pk_ranges_disjoint || scoped_segment_count <= 1,
+        pk_ranges_disjoint: single_version,
         integer_key_range: scope_column_id
             .is_none()
             .then(|| cold_integer_key_range(*table_oid, manifest_stats.generation, catalog))
@@ -1004,6 +1052,11 @@ thread_local! {
     /// `(table oid, manifest generation)` -> whether the table's active segments have disjoint key ranges.
     static PK_DISJOINT_CACHE: std::cell::RefCell<HashMap<(u32, u64, u64), bool>> =
         std::cell::RefCell::new(HashMap::new());
+    /// `(table oid, manifest generation)` -> each active segment's path and key bounds.
+    #[allow(clippy::type_complexity)]
+    static KEY_BOXES_CACHE: std::cell::RefCell<
+        HashMap<(u32, u64), Option<std::rc::Rc<Vec<(String, koldstore_flush::compaction::SegmentRange)>>>>,
+    > = std::cell::RefCell::new(HashMap::new());
 }
 
 /// The columns flush writes segment statistics for (`options.cold_metadata.stats_columns`: the
@@ -1204,6 +1257,293 @@ fn compute_cold_pk_ranges_disjoint(
         boxes.push(koldstore_flush::compaction::SegmentRange { row_count: 0, bounds, tuple });
     }
     Ok(koldstore_flush::compaction::keys_disjoint(&boxes, MAX_DISJOINT_PAIR_CHECKS).unwrap_or(false))
+}
+
+/// Footer-statistics bounds for the predicates on columns without segment statistics
+/// (`stats_column_ids` lists those with them). Only types whose Parquet statistics map exactly to
+/// Sort Key bytes take part, and text only as `text` / `varchar` equality: a printed-text type's
+/// form can differ between PostgreSQL versions, and `money` depends on `lc_monetary`.
+fn footer_column_ranges(
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+    predicates: &[SegmentPrunePredicate],
+    stats_column_ids: &[i16],
+) -> Result<Vec<FooterRange>, String> {
+    use koldstore_sortkey::SortKeyType;
+
+    let mut eligible: Vec<(SegmentPrunePredicate, ColumnRef, SortKeyType)> = Vec::new();
+    for predicate in predicates {
+        if stats_column_ids.contains(&predicate.column_id) {
+            continue;
+        }
+        let Some(column) = catalog.column_by_attnum(predicate.column_id) else {
+            continue;
+        };
+        let type_oid = column.pg_type.type_oid();
+        let Some(sort_key_type) = SortKeyType::from_type_oid_for_bounds(type_oid) else {
+            continue;
+        };
+        let exact = match sort_key_type {
+            SortKeyType::Bool
+            | SortKeyType::Int2
+            | SortKeyType::Int4
+            | SortKeyType::Int8
+            | SortKeyType::Date
+            | SortKeyType::Timestamp
+            | SortKeyType::Timestamptz
+            | SortKeyType::Uuid => column.pg_type != koldstore_schema::PgType::Money,
+            SortKeyType::Text => {
+                type_oid == pg_sys::TEXTOID.to_u32() || type_oid == pg_sys::VARCHAROID.to_u32()
+            }
+            SortKeyType::Numeric => false,
+        };
+        if exact {
+            eligible.push((predicate.clone(), ColumnRef::new(column.column_id, column.name.clone()), sort_key_type));
+        }
+    }
+    if eligible.is_empty() {
+        return Ok(Vec::new());
+    }
+    let predicates: Vec<SegmentPrunePredicate> = eligible.iter().map(|(predicate, _, _)| predicate.clone()).collect();
+    let bounds = encode_prune_predicate_bounds(catalog, &predicates)?;
+    let mut ranges: Vec<FooterRange> = Vec::new();
+    for (predicate, column, sort_key_type) in eligible {
+        if ranges.iter().any(|range| range.column.column_id == column.column_id) {
+            continue;
+        }
+        let Some((lower, upper)) = bounds.get(&predicate.column_id).cloned() else {
+            continue;
+        };
+        if lower.is_some() || upper.is_some() {
+            ranges.push(FooterRange { column, sort_key_type, lower, upper });
+        }
+    }
+    Ok(ranges)
+}
+
+/// Inputs of [`relax_overlapping_prune`] that come from the scan.
+struct RelaxRequest<'a> {
+    table_oid: pg_sys::Oid,
+    manifest_generation: u64,
+    table_prefix: &'a str,
+    catalog: &'a koldstore_migrate::ExistingTableCatalog,
+    scope_column_id: Option<ColumnId>,
+    segment_order_column_id: Option<ColumnId>,
+    collect_profile: bool,
+}
+
+/// Most segments the overlapping-keys check runs on (it compares segments pairwise).
+const MAX_RELAX_SEGMENTS: usize = 2048;
+
+/// Prunes by every statistics column while some key is stored in two active segments.
+///
+/// Normally only columns whose values never change (key, scope, segment order) prune then: skipping
+/// a segment by a changing column could hide the newest version of a key and let an older version,
+/// in a segment that is read, take its place. That can only happen when a read segment holds an
+/// older version of a key the skipped segment holds. So: look the segments up again with every
+/// statistics column (`candidates`, a subset of what `safe` reads, or with fewer row groups), then
+/// read in full again every segment that this narrowed and that may share keys (by its key bounds)
+/// with a segment that is read and may be older (its lowest `seq` is below the skipped one's
+/// highest), until no more change. Old segments from successive flushes have disjoint keys and stay
+/// skipped; the segments of re-flushed keys are usually the ones read again.
+///
+/// Returns `safe` unchanged when no statistics predicate adds anything, a segment has no key bounds,
+/// or there are too many segments.
+fn relax_overlapping_prune(
+    request: &RelaxRequest<'_>,
+    all_predicates: Vec<SegmentPrunePredicate>,
+    safe: Vec<SegmentStatsHint>,
+) -> Result<Vec<SegmentStatsHint>, String> {
+    let RelaxRequest { table_oid, manifest_generation, table_prefix, catalog, scope_column_id, segment_order_column_id, collect_profile } =
+        *request;
+    if safe.len() < 2 || safe.len() > MAX_RELAX_SEGMENTS {
+        return Ok(safe);
+    }
+    let stats_ids = stats_column_ids(table_oid, manifest_generation);
+    let mut extra = false;
+    let relaxed_predicates = retain_pre_merge_cold_prune_predicates(all_predicates, |column_id| {
+        let column = catalog.column_by_attnum(column_id)?;
+        let mut policy = cold_prune_column_policy(column, scope_column_id, segment_order_column_id);
+        let base = policy.allows_predicate();
+        let is_stats = catalog.indexed_columns.iter().any(|indexed| indexed.column_id.get() == column_id)
+            || stats_ids.contains(&column_id);
+        if is_stats {
+            policy.is_order_column = true;
+        }
+        extra |= !base && policy.allows_predicate();
+        Some(policy)
+    });
+    if !extra {
+        return Ok(safe);
+    }
+    let relaxed = resolve_segment_index_candidates(
+        table_oid,
+        manifest_generation,
+        catalog,
+        segment_order_column_id,
+        scope_column_id,
+        &relaxed_predicates,
+        collect_profile,
+    )?;
+    let Some(candidates) = relaxed.candidates else {
+        return Ok(safe);
+    };
+    let narrowed: HashMap<&str, &SegmentStatsHint> =
+        candidates.iter().map(|hint| (hint.object_path.as_str(), hint)).collect();
+    let Some(boxes) = active_segment_key_boxes(table_oid, manifest_generation, catalog)? else {
+        return Ok(safe);
+    };
+    let mut ranges = Vec::with_capacity(safe.len());
+    for hint in &safe {
+        let Some(range) = boxes
+            .iter()
+            .find(|(path, _)| koldstore_storage::join_object_key(table_prefix, path) == hint.object_path)
+            .map(|(_, range)| range)
+        else {
+            return Ok(safe);
+        };
+        ranges.push(range);
+    }
+
+    // What each safe segment becomes under the narrower lookup: `None` = skipped entirely.
+    let mut proposed: Vec<Option<Option<Vec<usize>>>> = safe
+        .iter()
+        .map(|hint| {
+            let narrow = narrowed.get(hint.object_path.as_str())?;
+            Some(intersect_row_groups(hint.selected_row_groups.clone(), narrow.selected_row_groups.clone()))
+        })
+        .collect();
+    let mut changed_by_relax: Vec<bool> = safe
+        .iter()
+        .zip(&proposed)
+        .map(|(hint, proposal)| match proposal {
+            None => true,
+            Some(groups) => groups != &hint.selected_row_groups,
+        })
+        .collect();
+    loop {
+        let mut restored = false;
+        for index in 0..safe.len() {
+            if !changed_by_relax[index] {
+                continue;
+            }
+            let shadows_a_read_segment = (0..safe.len()).any(|other| {
+                other != index
+                    && proposed[other].is_some()
+                    && safe[other].min_seq < safe[index].max_seq
+                    && ranges[other].may_share_keys(ranges[index])
+            });
+            if shadows_a_read_segment {
+                proposed[index] = Some(safe[index].selected_row_groups.clone());
+                changed_by_relax[index] = false;
+                restored = true;
+            }
+        }
+        if !restored {
+            break;
+        }
+    }
+    Ok(safe
+        .into_iter()
+        .zip(proposed)
+        .filter_map(|(mut hint, proposal)| {
+            hint.selected_row_groups = proposal?;
+            Some(hint)
+        })
+        .collect())
+}
+
+/// Row groups both selections keep; `None` (no narrowing) yields to the other.
+fn intersect_row_groups(left: Option<Vec<usize>>, right: Option<Vec<usize>>) -> Option<Vec<usize>> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.into_iter().filter(|group| right.contains(group)).collect()),
+        (Some(groups), None) | (None, Some(groups)) => Some(groups),
+        (None, None) => None,
+    }
+}
+
+/// Each active table-wide segment's relative path and primary-key bounds, or `None` when the key
+/// has no bounds encoding, the table is scoped, or a segment lacks bounds. Cached per manifest
+/// generation.
+fn active_segment_key_boxes(
+    table_oid: pg_sys::Oid,
+    manifest_generation: u64,
+    catalog: &koldstore_migrate::ExistingTableCatalog,
+) -> Result<Option<std::rc::Rc<Vec<(String, koldstore_flush::compaction::SegmentRange)>>>, String> {
+    use pgrx::datum::DatumWithOid;
+
+    let cache_key = (table_oid.to_u32(), manifest_generation);
+    if let Some(cached) = KEY_BOXES_CACHE.with(|cache| cache.borrow().get(&cache_key).cloned()) {
+        return Ok(cached);
+    }
+    let key_columns = &catalog.primary_key.columns;
+    let encodable = !key_columns.is_empty()
+        && key_columns.iter().all(|key| {
+            catalog.column_by_id(key.column_id).is_some_and(|column| {
+                koldstore_sortkey::SortKeyType::from_type_oid_for_bounds(column.pg_type.type_oid()).is_some()
+            })
+        });
+    let computed = if encodable {
+        let statement =
+            koldstore_catalog::queries::plan_active_segment_key_boxes().map_err(|error| error.to_string())?;
+        let args = [
+            DatumWithOid::from(table_oid),
+            DatumWithOid::from(key_columns.iter().map(|key| key.column_id.get()).collect::<Vec<i16>>()),
+            DatumWithOid::from(i32::from(koldstore_sortkey::CODEC_VERSION)),
+            DatumWithOid::from(None::<pgrx::JsonB>),
+        ];
+        type Boxed =
+            (Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>, i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>);
+        let rows: Vec<Boxed> = crate::catalog::owner::with_extension_owner(|| {
+            crate::spi::execute_prepared(&statement, &args, |tuples| {
+                let to_vec = |array: Option<pgrx::Array<&[u8]>>| -> Vec<Option<Vec<u8>>> {
+                    array
+                        .map(|array| array.iter().map(|value| value.map(<[u8]>::to_vec)).collect())
+                        .unwrap_or_default()
+                };
+                let mut out = Vec::new();
+                for tuple in tuples {
+                    out.push((
+                        to_vec(tuple.get::<pgrx::Array<&[u8]>>(1)?),
+                        to_vec(tuple.get::<pgrx::Array<&[u8]>>(2)?),
+                        tuple.get::<i64>(3)?.unwrap_or(0),
+                        tuple.get::<Vec<u8>>(4)?,
+                        tuple.get::<Vec<u8>>(5)?,
+                        tuple.get::<String>(6)?,
+                    ));
+                }
+                Ok(out)
+            })
+            .map_err(|error| error.to_string())
+        })??;
+        let mut boxes = Vec::with_capacity(rows.len());
+        let mut complete = !rows.iter().any(|(_, _, scoped, _, _, _)| *scoped != 0);
+        for (mins, maxs, _, key_min, key_max, path) in rows {
+            let (Some(path), true, true) = (path, mins.len() == key_columns.len(), maxs.len() == key_columns.len())
+            else {
+                complete = false;
+                break;
+            };
+            let bounds: Option<Vec<(Vec<u8>, Vec<u8>)>> =
+                mins.into_iter().zip(maxs).map(|(min, max)| min.zip(max)).collect();
+            let Some(bounds) = bounds else {
+                complete = false;
+                break;
+            };
+            let tuple = if key_columns.len() > 1 { key_min.zip(key_max) } else { None };
+            boxes.push((path, koldstore_flush::compaction::SegmentRange { row_count: 0, bounds, tuple }));
+        }
+        complete.then(|| std::rc::Rc::new(boxes))
+    } else {
+        None
+    };
+    KEY_BOXES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(cache_key, computed.clone());
+    });
+    Ok(computed)
 }
 
 /// A value list longer than this is pruned by its `[min, max]` range instead of one catalog lookup
@@ -1890,6 +2230,7 @@ pub(crate) fn read_clean_rows_of_segments(
             primary_key_columns: &primary_key_columns,
             current_schema_version,
             pk_probe: None,
+            footer_ranges: &[],
             profile_mode: ProfileCollectionMode::Disabled,
         },
         |row, _| Ok(row),
@@ -1910,6 +2251,7 @@ fn read_cold_segments_with<T>(
         primary_key_columns,
         current_schema_version,
         pk_probe,
+        footer_ranges,
         profile_mode,
     } = request;
     // One ObjectStore client for all segments (filesystem or S3). Parquet reads
@@ -1992,6 +2334,17 @@ fn read_cold_segments_with<T>(
             });
         if let Some(row_groups) = &hint.selected_row_groups {
             options = options.with_row_groups(row_groups.iter().copied());
+        }
+        for range in footer_ranges {
+            // A column added after the segment was written is NULL there: no statistics to use.
+            if let Some(physical) = physical_name_for_segment(&range.column, hint, current_schema_version)? {
+                options = options.with_column_range(koldstore_parquet::ColumnRange {
+                    column: physical,
+                    sort_key_type: range.sort_key_type,
+                    lower: range.lower.clone(),
+                    upper: range.upper.clone(),
+                });
+            }
         }
         if let Some((pk_column, values)) = pk_probe {
             let physical_pk = physical_name_for_segment(pk_column, hint, current_schema_version)?

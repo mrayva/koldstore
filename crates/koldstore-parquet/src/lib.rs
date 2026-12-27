@@ -22,7 +22,7 @@ pub use batch_builder::{
 };
 pub use export_read::read_export_file_rows;
 pub use footer::{
-    extract_packed_segment_metadata, ColumnStats, FooterSummary, PackedColumnIndex,
+    extract_packed_segment_metadata, prune_row_groups_by_column_ranges, ColumnStats, FooterSummary, PackedColumnIndex,
     PackedSegmentMetadata, RowGroupStats, SegmentFooterMetadata,
 };
 pub use footer_cache as parquet_footer_cache;
@@ -39,7 +39,7 @@ pub use reader::{
     clean_cold_row_to_common, read_clean_cold_rows_from_object_store,
     read_clean_cold_rows_from_object_store_async, read_clean_cold_rows_from_object_store_with_size,
     read_clean_cold_rows_from_object_store_with_stats, read_clean_cold_rows_with_options,
-    BloomPruneMode, CleanColdRow, PageIndexPruneMode, ParquetProfileMode, ParquetReadOptions,
+    BloomPruneMode, CleanColdRow, ColumnRange, PageIndexPruneMode, ParquetProfileMode, ParquetReadOptions,
     ParquetReadProfile, ParquetReadRequest,
 };
 pub use schema::{build_clean_arrow_schema, ColdMetadataColumn, PgColumn};

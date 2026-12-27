@@ -286,11 +286,15 @@ async fn pruning_column_prunes_key_disjoint_segments() -> Result<()> {
         force_flush(&db, &relation).await?;
         anyhow::ensure!(count(late.clone()).await? == 1200, "late rows after overlapping re-flush");
         anyhow::ensure!(count(early.clone()).await? == 1199, "early rows after overlapping re-flush");
+        // Keys 5 and 2005 are now in two segments. The first wave's segment still prunes: the only
+        // segment sharing its keys that is read (the re-flush) is newer, so no older version of a
+        // row can take the place of one it hides (since 2026-12-26; before, overlapping keys
+        // switched pruning by a changing column off entirely).
         let plan = common::explain_analyze(&db.client, &late).await?;
         let pruned = explain_counter(&plan, "Segments Pruned by Catalog Index")?;
         anyhow::ensure!(
-            pruned == 0,
-            "overlapping key ranges must not prune by a mutable column, pruned={pruned}:\n{plan}"
+            pruned >= 1,
+            "with overlapping keys the first wave should still prune, pruned={pruned}:\n{plan}"
         );
     }
     Ok(())

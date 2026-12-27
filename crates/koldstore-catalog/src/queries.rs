@@ -1102,7 +1102,8 @@ ORDER BY cs.min_seq, cs.max_seq, cs.segment_id
 /// `min_value` / `max_value` of each key column, as parallel arrays in key order (`NULL` elements, or
 /// arrays shorter than the key, mean a column has no usable bounds), ordered by the first column's
 /// minimum. Then come the count of active segments of other scopes and the composite-key tuple
-/// bounds `key_min` / `key_max` (NULL when the segment has none).
+/// bounds `key_min` / `key_max` (NULL when the segment has none), then the segment's relative
+/// `path`.
 ///
 /// Parameters are table OID, the key columns' stable IDs (`smallint[]`, in key order), the codec
 /// version and an optional JSON array of scope ids: when given, only segments of those scopes and
@@ -1133,7 +1134,8 @@ SELECT
         AND csi.codec_version = $3::smallint) AS key_min,
     (SELECT csi.key_max FROM koldstore.cold_segment_index csi
       WHERE csi.segment_id = cs.segment_id AND csi.column_id = ($2::smallint[])[1]
-        AND csi.codec_version = $3::smallint) AS key_max
+        AND csi.codec_version = $3::smallint) AS key_max,
+    cs.path
 FROM koldstore.cold_segments cs
 WHERE cs.table_oid = $1::oid AND cs.status = 'active' AND cs.scope_key = ''
   AND ($4::jsonb IS NULL OR cs.scope_id IS NULL

@@ -326,10 +326,14 @@ fn packed_footer_stats_distinguish_all_null_partial_null_and_unknown_groups() {
         &["id".to_string()],
     )
     .unwrap();
+    // Since 2026-12-26 a column outside the statistics list still gets row-group (chunk)
+    // statistics, so the same bounds come out; only page statistics are missing. (Segments written
+    // before then have none, which extraction still reports as unknown.)
     let rank = &unknown.column_indexes[1];
-    assert_eq!(rank.row_group_null_counts, vec![None, None]);
-    assert_eq!(rank.row_group_min_values, vec![None, None]);
-    assert_eq!(rank.min_value, None);
+    assert_eq!(rank.row_group_null_counts, vec![Some(2), Some(1)]);
+    assert_eq!(rank.row_group_min_values[0], None);
+    assert!(rank.row_group_min_values[1].is_some());
+    assert!(rank.min_value.is_some());
 }
 
 #[test]
@@ -352,18 +356,20 @@ fn packed_footer_stats_require_primary_key_bounds_and_omit_unsupported_types() {
         ColumnRef::new(ColumnId::from_attnum(1), "id"),
         ColumnRef::new(ColumnId::from_attnum(2), "body"),
     ];
+    // The key outside the statistics list still has row-group (chunk) statistics since
+    // 2026-12-26, so its bounds come from those.
     let encoded =
         ParquetSegmentWriter::new(WriterOptions::default().with_statistics_columns(["seq"]))
             .encode_record_batch_with_metadata(&batch)
             .unwrap();
-    let error = extract_packed_segment_metadata(
+    let packed = extract_packed_segment_metadata(
         encoded.metadata.as_ref(),
         &columns,
         &indexed,
         &["id".to_string()],
     )
-    .unwrap_err();
-    assert!(error.contains("required `id` statistics"));
+    .unwrap();
+    assert!(packed.column_indexes[0].min_value.is_some());
 
     let encoded =
         ParquetSegmentWriter::new(WriterOptions::default().with_statistics_columns(["id", "seq"]))

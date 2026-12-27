@@ -318,6 +318,50 @@ fn extract_column_index(
     })
 }
 
+/// The row groups of `selected` that footer statistics cannot rule out for every range: a row group
+/// is skipped when its column's min/max lies wholly outside a range. A column without statistics,
+/// with inexact ones, or of a type whose statistics do not map to Sort Key bytes keeps the row group.
+/// A text range is only applied as an equality (byte order is not collation order).
+#[must_use]
+pub fn prune_row_groups_by_column_ranges(
+    metadata: &ParquetMetaData,
+    selected: &[usize],
+    ranges: &[crate::reader::ColumnRange],
+) -> Vec<usize> {
+    let columns: Vec<(Option<usize>, &crate::reader::ColumnRange)> = ranges
+        .iter()
+        .filter(|range| {
+            range.sort_key_type != SortKeyType::Text
+                || (range.lower.is_some() && range.lower == range.upper)
+        })
+        .map(|range| (parquet_column_index(metadata, &range.column), range))
+        .collect();
+    selected
+        .iter()
+        .copied()
+        .filter(|&row_group| {
+            columns.iter().all(|(column_index, range)| {
+                let Some(column_index) = column_index else {
+                    return true;
+                };
+                let Some(statistics) = metadata
+                    .row_groups()
+                    .get(row_group)
+                    .and_then(|group| group.columns().get(*column_index))
+                    .and_then(|chunk| chunk.statistics())
+                else {
+                    return true;
+                };
+                let Ok(Some((min, max))) = exact_sort_key_bounds(range.sort_key_type, statistics) else {
+                    return true;
+                };
+                range.lower.as_ref().is_none_or(|lower| max >= *lower)
+                    && range.upper.as_ref().is_none_or(|upper| min <= *upper)
+            })
+        })
+        .collect()
+}
+
 fn parquet_column_index(metadata: &ParquetMetaData, column_name: &str) -> Option<usize> {
     metadata
         .file_metadata()

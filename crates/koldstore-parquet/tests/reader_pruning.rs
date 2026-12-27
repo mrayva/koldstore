@@ -617,3 +617,87 @@ fn smallint_pk_point_lookup_finds_rows_via_stats_and_bloom() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].pk_json["id"], json!(4));
 }
+
+#[test]
+fn footer_column_ranges_prune_row_groups_of_columns_without_segment_statistics() {
+    use std::sync::Arc;
+
+    use arrow_array::{BooleanArray, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array};
+    use arrow_schema::{DataType, Field, Schema};
+    use koldstore_parquet::{
+        prune_row_groups_by_column_ranges, read_clean_cold_rows_with_options, ColumnRange, ParquetSegmentWriter,
+        PgColumn, PgType, WriterOptions,
+    };
+    use koldstore_sortkey::{encode_sort_key, SortKeyType, SortKeyValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("footer-ranges.parquet");
+    // Three row groups of 2 rows: grp 10/11, 20/21, 30/31; code a/a, b/b, c/c. Only id and seq
+    // are segment-statistics columns; grp and code get footer (chunk) statistics only.
+    let ids = vec![1_i64, 2, 3, 4, 5, 6];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("grp", DataType::Int32, false),
+        Field::new("code", DataType::Utf8, false),
+        Field::new("seq", DataType::Int64, false),
+        Field::new("op", DataType::Int16, false),
+        Field::new("deleted", DataType::Boolean, false),
+        Field::new("schema_version", DataType::UInt32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int32Array::from(vec![10, 11, 20, 21, 30, 31])),
+            Arc::new(StringArray::from(vec!["a", "a", "b", "b", "c", "c"])),
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int16Array::from(vec![1_i16; ids.len()])),
+            Arc::new(BooleanArray::from(vec![false; ids.len()])),
+            Arc::new(UInt32Array::from(vec![1_u32; ids.len()])),
+        ],
+    )
+    .unwrap();
+    let writer = ParquetSegmentWriter::new(
+        WriterOptions { row_group_size: 2, ..WriterOptions::default() }.with_statistics_columns(["id", "seq"]),
+    );
+    let metadata = writer
+        .write_record_batches(std::fs::File::create(&path).unwrap(), schema, vec![batch])
+        .unwrap();
+    assert_eq!(metadata.num_row_groups(), 3);
+    let int4 = |value: i32| Some(encode_sort_key(&SortKeyValue::Int4(value)).unwrap());
+    let text = |value: &str| Some(encode_sort_key(&SortKeyValue::Text(value.to_string())).unwrap());
+    let all = [0, 1, 2];
+    let range = |column: &str, sort_key_type, lower, upper| ColumnRange {
+        column: column.to_string(),
+        sort_key_type,
+        lower,
+        upper,
+    };
+
+    // grp BETWEEN 15 AND 25: only the middle row group.
+    let grp = range("grp", SortKeyType::Int4, int4(15), int4(25));
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, std::slice::from_ref(&grp)), vec![1]);
+    // grp >= 31 and grp < 0: the last row group, then none.
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("grp", SortKeyType::Int4, int4(31), None)]), vec![2]);
+    assert!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("grp", SortKeyType::Int4, None, int4(-1))]).is_empty());
+    // Only the row groups passed in are considered.
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &[0, 2], std::slice::from_ref(&grp)), Vec::<usize>::new());
+    // code = 'b': the middle row group; a text range is not applied (byte order is not collation order).
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("code", SortKeyType::Text, text("b"), text("b"))]), vec![1]);
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("code", SortKeyType::Text, text("b"), text("bz"))]), all.to_vec());
+    // An unknown column, or a type whose statistics do not map, keeps every row group.
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("missing", SortKeyType::Int4, int4(15), int4(25))]), all.to_vec());
+    assert_eq!(prune_row_groups_by_column_ranges(&metadata, &all, &[range("grp", SortKeyType::Int8, Some(encode_sort_key(&SortKeyValue::Int8(15)).unwrap()), None)]), all.to_vec());
+
+    // The local reader applies them too.
+    let rows = read_clean_cold_rows_with_options(
+        &path,
+        &[PgColumn::new("id", PgType::Int8, false)],
+        &["id".to_string()],
+        &ParquetReadOptions::new().with_columns(["id"]).with_column_range(grp),
+    )
+    .unwrap();
+    let mut read: Vec<i64> = rows.iter().map(|row| row.pk_json["id"].as_i64().unwrap()).collect();
+    read.sort_unstable();
+    assert_eq!(read, vec![3, 4]);
+}
