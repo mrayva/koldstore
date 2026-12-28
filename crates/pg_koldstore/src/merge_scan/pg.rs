@@ -1271,6 +1271,14 @@ unsafe extern "C-unwind" fn begin_custom_scan(
     }
     split_volatile_quals(node);
     tablesample::reset_execution_seed((*(*node).ss.ps.plan).qual);
+    // Plain `EXPLAIN` may have no values for the statement's parameters.
+    if eflags & (pg_sys::EXEC_FLAG_EXPLAIN_ONLY as c_int) == 0 {
+        tablesample::rows_prepare(
+            &raw mut (*node).ss.ps,
+            (*(*node).ss.ps.plan).qual,
+            (*(*node).ss.ss_currentRelation).rd_id,
+        );
+    }
     let sample = tablesample::system_sample((*(*node).ss.ps.plan).qual);
     let provider = KoldMergeScanState::from_custom(node);
     (*provider).system_salt = sample.as_ref().map_or(0, |sample| sample.salt);

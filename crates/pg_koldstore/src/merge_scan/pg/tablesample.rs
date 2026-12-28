@@ -23,11 +23,14 @@
 //! sampled row by row as above.
 //!
 //! `SYSTEM_ROWS (n)` (`tsm_system_rows`) becomes a sub-query ordered by `random()` with `LIMIT n`
-//! (see `write_sources::wrap_rows_sample`). When n is a constant, its scan first reads a `SYSTEM`
-//! sample sized for about 2n rows (`koldstore.tablesample_keep_rows`); only when that returns
-//! fewer than n rows does the scan run again over every row, leaving out those it returned
-//! already (see [`rows_needs_second_pass`]), so the sub-query still gets n rows whenever the table
-//! has them.
+//! (see `write_sources::wrap_rows_sample`). Its scan first reads a `SYSTEM` sample sized for about
+//! 2n rows, and enough cold row groups to rarely fall short (`koldstore.tablesample_keep_rows`); only when that returns fewer than n rows does the
+//! scan run again over every row, leaving out those it returned already (see
+//! [`rows_needs_second_pass`]), so the sub-query still gets n rows whenever the table has them.
+//! A constant n sizes the sample when the query is planned; any other n (a parameter of a prepared
+//! statement, a stable function) when the scan starts (see [`rows_prepare`]). An n taken from an
+//! outer query row or a sub-select is not known then, and the scan reads every row. A partitioned
+//! or inheritance parent samples each of its tables this way.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -44,7 +47,7 @@ const ROWS_LIMIT_FUNCTION: &str = "tablesample_rows_limit";
 const ROWS_KEEP_FUNCTION: &str = "tablesample_keep_rows";
 const ROWS_KEEP_ARGUMENTS: [pg_sys::Oid; 4] = [pg_sys::INT8OID, pg_sys::FLOAT4OID, pg_sys::INT8OID, pg_sys::INT8OID];
 /// Rows a `SYSTEM_ROWS (n)` scan's first pass aims for: twice n, and at least this many more.
-const ROWS_SAMPLE_SLACK: f64 = 1000.0;
+const ROWS_SAMPLE_SLACK: f64 = 100.0;
 
 thread_local! {
     /// The seed of the current execution of each sampled scan without `REPEATABLE`, by the
@@ -69,6 +72,10 @@ struct RowsPass {
     hashes: HashSet<i64>,
     /// The first pass sampled every row (100 per cent): a second pass could add nothing.
     complete: bool,
+    /// For an n that is not a constant, as the scan evaluated it when it started (0: not known),
+    /// and the first pass's percentage (see [`rows_prepare`]).
+    rows: i64,
+    percent: Option<f32>,
 }
 
 /// Whether `rte` samples with a method this module supports.
@@ -87,39 +94,50 @@ pub(super) unsafe fn is_rows_sample(clause: *mut pg_sys::TableSampleClause) -> b
     is_system_rows(clause) && !(*clause).repeatable.is_null()
 }
 
-/// For the table inside a `SYSTEM_ROWS (n)` sub-query: a copy of `clause` marked to be sampled by
-/// the merge scan in two passes (see the module documentation), or `None` when n is not a
-/// constant, the table has a key column without a hash function, or the support function is
-/// missing; the table is then read whole.
+/// For the table or parent inside a `SYSTEM_ROWS (n)` sub-query: a copy of `clause` marked to be
+/// sampled by the merge scan in two passes (see the module documentation), or `None` when n is a
+/// negative constant, a managed table (of a parent: any of its tables) has a key column without
+/// a hash function, or the support function is missing; the table is then read whole.
+///
+/// The mark is `REPEATABLE (random())`: a table PostgreSQL samples itself (one without cold data,
+/// or a parent's table that is not managed) then samples its n rows with a fresh seed on every
+/// run, as `SYSTEM_ROWS` does.
 pub(super) unsafe fn rows_sample_clause(
     clause: *mut pg_sys::TableSampleClause,
     relation: pg_sys::Oid,
+    parent: bool,
 ) -> Option<*mut pg_sys::TableSampleClause> {
     if !is_system_rows(clause) || !(*clause).repeatable.is_null() {
         return None;
     }
-    let rows = rows_constant(clause)?;
-    if rows < 0 || function_oid(ROWS_KEEP_FUNCTION, &ROWS_KEEP_ARGUMENTS).is_err() {
+    if rows_constant(clause).is_some_and(|rows| rows < 0)
+        || function_oid(ROWS_KEEP_FUNCTION, &ROWS_KEEP_ARGUMENTS).is_err()
+    {
         return None;
     }
-    let snapshot = super::with_hook_disabled(|| {
-        crate::catalog::cache::managed_table_snapshot(relation).ok().flatten()
-    })?;
-    let key_attnums = super::sample_key_attnums(Some(&snapshot));
-    if key_attnums.is_empty() || key_attnums.iter().any(|&attnum| hash_proc(relation, attnum).is_none()) {
-        return None;
+    let tables = if parent {
+        let inheritors = pg_sys::find_all_inheritors(relation, pg_sys::NoLock as pg_sys::LOCKMODE, std::ptr::null_mut());
+        (0..list_len(inheritors)).map(|index| pg_sys::list_nth_oid(inheritors, index)).collect::<Vec<_>>()
+    } else {
+        vec![relation]
+    };
+    for table in tables {
+        let snapshot = super::with_hook_disabled(|| {
+            crate::catalog::cache::managed_table_snapshot(table).ok().flatten()
+        });
+        let Some(snapshot) = snapshot else {
+            if parent {
+                continue;
+            }
+            return None;
+        };
+        let key_attnums = super::sample_key_attnums(Some(&snapshot));
+        if key_attnums.is_empty() || key_attnums.iter().any(|&attnum| hash_proc(table, attnum).is_none()) {
+            return None;
+        }
     }
     let marked = pg_sys::copyObjectImpl(clause.cast::<c_void>()).cast::<pg_sys::TableSampleClause>();
-    (*marked).repeatable = pg_sys::makeConst(
-        pg_sys::FLOAT8OID,
-        -1,
-        pg_sys::InvalidOid,
-        8,
-        pg_sys::Datum::from(0.0_f64.to_bits()),
-        false,
-        true,
-    )
-    .cast();
+    (*marked).repeatable = random_call();
     Some(marked)
 }
 
@@ -135,9 +153,13 @@ unsafe fn rows_constant(clause: *mut pg_sys::TableSampleClause) -> Option<i64> {
 }
 
 /// The percentage of a `SYSTEM_ROWS (rows)` scan's first pass: enough for about twice `rows` of
-/// the table's estimated hot and cold rows.
+/// the table's estimated hot and cold rows, and enough cold row groups that the sample rarely
+/// holds fewer than `rows` (see [`rows_row_groups`]).
 unsafe fn rows_percent(relation: pg_sys::Oid, rows: i64) -> f32 {
     let cold = super::with_hook_disabled(|| crate::catalog::cache::cached_cold_row_count_hint(relation))
+        .unwrap_or(0)
+        .max(0) as f64;
+    let row_groups = super::with_hook_disabled(|| crate::catalog::cache::cached_cold_row_group_count(relation))
         .unwrap_or(0)
         .max(0) as f64;
     // Windows bindgen may already type this as i32; keep the cast for Linux/macOS.
@@ -151,12 +173,30 @@ unsafe fn rows_percent(relation: pg_sys::Oid, rows: i64) -> f32 {
         pg_sys::ReleaseSysCache(class);
         tuples
     };
+    rows_sample_percent(rows, hot, cold, row_groups)
+}
+
+/// [`rows_percent`] for `hot` and `cold` rows in `row_groups` cold row groups.
+fn rows_sample_percent(rows: i64, hot: f64, cold: f64, row_groups: f64) -> f32 {
     let total = cold + hot;
     if total <= 0.0 {
         return 100.0;
     }
-    let percent = 100.0 * (2.0 * rows as f64 + ROWS_SAMPLE_SLACK) / total;
+    let mut percent = 100.0 * (2.0 * rows as f64 + ROWS_SAMPLE_SLACK) / total;
+    if row_groups >= 1.0 && cold > 0.0 {
+        percent = percent.max(100.0 * rows_row_groups(rows, cold / row_groups) / row_groups);
+    }
     percent.clamp(0.0, 100.0) as f32
+}
+
+/// The cold row groups a `SYSTEM_ROWS (rows)` first pass aims for, with `per_group` rows in each
+/// on average. Each row group is sampled on its own, so the count drawn is about Poisson: m
+/// groups are needed, and m + 3 sqrt(m) + 2 make drawing fewer rare (below 1 per cent; for
+/// m = 1, 6 groups miss all with e^-6). Aiming for twice n rows alone would be one group when a
+/// group holds more than 2n rows, which a first pass misses about one time in three.
+fn rows_row_groups(rows: i64, per_group: f64) -> f64 {
+    let needed = (rows.max(1) as f64 / per_group.max(1.0)).ceil();
+    needed + 3.0 * needed.sqrt() + 2.0
 }
 
 /// The extended hash function of `relation`'s column `attnum`'s type, if it has one.
@@ -218,16 +258,14 @@ pub(super) unsafe fn sample_clause(
     let hash = key_hash_chain((*rte).relid, scanrelid as i32, key_attnums, hash)?;
     if rows_sample {
         let keep_rows = function_oid(ROWS_KEEP_FUNCTION, &ROWS_KEEP_ARGUMENTS)?;
-        let rows = rows_constant(clause)
-            .ok_or_else(|| "a SYSTEM_ROWS row count that is not a constant".to_string())?;
-        let percent = float4_const(rows_percent((*rte).relid, rows));
+        // Any other n is evaluated, and the percentage computed, when the scan starts: the
+        // percentage is then NULL (see `rows_prepare`).
+        let (percent, rows) = match rows_constant(clause) {
+            Some(rows) => (float4_const(rows_percent((*rte).relid, rows)), int8_const(rows)),
+            None => (float4_null(), rows_limit(clause)?),
+        };
         let salt = int8_const(random_i64());
-        return Ok(function_call(
-            keep_rows,
-            pg_sys::BOOLOID,
-            &[hash, percent, salt, int8_const(rows)],
-            pg_sys::InvalidOid,
-        ));
+        return Ok(function_call(keep_rows, pg_sys::BOOLOID, &[hash, percent, salt, rows], pg_sys::InvalidOid));
     }
     let percent = pg_sys::copyObjectImpl(list_nth_ptr((*clause).args, 0)).cast::<pg_sys::Expr>();
     if (*clause).tsmhandler.to_u32() == pg_sys::F_SYSTEM {
@@ -318,17 +356,29 @@ pub(super) unsafe fn system_sample(qual: *mut pg_sys::List) -> Option<SystemSamp
         {
             (arguments, None)
         } else if let Some(arguments) = keep_rows.and_then(|function| function_arguments(node, function, 4)) {
-            let rows = int8_constant(arguments[3])?;
-            (arguments, Some(rows))
+            (arguments, Some(0))
         } else {
             continue;
         };
         let salt = int8_constant(arguments[2])?;
+        // A `SYSTEM_ROWS` n and percentage that are not constants: as `rows_prepare` found them.
+        let (rows, percent) = if rows.is_some() {
+            match int8_constant(arguments[3]) {
+                Some(rows) => (Some(rows), float4_constant(arguments[1])),
+                None => {
+                    let (rows, percent) = ROWS_PASSES
+                        .with(|passes| passes.borrow().get(&salt).map_or((0, None), |pass| (pass.rows, pass.percent)));
+                    (Some(rows), percent)
+                }
+            }
+        } else {
+            (None, float4_constant(arguments[1]))
+        };
         // A second `SYSTEM_ROWS` pass reads every row group.
         if rows.is_some() && ROWS_PASSES.with(|passes| passes.borrow().get(&salt).is_some_and(|pass| pass.second)) {
             return Some(SystemSample { salt, row_groups: None, rows });
         }
-        let fraction = float4_constant(arguments[1])
+        let fraction = percent
             .filter(|percent| (0.0..=100.0).contains(percent))
             .map(|percent| f64::from(percent) / 100.0);
         let seed = chain_seed(arguments[0], seed_function);
@@ -412,11 +462,74 @@ pub(super) fn set_presampled(salt: i64, presampled: bool) {
     });
 }
 
-/// Starts the first pass of the `SYSTEM_ROWS` scan with `salt` (when it begins or is rescanned).
+/// Starts the first pass of the `SYSTEM_ROWS` scan with `salt` (when it begins or is rescanned),
+/// keeping the n and percentage [`rows_prepare`] found.
 pub(super) fn rows_reset(salt: i64) {
     ROWS_PASSES.with(|passes| {
-        passes.borrow_mut().insert(salt, RowsPass::default());
+        let mut passes = passes.borrow_mut();
+        let pass = passes.entry(salt).or_default();
+        *pass = RowsPass { rows: pass.rows, percent: pass.percent, ..RowsPass::default() };
     });
+}
+
+/// When the scan `state` of `relation` starts: for a `SYSTEM_ROWS` clause in `qual` whose n is
+/// not a constant, evaluates n (with the statement's parameters) and records it with the first
+/// pass's percentage for [`system_sample`] and [`tablesample_keep_rows`]. An n that depends on an
+/// outer query row or a sub-select (an executor parameter, not set yet) is left unknown, and the
+/// first pass then reads every row (100 per cent).
+pub(super) unsafe fn rows_prepare(state: *mut pg_sys::PlanState, qual: *mut pg_sys::List, relation: pg_sys::Oid) {
+    let Ok(keep_rows) = function_oid(ROWS_KEEP_FUNCTION, &ROWS_KEEP_ARGUMENTS) else {
+        return;
+    };
+    for index in 0..list_len(qual) {
+        let node = list_nth_ptr(qual, index).cast::<pg_sys::Node>();
+        let Some(arguments) = function_arguments(node, keep_rows, 4) else {
+            continue;
+        };
+        let Some(salt) = int8_constant(arguments[2]) else {
+            return;
+        };
+        if int8_constant(arguments[3]).is_some() {
+            return;
+        }
+        let (rows, percent) = if exec_param_walker(arguments[3], std::ptr::null_mut()) {
+            (0, 100.0)
+        } else {
+            let rows = evaluate_int8(state, arguments[3]);
+            (rows, rows_percent(relation, rows))
+        };
+        ROWS_PASSES.with(|passes| {
+            passes.borrow_mut().insert(salt, RowsPass { rows, percent: Some(percent), ..RowsPass::default() });
+        });
+        return;
+    }
+}
+
+/// Whether `node` uses an executor parameter (`PARAM_EXEC`).
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn exec_param_walker(node: *mut pg_sys::Node, context: *mut c_void) -> bool {
+    if node.is_null() {
+        return false;
+    }
+    if (*node).type_ == pg_sys::NodeTag::T_Param
+        && (*node.cast::<pg_sys::Param>()).paramkind == pg_sys::ParamKind::PARAM_EXEC
+    {
+        return true;
+    }
+    pg_sys::expression_tree_walker_impl(node, Some(exec_param_walker), context)
+}
+
+/// Evaluates `expression` (a `bigint`, never NULL: `koldstore.tablesample_rows_limit(n)` refuses
+/// NULL) in the expression context of `state`.
+unsafe fn evaluate_int8(state: *mut pg_sys::PlanState, expression: *mut pg_sys::Node) -> i64 {
+    let context = (*state).ps_ExprContext;
+    let old = pg_sys::MemoryContextSwitchTo((*context).ecxt_per_query_memory);
+    let expression_state = pg_sys::ExecInitExpr(expression.cast(), state);
+    pg_sys::MemoryContextSwitchTo((*context).ecxt_per_tuple_memory);
+    let mut is_null = false;
+    let value = (*expression_state).evalfunc.expect("initialized expression")(expression_state, context, &mut is_null);
+    pg_sys::MemoryContextSwitchTo(old);
+    if is_null { 0 } else { value.value() as i64 }
 }
 
 /// At the end of a `SYSTEM_ROWS (rows)` scan's first pass: whether it let fewer than `rows` rows
@@ -533,6 +646,10 @@ unsafe fn float4_const(value: f32) -> *mut pg_sys::Expr {
     .cast()
 }
 
+unsafe fn float4_null() -> *mut pg_sys::Expr {
+    pg_sys::makeConst(pg_sys::FLOAT4OID, -1, pg_sys::InvalidOid, 4, pg_sys::Datum::from(0), true, true).cast()
+}
+
 unsafe fn int8_const(value: i64) -> *mut pg_sys::Expr {
     pg_sys::makeConst(
         pg_sys::INT8OID,
@@ -599,6 +716,10 @@ fn tablesample_keep_rows(key_hash: Option<i64>, percent: Option<f32>, salt: i64,
     if second {
         return ROWS_PASSES.with(|passes| passes.borrow().get(&salt).is_none_or(|pass| !pass.hashes.contains(&key)));
     }
+    // A NULL percentage: the one `rows_prepare` computed when the scan started.
+    let percent = percent.or_else(|| {
+        ROWS_PASSES.with(|passes| passes.borrow().get(&salt).and_then(|pass| pass.percent)).or(Some(100.0))
+    });
     let keep = tablesample_keep_system(key_hash, percent, salt);
     ROWS_PASSES.with(|passes| {
         let mut passes = passes.borrow_mut();
@@ -672,7 +793,24 @@ fn sample_position(hash: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::sample_position;
+    use super::{rows_sample_percent, sample_position};
+
+    #[test]
+    fn rows_sample_aims_for_enough_row_groups() {
+        // 10 rows of 1000 row groups of 1024: 1 group needed, 6 aimed for.
+        let percent = rows_sample_percent(10, 0.0, 1_024_000.0, 1_000.0);
+        assert!((percent - 0.6).abs() < 1e-4, "{percent}");
+        // 2000 rows of 1000 groups of 1000: 2 needed, about 8.24 aimed for (more than 2n rows).
+        let percent = rows_sample_percent(2_000, 0.0, 1_000_000.0, 1_000.0);
+        assert!((percent - 0.8243).abs() < 1e-3, "{percent}");
+        // 5000 rows of groups of 250: 20 needed, 35.4 aimed for, fewer than 2n rows + slack.
+        let percent = rows_sample_percent(5_000, 0.0, 250_000.0, 1_000.0);
+        assert!((percent - 4.04).abs() < 1e-3, "{percent}");
+        // Hot rows only: twice n plus the slack.
+        assert!((rows_sample_percent(10, 1_200.0, 0.0, 0.0) - 10.0).abs() < 1e-4);
+        assert_eq!(rows_sample_percent(10, 0.0, 0.0, 0.0), 100.0);
+        assert_eq!(rows_sample_percent(10, 0.0, 100.0, 10.0), 100.0);
+    }
 
     #[test]
     fn sample_positions_spread_evenly_over_consecutive_hashes() {

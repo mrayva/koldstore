@@ -464,6 +464,26 @@ WHERE table_oid = $1::oid
     )
 }
 
+/// Builds the active cold row-group count for one table (shared scope), which with
+/// [`plan_cold_row_count_hint`] gives the average rows per row group.
+///
+/// # Errors
+///
+/// Returns an error when statement metadata is invalid.
+pub fn plan_cold_row_group_count_hint() -> SqlResult<SqlStatement> {
+    SqlStatement::read_with_params(
+        "resolve active cold row-group count hint",
+        r#"
+SELECT coalesce(sum(row_group_count), 0)::bigint AS cold_row_group_count
+FROM koldstore.cold_segments
+WHERE table_oid = $1::oid
+  AND scope_key = ''
+  AND status = 'active'
+"#,
+        [SqlParamType::Oid],
+    )
+}
+
 /// Builds the latest published manifest scan context for merge-scan planning.
 ///
 /// Returns one JSON text row with table prefix, generation, storage base path,

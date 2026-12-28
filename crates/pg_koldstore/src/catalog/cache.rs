@@ -217,6 +217,8 @@ thread_local! {
         std::cell::RefCell::new(OptionalLookupCache::default());
     static COLD_ROW_COUNT_HINT_CACHE: std::cell::RefCell<ColdRowCountHintCache> =
         std::cell::RefCell::new(OptionalLookupCache::default());
+    static COLD_ROW_GROUP_COUNT_CACHE: std::cell::RefCell<ColdRowCountHintCache> =
+        std::cell::RefCell::new(OptionalLookupCache::default());
     static COLD_LIVE_SHARE_CACHE: std::cell::RefCell<ColdLiveShareCache> =
         std::cell::RefCell::new(OptionalLookupCache::default());
     static MIGRATION_CATALOG_CACHE: std::cell::RefCell<
@@ -345,6 +347,9 @@ pub fn invalidate_table(table_oid: pgrx::pg_sys::Oid) {
     COLD_ROW_COUNT_HINT_CACHE.with(|cache| {
         cache.borrow_mut().retain(|table_oid| *table_oid != key);
     });
+    COLD_ROW_GROUP_COUNT_CACHE.with(|cache| {
+        cache.borrow_mut().retain(|table_oid| *table_oid != key);
+    });
     COLD_LIVE_SHARE_CACHE.with(|cache| {
         cache.borrow_mut().retain(|table_oid| *table_oid != key);
     });
@@ -384,6 +389,9 @@ pub fn invalidate_all() {
         cache.borrow_mut().clear();
     });
     COLD_ROW_COUNT_HINT_CACHE.with(|cache| {
+        cache.borrow_mut().clear();
+    });
+    COLD_ROW_GROUP_COUNT_CACHE.with(|cache| {
         cache.borrow_mut().clear();
     });
     COLD_LIVE_SHARE_CACHE.with(|cache| {
@@ -715,6 +723,34 @@ pub fn cached_cold_row_count_hint(table_oid: pgrx::pg_sys::Oid) -> Result<i64, S
     }
     let count = load_cold_row_count_hint(table_oid)?;
     COLD_ROW_COUNT_HINT_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, Some(count));
+    });
+    Ok(count)
+}
+
+/// Active shared-scope cold row groups of a managed table (0 without cold segments), cached and
+/// invalidated like [`cached_cold_row_count_hint`]: `TABLESAMPLE SYSTEM_ROWS` sizes its first
+/// pass by row groups.
+///
+/// # Errors
+///
+/// Returns an error when SPI execution fails.
+#[cfg(feature = "pg")]
+pub fn cached_cold_row_group_count(table_oid: pgrx::pg_sys::Oid) -> Result<i64, String> {
+    let key = table_oid.to_u32();
+    if let Some(cached) = COLD_ROW_GROUP_COUNT_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
+        return Ok(cached.unwrap_or(0));
+    }
+    let count = super::owner::with_extension_owner(|| {
+        let statement = koldstore_catalog::queries::plan_cold_row_group_count_hint()
+            .map_err(|error| error.to_string())?;
+        let count = select_one::<i64>(&statement, &[pgrx::datum::DatumWithOid::from(table_oid)])
+            .map_err(|error| error.to_string())?
+            .unwrap_or(0)
+            .max(0);
+        Ok::<i64, String>(count)
+    })??;
+    COLD_ROW_GROUP_COUNT_CACHE.with(|cache| {
         cache.borrow_mut().insert(key, Some(count));
     });
     Ok(count)

@@ -389,18 +389,19 @@ INSERT 0 7
                            ->  Seq Scan on tss tss_1
 (9 rows)
 
-                                   plan
---------------------------------------------------------------------------
+                                                                                    plan
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Subquery Scan on tsp
    ->  WindowAgg
          Run Condition: (row_number() OVER w1 <= '10'::bigint)
          ->  Sort
                Sort Key: tsp_1.tableoid, (random())
                            ->  Custom Scan (KoldMergeScan) on tsp_1 tsp_2
+                                 Filter: koldstore.tablesample_keep_rows(hashint4extended(id, koldstore.tablesample_seed('N'::bigint)), 'N'::real, 'N'::bigint, 'N'::bigint)
                                      Planned Access: Seq Scan
                                  ->  Seq Scan on tsp_1 tsp_2
-                     ->  Seq Scan on tsp_2 tsp_3
-(9 rows)
+                     ->  Sample Scan on tsp_2 tsp_3
+(10 rows)
 
 psql:<PATH>: ERROR:  sample size must not be negative
 psql:<PATH>: ERROR:  TABLESAMPLE parameter cannot be null
@@ -471,6 +472,115 @@ SET
 RESET
 RESET
 RESET
+SET
+PREPARE
+ param_rows | param_distinct
+------------+----------------
+         10 |             10
+(1 row)
+
+ param_rows | param_distinct
+------------+----------------
+          0 |              0
+(1 row)
+
+psql:<PATH>: ERROR:  sample size must not be negative
+ param_reads_a_sample
+----------------------
+ t
+(1 row)
+
+PREPARE
+ param_short_rows | param_short_distinct | param_short_deleted
+------------------+----------------------+---------------------
+             1500 |                 1500 |                   0
+(1 row)
+
+DEALLOCATE
+DEALLOCATE
+RESET
+SET
+ setting_rows
+--------------
+           12
+(1 row)
+
+ setting_reads_a_sample
+------------------------
+ t
+(1 row)
+
+RESET
+ g | outer_rows
+---+------------
+ 1 |          1
+ 2 |          2
+ 3 |          3
+(3 rows)
+
+ g | outer_short_rows
+---+------------------
+ 1 |             1000
+ 2 |             2000
+ 3 |             2000
+(3 rows)
+
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 20000
+ tspl_managed
+--------------
+ t
+(1 row)
+
+ tspl_caught_up
+----------------
+ t
+(1 row)
+
+ tspl_1_flushed
+----------------
+ t
+(1 row)
+
+ tspl_2_flushed
+----------------
+ t
+(1 row)
+
+   partition   | parent_rows | parent_distinct
+---------------+-------------+-----------------
+ sqlreg.tspl_1 |          10 |              10
+ sqlreg.tspl_2 |          10 |              10
+(2 rows)
+
+ parent_row_groups_total | parent_reads_a_sample
+-------------------------+-----------------------
+                      80 | t
+(1 row)
+
+SET
+PREPARE
+   partition   | parent_param_rows
+---------------+-------------------
+ sqlreg.tspl_1 |                 7
+ sqlreg.tspl_2 |                 7
+(2 rows)
+
+ parent_param_reads_a_sample
+-----------------------------
+ t
+(1 row)
+
+DEALLOCATE
+RESET
+ g | parent_outer_rows
+---+-------------------
+ 1 |                 2
+ 2 |                 4
+(2 rows)
+
  sampled_table | count
 ---------------+-------
  sqlreg.tss    |     3

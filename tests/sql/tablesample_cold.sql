@@ -301,7 +301,7 @@ SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (5) REPEATABLE (1);
 
 -- With a constant n, the scan first reads a SYSTEM sample sized for about 2n rows (since
 -- 2026-12-27): SYSTEM_ROWS (10) of tss's 19500 rows opens only a few row groups.
-SELECT read < total / 4 AS rows_reads_a_sample
+SELECT read < total / 2 AS rows_reads_a_sample
 FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (10)');
 -- When the estimate is too high and the sample returns fewer than n rows, the scan reads every row
 -- again, leaving out those already returned. tsr has 20000 cold rows, 18000 of them deleted since.
@@ -333,6 +333,61 @@ SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_material = off
 SELECT g, (SELECT count(*) FROM (SELECT id FROM sqlreg.tsr TABLESAMPLE SYSTEM_ROWS (1500) WHERE id > g - g) s) AS per_row
 FROM generate_series(1, 2) g;
 RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_material;
+-- An n that is not a constant (since 2026-12-27; every row was read before) is evaluated when the
+-- scan starts: a parameter of a generic plan, a stable function.
+SET plan_cache_mode = force_generic_plan;
+PREPARE rows_param(bigint) AS
+  SELECT count(*) AS param_rows, count(DISTINCT id) AS param_distinct FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS ($1);
+EXECUTE rows_param(10);
+EXECUTE rows_param(0);
+EXECUTE rows_param(-1);
+SELECT read < total / 2 AS param_reads_a_sample FROM sqlreg.ts_row_groups('EXECUTE rows_param(10)');
+PREPARE tsr_param(bigint) AS
+  SELECT count(*) AS param_short_rows, count(DISTINCT id) AS param_short_distinct,
+         count(*) FILTER (WHERE id > 2000) AS param_short_deleted
+  FROM sqlreg.tsr TABLESAMPLE SYSTEM_ROWS ($1);
+EXECUTE tsr_param(1500);
+DEALLOCATE rows_param;
+DEALLOCATE tsr_param;
+RESET plan_cache_mode;
+SET sqlreg.sample_rows = '12';
+SELECT count(*) AS setting_rows
+FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (current_setting('sqlreg.sample_rows')::bigint);
+SELECT read < total / 2 AS setting_reads_a_sample
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (current_setting(''sqlreg.sample_rows'')::bigint)');
+RESET sqlreg.sample_rows;
+-- An n taken from an outer row is not known when the scan starts: every row is read. Before
+-- 2026-12-27 it failed (plan should not reference subplan's variable).
+SELECT g, (SELECT count(*) FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (g)) AS outer_rows
+FROM generate_series(1, 3) g;
+SELECT g, (SELECT count(*) FROM sqlreg.tsr TABLESAMPLE SYSTEM_ROWS (g * 1000)) AS outer_short_rows
+FROM generate_series(1, 3) g;
+-- A parent samples each of its tables in two passes as well (since 2026-12-27; read whole before).
+CREATE TABLE sqlreg.tspl (id int PRIMARY KEY, v text NOT NULL) PARTITION BY RANGE (id);
+CREATE TABLE sqlreg.tspl_1 PARTITION OF sqlreg.tspl FOR VALUES FROM (1) TO (10001);
+CREATE TABLE sqlreg.tspl_2 PARTITION OF sqlreg.tspl FOR VALUES FROM (10001) TO (20001);
+INSERT INTO sqlreg.tspl SELECT g, 'cold' FROM generate_series(1, 20000) g;
+SELECT koldstore.manage_table(
+  table_name => 'sqlreg.tspl'::regclass, storage => 'sqlreg_fs', hot_row_limit => 1, min_flush_rows => 1,
+  max_rows_per_file => 5000, parquet_row_group_size => 250, migration_order_by => 'id', auto_flush => false
+) IS NOT NULL AS tspl_managed;
+SELECT koldstore.wait_for_async_mirror() IS NOT NULL AS tspl_caught_up;
+SELECT sqlreg.flush_table('sqlreg.tspl_1'::regclass) IS NOT NULL AS tspl_1_flushed;
+SELECT sqlreg.flush_table('sqlreg.tspl_2'::regclass) IS NOT NULL AS tspl_2_flushed;
+SELECT tableoid::regclass AS partition, count(*) AS parent_rows, count(DISTINCT id) AS parent_distinct
+FROM sqlreg.tspl TABLESAMPLE SYSTEM_ROWS (10) GROUP BY 1 ORDER BY 1;
+SELECT total AS parent_row_groups_total, read < total / 2 AS parent_reads_a_sample
+FROM sqlreg.ts_row_groups('SELECT count(*) FROM sqlreg.tspl TABLESAMPLE SYSTEM_ROWS (10)');
+SET plan_cache_mode = force_generic_plan;
+PREPARE parent_param(bigint) AS
+  SELECT tableoid::regclass AS partition, count(*) AS parent_param_rows FROM sqlreg.tspl TABLESAMPLE SYSTEM_ROWS ($1)
+  GROUP BY 1 ORDER BY 1;
+EXECUTE parent_param(7);
+SELECT read < total / 2 AS parent_param_reads_a_sample FROM sqlreg.ts_row_groups('EXECUTE parent_param(7)');
+DEALLOCATE parent_param;
+RESET plan_cache_mode;
+SELECT g, (SELECT count(*) FROM sqlreg.tspl TABLESAMPLE SYSTEM_ROWS (g)) AS parent_outer_rows
+FROM generate_series(1, 2) g;
 
 -- tableoid of a managed table read through a sub-query (a sampled one, or a source of a statement
 -- that writes): the table's OID, or each row's partition for a parent. Before 2026-12-27 it read 0

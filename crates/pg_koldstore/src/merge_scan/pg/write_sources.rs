@@ -174,11 +174,11 @@ unsafe fn reads_cold_data(relid: pg_sys::Oid, inh: bool, lockmode: i32) -> bool 
 /// the merge scan:
 ///
 /// - a table: `(SELECT <every column> FROM table ORDER BY random() LIMIT n)`, the table scanned
-///   with a marked clause when n is a constant, so that it reads a sample first (see
-///   `tablesample::rows_sample_clause`);
+///   with a marked clause, so that it reads a sample first (see `tablesample::rows_sample_clause`);
 /// - a partitioned or inheritance parent, which PostgreSQL samples table by table (n rows from
 ///   each): `(SELECT <every column> FROM (SELECT <every column>, row_number() OVER (PARTITION BY
-///   tableoid ORDER BY random()) FROM parent) s WHERE row_number <= n)`.
+///   tableoid ORDER BY random()) FROM parent) s WHERE row_number <= n)`, each table scanned with
+///   the marked clause too.
 ///
 /// The `WHERE` clause and joins of the query apply to the sampled rows, as for a plain table (a
 /// sub-query with `LIMIT` or a window function takes no conditions from outside).
@@ -189,12 +189,16 @@ unsafe fn wrap_rows_sample(query: *mut pg_sys::Query, rti: i32, rte: *mut pg_sys
             return;
         };
         let per_table = (*rte).inh && pg_sys::has_subclass((*rte).relid);
-        // A table (not a parent) keeps a marked clause, for its scan to read a sample first.
-        let rows_sample = if per_table {
-            None
-        } else {
-            super::tablesample::rows_sample_clause((*rte).tablesample, (*rte).relid)
-        };
+        // The table, or each table of the parent, keeps a marked clause, for its scan to read a
+        // sample first.
+        let rows_sample = super::tablesample::rows_sample_clause((*rte).tablesample, (*rte).relid, per_table);
+        // n may use columns of outer queries (not of this one, which PostgreSQL refuses): the
+        // limit moves one query level down (into the sub-query, or its outer level for a parent),
+        // the table's clause one (two for a parent).
+        pg_sys::IncrementVarSublevelsUp(limit.cast(), 1, 0);
+        if let Some(clause) = rows_sample {
+            pg_sys::IncrementVarSublevelsUp((*clause).args.cast(), if per_table { 2 } else { 1 }, 0);
+        }
         let (rte, _) = wrap_relation(query, rti, rte);
         let inner = (*rte).subquery;
         let inner_rte = list_nth_ptr((*inner).rtable, 0).cast::<pg_sys::RangeTblEntry>();
