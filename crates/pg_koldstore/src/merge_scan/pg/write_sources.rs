@@ -452,8 +452,29 @@ unsafe fn replace_table_oid(
     rte: *mut pg_sys::RangeTblEntry,
 ) -> (*mut pg_sys::RangeTblEntry, bool) {
     unsafe {
-        let mut probe = TableOidSearch { rti, depth: 0, found: false, whole_row: false };
+        let mut probe = TableOidSearch { rti, depth: 0, found: false, whole_row: false, other_system: None };
         pg_sys::query_tree_walker_impl(query, Some(table_oid_search), std::ptr::from_mut(&mut probe).cast(), 0);
+        // `ctid`, `xmin` and the like: refused, as a merge scan refuses them (a cold row has none).
+        // Left in place they would refer to the sub-query, which has no system columns, and crash
+        // the planner (before 2026-12-27).
+        if let Some(attno) = probe.other_system {
+            let relation = pgrx::PgRelation::open((*rte).relid);
+            let column = std::ffi::CStr::from_ptr(pg_sys::get_attname((*rte).relid, attno as pg_sys::AttrNumber, false))
+                .to_string_lossy()
+                .into_owned();
+            let message = format!(
+                "koldstore: system column {column} of managed table {}.{} is not available while it has cold data (a cold row has none)",
+                relation.namespace(),
+                relation.name()
+            );
+            drop(relation);
+            pgrx::ereport!(
+                pgrx::PgLogLevel::ERROR,
+                pgrx::PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+                message,
+                "Use the primary key to identify rows."
+            );
+        }
         if !probe.found {
             return (rte, false);
         }
@@ -506,6 +527,8 @@ struct TableOidSearch {
     depth: u32,
     found: bool,
     whole_row: bool,
+    /// A system column other than `tableoid` (its attribute number).
+    other_system: Option<i32>,
 }
 
 #[pgrx::pg_guard]
@@ -527,6 +550,7 @@ unsafe extern "C-unwind" fn table_oid_search(node: *mut pg_sys::Node, context: *
                 match i32::from((*var).varattno) {
                     pg_sys::TableOidAttributeNumber => search.found = true,
                     0 => search.whole_row = true,
+                    attno if attno < 0 => search.other_system = Some(attno),
                     _ => {}
                 }
             }

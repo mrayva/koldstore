@@ -405,3 +405,8 @@ WHERE t.id = s.id AND t.tableoid = 'sqlreg.tsp_2'::regclass;
 SELECT src, array_agg(id ORDER BY id) AS ids FROM sqlreg.ts_sources GROUP BY 1 ORDER BY 1;
 -- A parent's tableoid is a column of the sub-query, which a whole-row reference cannot share.
 SELECT t, t.tableoid FROM sqlreg.tsp t TABLESAMPLE SYSTEM_ROWS (1);
+-- Other system columns are refused there, as in any read of cold data (before 2026-12-27 they
+-- crashed the server while the query was planned).
+SELECT ctid FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (2);
+SELECT xmin FROM sqlreg.tsp TABLESAMPLE SYSTEM_ROWS (2);
+INSERT INTO sqlreg.ts_sources SELECT id, tableoid FROM sqlreg.tsp WHERE ctid IS NOT NULL;

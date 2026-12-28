@@ -612,3 +612,6 @@ UPDATE 1
 (3 rows)
 
 psql:<PATH>: ERROR:  koldstore: a statement cannot use both tableoid and a whole-row reference of managed table sqlreg.tsp while it has cold data
+psql:<PATH>: ERROR:  koldstore: system column ctid of managed table sqlreg.tss is not available while it has cold data (a cold row has none)
+psql:<PATH>: ERROR:  koldstore: system column xmin of managed table sqlreg.tsp is not available while it has cold data (a cold row has none)
+psql:<PATH>: ERROR:  koldstore: system column ctid of managed table sqlreg.tsp is not available while it has cold data (a cold row has none)
