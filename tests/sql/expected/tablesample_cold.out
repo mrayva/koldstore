@@ -611,7 +611,12 @@ UPDATE 1
  sqlreg.tss   | {2,3}
 (3 rows)
 
-psql:<PATH>: ERROR:  koldstore: a statement cannot use both tableoid and a whole-row reference of managed table sqlreg.tsp while it has cold data
+ whole_rows | whole_row_tables
+------------+------------------
+          2 |                2
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: row-level locking (FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE) of a table a data-modifying statement or SYSTEM_ROWS sample reads is not supported on managed table sqlreg.tss while it has cold data (upstream issue #125)
 psql:<PATH>: ERROR:  koldstore: system column ctid of managed table sqlreg.tss is not available while it has cold data (a cold row has none)
 psql:<PATH>: ERROR:  koldstore: system column xmin of managed table sqlreg.tsp is not available while it has cold data (a cold row has none)
 psql:<PATH>: ERROR:  koldstore: system column ctid of managed table sqlreg.tsp is not available while it has cold data (a cold row has none)

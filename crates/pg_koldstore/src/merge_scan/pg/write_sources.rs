@@ -21,7 +21,9 @@
 //! cold rows have no `ctid`, and the merge scan does not implement that re-check itself.
 //!
 //! Columns keep their attribute numbers (a dropped column becomes a `NULL`), so the statement's
-//! references to the table are unchanged. The table's permission entry, row-level security
+//! references to the table are unchanged; `tableoid` and whole-row references become hidden
+//! columns after the table's own (see [`replace_table_oid`]), other system columns and row locks
+//! of the table are refused. The table's permission entry, row-level security
 //! conditions and lock mode move into the sub-query with it.
 
 use std::ffi::c_void;
@@ -343,7 +345,18 @@ unsafe fn wrap_relation(
     rte: *mut pg_sys::RangeTblEntry,
 ) -> (*mut pg_sys::RangeTblEntry, bool) {
     unsafe {
-        let (rte, table_oid_column) = replace_table_oid(query, rti, rte);
+        // `FOR UPDATE` / `FOR SHARE` of the table: a sub-query's rows cannot be locked, so the lock
+        // would be dropped without a word (before 2026-12-27); refused as a merge scan refuses it.
+        for index in 0..list_len((*query).rowMarks) {
+            let mark = list_nth_ptr((*query).rowMarks, index).cast::<pg_sys::RowMarkClause>();
+            if !mark.is_null() && (*mark).rti as i32 == rti {
+                super::refuse_cold_read_feature(
+                    (*rte).relid,
+                    "row-level locking (FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE) of a table a data-modifying statement or SYSTEM_ROWS sample reads",
+                );
+            }
+        }
+        let (rte, table_oid_column, whole_row_column) = replace_table_oid(query, rti, rte);
         let inner_rte = pg_sys::copyObjectImpl(rte.cast()).cast::<pg_sys::RangeTblEntry>();
         (*inner_rte).lateral = false;
         (*inner_rte).inFromCl = true;
@@ -405,8 +418,8 @@ unsafe fn wrap_relation(
         drop(descriptor);
         drop(relation);
         // `tableoid`, where a constant cannot stand for it (see `replace_table_oid`): a column after
-        // the table's own.
-        if table_oid_column {
+        // the table's own; the whole row after it.
+        if table_oid_column || whole_row_column {
             let table_oid = pg_sys::makeVar(1, pg_sys::TableOidAttributeNumber as i16, pg_sys::OIDOID, -1, pg_sys::InvalidOid, 0);
             target_list = pg_sys::lappend(
                 target_list,
@@ -424,6 +437,26 @@ unsafe fn wrap_relation(
                     pg_sys::lappend((*(*rte).eref).colnames, pg_sys::makeString(pg_sys::pstrdup(c"tableoid".as_ptr())).cast());
             }
         }
+        if whole_row_column {
+            let row_type = pg_sys::get_rel_type_id((*inner_rte).relid);
+            let whole_row = pg_sys::makeVar(1, 0, row_type, -1, pg_sys::InvalidOid, 0);
+            target_list = pg_sys::lappend(
+                target_list,
+                pg_sys::makeTargetEntry(
+                    whole_row.cast(),
+                    (list_len(target_list) + 1) as pg_sys::AttrNumber,
+                    pg_sys::pstrdup(c"koldstore_row".as_ptr()),
+                    false,
+                )
+                .cast(),
+            );
+            if !(*rte).eref.is_null() {
+                (*(*rte).eref).colnames = pg_sys::lappend(
+                    (*(*rte).eref).colnames,
+                    pg_sys::makeString(pg_sys::pstrdup(c"koldstore_row".as_ptr())).cast(),
+                );
+            }
+        }
         inner.targetList = target_list;
 
         (*rte).rtekind = pg_sys::RTEKind::RTE_SUBQUERY;
@@ -438,19 +471,24 @@ unsafe fn wrap_relation(
         // A `TABLESAMPLE` clause moved into the sub-query with the table, where the merge scan
         // samples hot and cold rows alike.
         (*rte).tablesample = std::ptr::null_mut();
-        (rte, table_oid_column)
+        (rte, table_oid_column || whole_row_column)
     }
 }
 
 /// What a reference to the wrapped table's `tableoid` becomes (a sub-query has no system columns):
 /// for a table, its OID; for a partitioned or inheritance parent, whose rows come from several
-/// tables, a hidden column after the table's own (`attno`). Returns the range-table entry (a copy,
-/// when the query was rewritten) and whether the hidden column is needed.
+/// tables, a hidden column after the table's own (`attno`). A whole-row reference becomes a hidden
+/// column after that one, holding the table's row: the sub-query's own row has another type, and
+/// an `UPDATE`/`DELETE`/`MERGE` adds a `record` whole-row reference of the sub-query for its
+/// re-check, which the planner would take for the table's (`RETURNING t` failed with `attribute N
+/// of type record has wrong type` before 2026-12-27). Returns the range-table entry (a copy, when
+/// the query was rewritten) and whether the `tableoid` and whole-row columns are needed (the
+/// `tableoid` column is then always added, so that the whole row's column number is fixed).
 unsafe fn replace_table_oid(
     query: *mut pg_sys::Query,
     rti: i32,
     rte: *mut pg_sys::RangeTblEntry,
-) -> (*mut pg_sys::RangeTblEntry, bool) {
+) -> (*mut pg_sys::RangeTblEntry, bool, bool) {
     unsafe {
         let mut probe = TableOidSearch { rti, depth: 0, found: false, whole_row: false, other_system: None };
         pg_sys::query_tree_walker_impl(query, Some(table_oid_search), std::ptr::from_mut(&mut probe).cast(), 0);
@@ -475,8 +513,8 @@ unsafe fn replace_table_oid(
                 "Use the primary key to identify rows."
             );
         }
-        if !probe.found {
-            return (rte, false);
+        if !probe.found && !probe.whole_row {
+            return (rte, false, false);
         }
         let per_table = (*rte).inh && pg_sys::has_subclass((*rte).relid);
         let relation = pgrx::PgRelation::open((*rte).relid);
@@ -485,8 +523,10 @@ unsafe fn replace_table_oid(
         let mut replacement = TableOidReplacement {
             relation: (*rte).relid,
             column: (columns + 1) as pg_sys::AttrNumber,
+            whole_row_column: (columns + 2) as pg_sys::AttrNumber,
             per_table,
             column_used: false,
+            whole_row_used: false,
         };
         let mut has_sub_links = (*query).hasSubLinks;
         let rewritten = pg_sys::replace_rte_variables(
@@ -502,23 +542,7 @@ unsafe fn replace_table_oid(
             *query = *rewritten;
         }
         (*query).hasSubLinks = has_sub_links;
-        if replacement.column_used && probe.whole_row {
-            // The column would change the row type a whole-row reference to the table has.
-            pgrx::ereport!(
-                pgrx::PgLogLevel::ERROR,
-                pgrx::PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
-                {
-                    let relation = pgrx::PgRelation::open(replacement.relation);
-                    format!(
-                        "koldstore: a statement cannot use both tableoid and a whole-row reference of managed table {}.{} while it has cold data",
-                        relation.namespace(),
-                        relation.name()
-                    )
-                },
-                "Select the row's columns instead of the whole row."
-            );
-        }
-        (list_nth_ptr((*query).rtable, rti - 1).cast(), replacement.column_used)
+        (list_nth_ptr((*query).rtable, rti - 1).cast(), replacement.column_used, replacement.whole_row_used)
     }
 }
 
@@ -563,9 +587,12 @@ unsafe extern "C-unwind" fn table_oid_search(node: *mut pg_sys::Node, context: *
 struct TableOidReplacement {
     relation: pg_sys::Oid,
     column: pg_sys::AttrNumber,
+    /// The column holding the whole row.
+    whole_row_column: pg_sys::AttrNumber,
     /// The table is a parent: its rows come from several tables.
     per_table: bool,
     column_used: bool,
+    whole_row_used: bool,
 }
 
 #[pgrx::pg_guard]
@@ -575,10 +602,16 @@ unsafe extern "C-unwind" fn table_oid_replacement(
 ) -> *mut pg_sys::Node {
     unsafe {
         let copy = pg_sys::copyObjectImpl(var.cast()).cast::<pg_sys::Var>();
+        let replacement = &mut *(*context).callback_arg.cast::<TableOidReplacement>();
+        if (*var).varattno == 0 {
+            replacement.whole_row_used = true;
+            (*copy).varattno = replacement.whole_row_column;
+            (*copy).varattnosyn = replacement.whole_row_column;
+            return copy.cast();
+        }
         if i32::from((*var).varattno) != pg_sys::TableOidAttributeNumber {
             return copy.cast();
         }
-        let replacement = &mut *(*context).callback_arg.cast::<TableOidReplacement>();
         // A reference from above an outer join that can null the table stays a column, which the
         // join sets to NULL with the rest of the row.
         match replacement.per_table || !(*var).varnullingrels.is_null() {

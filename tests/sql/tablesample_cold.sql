@@ -403,8 +403,11 @@ SELECT src, array_agg(id ORDER BY id) AS ids FROM sqlreg.ts_sources GROUP BY 1 O
 UPDATE sqlreg.ts_sources s SET src = 'sqlreg.tsp'::regclass FROM sqlreg.tsp t
 WHERE t.id = s.id AND t.tableoid = 'sqlreg.tsp_2'::regclass;
 SELECT src, array_agg(id ORDER BY id) AS ids FROM sqlreg.ts_sources GROUP BY 1 ORDER BY 1;
--- A parent's tableoid is a column of the sub-query, which a whole-row reference cannot share.
-SELECT t, t.tableoid FROM sqlreg.tsp t TABLESAMPLE SYSTEM_ROWS (1);
+-- A parent's tableoid together with a whole-row reference (refused before 2026-12-27).
+SELECT count(t) AS whole_rows, count(DISTINCT t.tableoid) AS whole_row_tables FROM sqlreg.tsp t TABLESAMPLE SYSTEM_ROWS (1);
+-- Row locks of a sample are refused, as in any read of cold data (dropped without a word before
+-- 2026-12-27).
+SELECT id FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (2) FOR UPDATE;
 -- Other system columns are refused there, as in any read of cold data (before 2026-12-27 they
 -- crashed the server while the query was planned).
 SELECT ctid FROM sqlreg.tss TABLESAMPLE SYSTEM_ROWS (2);

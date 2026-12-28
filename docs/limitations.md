@@ -64,7 +64,12 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   side of a parameterized nested loop, so a large source joined on a few keys is read
   in full (or as far as its own conditions prune it) and hashed. A re-check after a
   concurrent update of the target row (`READ COMMITTED`) uses the source row the
-  statement read, as PostgreSQL does for a sub-query.
+  statement read, as PostgreSQL does for a sub-query. A whole-row reference to such a
+  source (`RETURNING src`, `row_to_json(src)`) is the table's row (before 2026-12-27 one in
+  the `RETURNING` of an `UPDATE`, `DELETE` or `MERGE` failed with `attribute N of type record
+  has wrong type`). `FOR UPDATE` / `FOR SHARE` of such a source, and of a `SYSTEM_ROWS`
+  sample, is refused like any row lock of cold data (before 2026-12-27 no lock was taken,
+  without an error).
 - A plain `UPDATE`, `DELETE` or `MERGE` only sees the hot heap, so it can never
   change a row that exists only in cold storage
   ([#122](https://github.com/kalamdb/koldstore/issues/122)). Instead of silently
@@ -195,8 +200,8 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   while cold data can contribute. `tableoid` of a table read through such a sub-query (also the
   source of an `INSERT ... SELECT`, `UPDATE ... FROM` and the like) is the table's OID, or each
   row's partition for a parent (before 2026-12-27 it read 0 in a `SYSTEM_ROWS` sample and
-  failed in the `WHERE` clause of an `INSERT ... SELECT`); one statement cannot use both a
-  parent's `tableoid` and a whole-row reference of it (refused). `EXPLAIN` shows the sample as a
+  failed in the `WHERE` clause of an `INSERT ... SELECT`), also together with a whole-row
+  reference of a parent (refused before 2026-12-27). `EXPLAIN` shows the sample as a
   `koldstore.tablesample_keep(...)` filter (`koldstore.tablesample_keep_system(...)` for
   `SYSTEM`, `koldstore.tablesample_keep_rows(...)` for `SYSTEM_ROWS`, with a NULL percentage
   when n is not a constant). `TRUNCATE` works (since

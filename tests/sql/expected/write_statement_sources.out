@@ -162,6 +162,35 @@ INSERT 0 19
 
 psql:<PATH>: ERROR:  permission denied for table wss
 RESET
+TRUNCATE TABLE
+INSERT 0 5
+ id |     w
+----+------------
+  1 | (1,1,l1)
+  2 | (2,2,l2)
+  3 | (3,300,l3)
+  5 | (5,5,l5)
+(4 rows)
+
+ id |    w     |              j
+----+----------+-----------------------------
+  1 | (1,1,l1) | {"id":1,"v":1,"label":"l1"}
+  2 | (2,2,l2) | {"id":2,"v":2,"label":"l2"}
+(2 rows)
+
+ copy_id | id |  v  | label
+---------+----+-----+-------
+       3 |  3 | 300 | l3
+       5 |  5 |   5 | l5
+(2 rows)
+
+ copied_rows
+-------------
+         100
+(1 row)
+
+psql:<PATH>: ERROR:  koldstore: row-level locking (FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE) of a table a data-modifying statement or SYSTEM_ROWS sample reads is not supported on managed table sqlreg.wss while it has cold data (upstream issue #125)
+psql:<PATH>: ERROR:  koldstore: row-level locking (FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE) of a table a data-modifying statement or SYSTEM_ROWS sample reads is not supported on managed table sqlreg.wss while it has cold data (upstream issue #125)
 CREATE TABLE
 CREATE TABLE
 INSERT 0 30
@@ -186,6 +215,12 @@ INSERT 0 30
 -----------------------
                     30
 (1 row)
+
+ id |   p   |     src
+----+-------+--------------
+  1 | (1,1) | sqlreg.wssp1
+  2 | (2,2) | sqlreg.wssp1
+(2 rows)
 
 DROP TABLE
 DROP TABLE
