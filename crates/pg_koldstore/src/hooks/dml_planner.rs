@@ -57,6 +57,53 @@ pub(crate) fn register() {
     }
 }
 
+/// PostgreSQL 19 passes the planner an `ExplainState` (null outside `EXPLAIN`); earlier
+/// versions pass nothing in its place.
+#[cfg(feature = "pg19")]
+type PlannerExtra = *mut pg_sys::ExplainState;
+#[cfg(not(feature = "pg19"))]
+type PlannerExtra = ();
+
+/// Hands planning on to the previous hook or the standard planner. `unguarded` picks the
+/// `standard_planner` declared without pgrx's thread check, for calls from a helper thread.
+unsafe fn plan_next(
+    unguarded: bool,
+    parse: *mut pg_sys::Query,
+    query_string: *const std::ffi::c_char,
+    cursor_options: c_int,
+    bound_params: pg_sys::ParamListInfo,
+    extra: PlannerExtra,
+) -> *mut pg_sys::PlannedStmt {
+    unsafe {
+        #[cfg(feature = "pg19")]
+        return match PREVIOUS_PLANNER_HOOK {
+            Some(previous) => previous(parse, query_string, cursor_options, bound_params, extra),
+            None if unguarded => crate::thread_guard::standard::standard_planner(
+                parse,
+                query_string,
+                cursor_options,
+                bound_params,
+                extra,
+            ),
+            None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params, extra),
+        };
+        #[cfg(not(feature = "pg19"))]
+        {
+            let () = extra;
+            match PREVIOUS_PLANNER_HOOK {
+                Some(previous) => previous(parse, query_string, cursor_options, bound_params),
+                None if unguarded => {
+                    crate::thread_guard::standard::standard_planner(parse, query_string, cursor_options, bound_params)
+                }
+                None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
+            }
+        }
+    }
+}
+
+// `#[pg_guard]` forwards every parameter as written, ignoring `#[cfg]` on one, so each version
+// has its own entry point.
+#[cfg(not(feature = "pg19"))]
 #[pgrx::pg_guard]
 unsafe extern "C-unwind" fn planner(
     parse: *mut pg_sys::Query,
@@ -64,12 +111,31 @@ unsafe extern "C-unwind" fn planner(
     cursor_options: c_int,
     bound_params: pg_sys::ParamListInfo,
 ) -> *mut pg_sys::PlannedStmt {
+    unsafe { plan(parse, query_string, cursor_options, bound_params, ()) }
+}
+
+#[cfg(feature = "pg19")]
+#[pgrx::pg_guard]
+unsafe extern "C-unwind" fn planner(
+    parse: *mut pg_sys::Query,
+    query_string: *const std::ffi::c_char,
+    cursor_options: c_int,
+    bound_params: pg_sys::ParamListInfo,
+    explain_state: *mut pg_sys::ExplainState,
+) -> *mut pg_sys::PlannedStmt {
+    unsafe { plan(parse, query_string, cursor_options, bound_params, explain_state) }
+}
+
+unsafe fn plan(
+    parse: *mut pg_sys::Query,
+    query_string: *const std::ffi::c_char,
+    cursor_options: c_int,
+    bound_params: pg_sys::ParamListInfo,
+    extra: PlannerExtra,
+) -> *mut pg_sys::PlannedStmt {
     unsafe {
         if crate::thread_guard::is_foreign() {
-            return match PREVIOUS_PLANNER_HOOK {
-                Some(previous) => previous(parse, query_string, cursor_options, bound_params),
-                None => crate::thread_guard::standard::standard_planner(parse, query_string, cursor_options, bound_params),
-            };
+            return plan_next(true, parse, query_string, cursor_options, bound_params, extra);
         }
         crate::thread_guard::apply_deferred_invalidations();
         // Must run before planning: the planner rewrites the tree in place.
@@ -83,10 +149,7 @@ unsafe extern "C-unwind" fn planner(
         // statement only reads become sub-queries planned through the merge scan, so their cold
         // rows are read too (`merge_scan::pg::write_sources`).
         crate::merge_scan::pg::wrap_cold_read_sources(parse);
-        let planned = match PREVIOUS_PLANNER_HOOK {
-            Some(previous) => previous(parse, query_string, cursor_options, bound_params),
-            None => pg_sys::standard_planner(parse, query_string, cursor_options, bound_params),
-        };
+        let planned = plan_next(false, parse, query_string, cursor_options, bound_params, extra);
         if let Some(sql) = probe {
             attach_probe(planned, &sql);
         }

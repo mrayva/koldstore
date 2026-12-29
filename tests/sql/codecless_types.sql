@@ -23,7 +23,7 @@ BEGIN
      'english', 'pg_catalog.simple', '"C"', '+(integer,integer)',
      '{sqlreg_cl.target,pg_class,NULL}', '[0:1]={integer,text}', '{{sqlreg_cl.target},{pg_type}}',
      'sqlreg_cl.target', '{sqlreg_cl.target}',
-     '{0/1,FF/FFFFFFFF,NULL}', ARRAY['a & b'::tsquery, 'c'::tsquery]),
+     '{0/80000001,FF/FFFFFFFF,NULL}', ARRAY['a & b'::tsquery, 'c'::tsquery]),
     (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
      NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
     (3, '0/0', 'x', '0', '$', ' ', '1:1:', '0', '(1,1)', '', 'pg_class', 'text', 'pg_catalog.now',

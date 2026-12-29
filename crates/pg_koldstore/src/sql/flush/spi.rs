@@ -784,6 +784,11 @@ fn execute_seq_range_cleanup(
 type SessionOriginId = pgrx::pg_sys::RepOriginId;
 #[cfg(feature = "pg19")]
 type SessionOriginId = pgrx::pg_sys::ReplOriginId;
+/// `InvalidRepOriginId`, renamed `InvalidReplOriginId` in PostgreSQL 19.
+#[cfg(not(feature = "pg19"))]
+const INVALID_ORIGIN_ID: SessionOriginId = pgrx::pg_sys::InvalidRepOriginId as SessionOriginId;
+#[cfg(feature = "pg19")]
+const INVALID_ORIGIN_ID: SessionOriginId = pgrx::pg_sys::InvalidReplOriginId as SessionOriginId;
 
 /// Reads the origin id stamped onto this transaction's commit record.
 fn session_origin() -> SessionOriginId {
@@ -943,7 +948,7 @@ fn arm_named_flush_origin_pg15(
         .map_err(|_| "flush replication origin name contains NUL".to_string())?;
     let origin_id = pgrx::PgTryBuilder::new(|| unsafe {
         let mut id = pgrx::pg_sys::replorigin_by_name(origin_name.as_ptr(), true);
-        if id == pgrx::pg_sys::InvalidRepOriginId as pgrx::pg_sys::RepOriginId {
+        if id == INVALID_ORIGIN_ID {
             id = pgrx::pg_sys::replorigin_create(origin_name.as_ptr());
         }
         Ok(id)
@@ -959,7 +964,7 @@ fn arm_named_flush_origin_pg15(
         Err(format!("flush replication origin lookup/create: {message}"))
     })
     .execute()?;
-    if origin_id == pgrx::pg_sys::InvalidRepOriginId as pgrx::pg_sys::RepOriginId {
+    if origin_id == INVALID_ORIGIN_ID {
         return Err("failed to create koldstore_flush replication origin".to_string());
     }
     let previous = session_origin();

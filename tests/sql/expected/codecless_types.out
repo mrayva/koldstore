@@ -37,9 +37,9 @@ CREATE FUNCTION
           0
 (1 row)
 
-     lsn     |                   q                    |        jp        |        rc        |          rpd          |               rca                |         rta          |        drca        |          lsna          |        qa
--------------+----------------------------------------+------------------+------------------+-----------------------+----------------------------------+----------------------+--------------------+------------------------+-------------------
- 16/B374D848 | 'fat' & ( 'rat' | !'cat' ) <-> 'mouse' | $."a"[*]?(@ > 2) | sqlreg_cl.target | sqlreg_cl.fn(integer) | {sqlreg_cl.target,pg_class,NULL} | [0:1]={integer,text} | {sqlreg_cl.target} | {0/1,FF/FFFFFFFF,NULL} | {"'a' & 'b'",'c'}
+     lsn     |                   q                    |        jp        |        rc        |          rpd          |               rca                |         rta          |        drca        |             lsna              |        qa
+-------------+----------------------------------------+------------------+------------------+-----------------------+----------------------------------+----------------------+--------------------+-------------------------------+-------------------
+ 16/B374D848 | 'fat' & ( 'rat' | !'cat' ) <-> 'mouse' | $."a"[*]?(@ > 2) | sqlreg_cl.target | sqlreg_cl.fn(integer) | {sqlreg_cl.target,pg_class,NULL} | [0:1]={integer,text} | {sqlreg_cl.target} | {0/80000001,FF/FFFFFFFF,NULL} | {"'a' & 'b'",'c'}
 (1 row)
 
  rta_lower | rc2_dims | null_element

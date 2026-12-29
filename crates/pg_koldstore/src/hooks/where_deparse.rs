@@ -153,16 +153,34 @@ pub(crate) unsafe fn deparse_where(
 /// targets of data-modifying CTEs (`WITH d AS (DELETE FROM a ...) DELETE FROM b USING d ...`), which
 /// would make a plain target look partitioned; those CTE targets are examined separately, so with a
 /// data-modifying CTE the top `ModifyTable` node's own list is used instead.
+///
+/// PostgreSQL 19 replaced `PlannedStmt.resultRelations` with a bitmapset. Without a
+/// data-modifying CTE the statement has one `ModifyTable` node, at the top, and the old list was
+/// that node's own list followed by its partition root (`set_plan_refs` appends `rootRelation`),
+/// so the same list is rebuilt from the node; a statement with no `ModifyTable` at the top has no
+/// result relations.
 #[must_use]
 pub(crate) unsafe fn statement_result_relations(
     planned: *mut pg_sys::PlannedStmt,
 ) -> *mut pg_sys::List {
     unsafe {
         let top = (*planned).planTree;
-        if (*planned).hasModifyingCTE
-            && !top.is_null()
-            && (*top).type_ == pg_sys::NodeTag::T_ModifyTable
-        {
+        let top_is_modify = !top.is_null() && (*top).type_ == pg_sys::NodeTag::T_ModifyTable;
+        #[cfg(feature = "pg19")]
+        return if !top_is_modify {
+            std::ptr::null_mut()
+        } else if (*planned).hasModifyingCTE {
+            (*top.cast::<pg_sys::ModifyTable>()).resultRelations
+        } else {
+            let modify = top.cast::<pg_sys::ModifyTable>();
+            let mut list = pg_sys::list_copy((*modify).resultRelations);
+            if (*modify).rootRelation > 0 {
+                list = pg_sys::lappend_int(list, (*modify).rootRelation as i32);
+            }
+            list
+        };
+        #[cfg(not(feature = "pg19"))]
+        if (*planned).hasModifyingCTE && top_is_modify {
             (*top.cast::<pg_sys::ModifyTable>()).resultRelations
         } else {
             (*planned).resultRelations

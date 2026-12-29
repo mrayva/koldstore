@@ -51,6 +51,7 @@ pub(crate) mod standard {
             query_string: *const c_char,
             cursor_options: c_int,
             bound_params: pg_sys::ParamListInfo,
+            #[cfg(feature = "pg19")] explain_state: *mut pg_sys::ExplainState,
         ) -> *mut pg_sys::PlannedStmt;
 
         pub(crate) fn standard_ExecutorStart(query_desc: *mut pg_sys::QueryDesc, eflags: c_int);

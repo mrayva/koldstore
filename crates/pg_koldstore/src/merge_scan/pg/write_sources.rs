@@ -595,9 +595,15 @@ struct TableOidReplacement {
     whole_row_used: bool,
 }
 
+/// The `Var` a `replace_rte_variables` callback receives: `const` since PostgreSQL 19.
+#[cfg(not(feature = "pg19"))]
+type CallbackVar = *mut pg_sys::Var;
+#[cfg(feature = "pg19")]
+type CallbackVar = *const pg_sys::Var;
+
 #[pgrx::pg_guard]
 unsafe extern "C-unwind" fn table_oid_replacement(
-    var: *mut pg_sys::Var,
+    var: CallbackVar,
     context: *mut pg_sys::replace_rte_variables_context,
 ) -> *mut pg_sys::Node {
     unsafe {
