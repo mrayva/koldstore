@@ -157,10 +157,12 @@ PostgreSQL operation keeps its normal semantics across both tiers.
   one primary key at a time, or `koldstore.purge_where()` to delete many rows (hot and cold)
   matching a predicate.
 - Cold rows have no heap `ctid`, `xmin`, tuple lock, or SSI predicate lock.
-  When cold data can contribute, `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY
-  SHARE` and system-column projections (`ctid`, `xmin`, ...) are
-  refused with an error naming the table and the construct; a managed table with
-  no cold data keeps the ordinary PostgreSQL behavior.
+  When cold data can contribute, system-column projections (`ctid`, `xmin`, ...) are
+  refused with an error naming the table and the construct, and so is
+  `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY SHARE` unless
+  `koldstore.hydrate_on_write` is on, which hydrates the selected cold rows and
+  then locks them (described below); a managed table with no cold data keeps the
+  ordinary PostgreSQL behavior.
 - `TABLESAMPLE BERNOULLI` and `SYSTEM` sample hot and cold rows alike (since 2026-12-27;
   refused before when cold data could contribute, and read only the hot rows of a sampled
   source of `INSERT ... SELECT`, `UPDATE ... FROM` and the like). The merge scan keeps each
@@ -381,7 +383,7 @@ any row or object is changed.
 | User-scoped tables: cold segments per scope | one segment group and folder per scope (`{scopeId}/…`); delete markers follow their row into its scope; a read with a resolvable scope (RLS role or equality / `IN` on the scope column) opens only that scope's segments plus table-wide ones (ADR-010) | `scoped_cold_layout` |
 | `UPDATE` changing a scoped table's scope column | refused (SQLSTATE `0A000`); a key has one scope for life | `scope` |
 | `UPDATE`/`DELETE` matching cold rows after an earlier write to the table in the same transaction | with `koldstore.hydrate_on_write`, supported like the first statement of a transaction, foreign-key actions on cold children included (since 2026-12-18; refused before, and still in a database without `koldstore.pending_cold_masks`); with it off, refused like any plain statement that matches cold rows | `same_txn_cold_dml`, `same_txn_reads`, `cold_dml_scan_guard`, e2e `dml::hydrate_concurrency`, `dml::fk_guard` |
-| `SELECT ... FOR UPDATE / SHARE` | refused when cold data can contribute | `unsupported_constructs` |
+| `SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE` | with `koldstore.hydrate_on_write` on, supported by hydrating the cold rows the statement selects and then taking the native tuple locks (since 2026-10-24): any single-table `WHERE`, joins and sub-queries, partitioned and inherited parents, `LIMIT`/`OFFSET` (hydrates only through the end of the window), `NOWAIT`/`SKIP LOCKED`, locks inside a CTE body and statements joining a CTE; `READ COMMITTED`/`REPEATABLE READ`, `SERIALIZABLE` only when `koldstore.reject_serializable_cold_reads` is off. Still refused, and always with the GUC off: a join inside a locking CTE body, a correlated locking sub-select, recursive or data-modifying CTEs, set operations, a volatile or `CURRENT OF` `WHERE`, a join across partitions whose filter cannot be reproduced per leaf, and a lock after this transaction already wrote the table | `unsupported_constructs`, e2e `dml::row_lock_hydrate` |
 | `TABLESAMPLE BERNOULLI` / `SYSTEM` | supported since 2026-12-27 (row by row, keyed by primary key; `SYSTEM` reads only sampled cold row groups, plus newer row groups that may hide a sampled key's older version; refused before); `SYSTEM_ROWS` supported since 2026-12-27 (random `LIMIT n` sub-query over a `SYSTEM` sample of about 2n rows, all rows when that falls short; n per partition; any n but one from an outer row); `SYSTEM_TIME` refused when cold data can contribute | `tablesample_cold`, `unsupported_constructs` |
 | `ctid`, `xmin`, `xmax`, `cmin`, `cmax` | refused when cold data can contribute (a cold row has none); also from a `SYSTEM_ROWS` sample and from the source of an `INSERT ... SELECT`, `UPDATE ... FROM` and the like, which crashed the server while planning before 2026-12-27 | `unsupported_constructs`, `tableoid_reads` |
 | `tableoid` (in the select list, `WHERE`, `GROUP BY`, or `UPDATE`/`DELETE ... WHERE tableoid = ...` on a partitioned parent) | supported since 2026-12-18 (refused before, like the other system columns) | `tableoid_reads` |
