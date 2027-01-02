@@ -2,8 +2,11 @@
 
 Status: proposed, nothing built. Date: 2027-01-01. Checked on a scratch server the
 same day (see "Results of the checks"): no anomaly was reproduced; the proposal
-below is probably more than is needed, and the next step is a wider test matrix
-rather than new locks.
+below is probably more than is needed. The wider matrix (2027-01-02, see "Wider
+matrix") found no anomaly either, but found that concurrent SERIALIZABLE writers
+of cold rows fail with `40001` almost every time, through koldstore's own
+`pending_cold_masks` index. That, not a missing lock, is what blocks lifting the
+refusal now.
 
 ## Results of the checks (2027-01-01)
 
@@ -78,6 +81,90 @@ If those pass, the change is to turn `koldstore.reject_serializable_cold_reads`
 off by default, document the flush `concurrent delete` failure, and add the cases
 above to the e2e suite. The probe used here (a two-session psycopg script) is not
 in the repository; those e2e tests would replace it.
+
+## Wider matrix (2027-01-02)
+
+Scratch PostgreSQL 18 with koldstore `4579895add` (no failpoints),
+`reject_serializable_cold_reads = off`, `hydrate_on_write = on`. Managed tables had every
+row cold (`table_status`: 0 hot rows) before each case; each case also ran on a plain table.
+Two psycopg sessions (the probe, `matrix.py`, is in the session scratchpad, not in the
+repository).
+
+Read first: T1 reads x through the shape; T2 reads y; an optional step runs in between;
+T2 changes x; T1 writes y; both try to commit. Write first: T1 takes its snapshot; T2
+reads y, changes x and commits; T1 then reads x through the shape (the old value) and
+writes y. Either way one of them must fail.
+
+| Shape | Read first (plain / managed) | Write first (plain / managed) |
+|---|---|---|
+| Partial index (`bal >= 100`, the write moves the row out of it) | T2 `40001` at commit / same | T1 `40001` at its write / same |
+| Index on an expression (`bal * 2`) | same as above | same as above |
+| `TABLESAMPLE BERNOULLI (100)` | same | same |
+| `TABLESAMPLE SYSTEM (100)` | same | same |
+| `TABLESAMPLE SYSTEM_ROWS (100)` (the sub-query path) | same | same |
+| Source of `INSERT ... SELECT` (wrapped) | same | same |
+| View | same | same |
+| SQL function; PL/pgSQL function | same | same (PL/pgSQL) |
+| Partitioned parent, both leaves managed (sum; key read) | same | same (sum) |
+| User-scoped table (`table_type => 'user'`, `koldstore.user_id` set) | same | same |
+| `TRUNCATE` as T2's write | T2 waits for T1, then `40001` at the `TRUNCATE` / same | |
+| `compact_table` between the read and the write (2 segments into 1; key read and sum) | T2 `40001` at commit / same | |
+| `rewrite_cold_segments` between (nothing to rewrite, so a no-op here) | same | |
+| 3000 rows; 1500 other rows changed (hydrated) between, the primary key grows to 15 pages; key read and range read | same | |
+
+Controls: the partial-index, `SYSTEM_ROWS` and write-first sum cases at `REPEATABLE READ`
+commit both transactions on both tables, so the harness does see an anomaly when one
+happens. A `SERIALIZABLE READ ONLY DEFERRABLE` reader of cold data waits for the open
+serializable writer, as on the plain table, then returns the right sum and is not cancelled.
+
+Not covered: `purge_where` (it requires `READ COMMITTED`, so it is outside SSI's
+guarantee by construction), `import_table` and `restore_from_dump` (administrative,
+not run concurrently with serializable readers here), a Spock mesh, parallel query.
+
+### The blocker: false `40001` between hydrating writers
+
+The rate comparison ran 60 rounds of two serializable transactions, each reading one random
+cold key and updating another, none depending on the other. Plain table: 59 rounds both
+commit, 1 fails. Managed table: every round fails (`Canceled on identification as a pivot,
+during write`, at T2's `UPDATE`). Narrowing it down, 20 rounds each:
+
+| Variant | Managed |
+|---|---|
+| Read a key, update another (cold rows) | 20 of 20 fail (plain: 1) |
+| Same with every row hot (no hydration) | 0 fail |
+| Read cold keys, write only a plain table (no hydration) | 0 fail |
+| No reads at all, each updates a different cold key | 20 of 20 fail |
+| Same over 20000 rows, keys on different primary-key pages | 20 of 20 fail (plain: 0) |
+
+So hydration alone makes any two concurrent serializable writers of cold rows conflict. One
+hydration takes SIREAD locks on koldstore's own tables (a page of
+`pending_cold_masks_table_idx`; `cold_segments` as a whole relation; pages or tuples of
+`manifest`, `schemas`, `storage`, `async_mirror_state`, `cold_segment_index` and their
+indexes; the mirror's primary key) and then inserts a row into `pending_cold_masks`. Each
+hydrator therefore writes the mask index page the other has read, which SSI sees as a
+dependency cycle. The table's own primary-key page adds the same pattern when the two keys
+share a leaf page (hydration inserts an index entry where a plain `UPDATE` would be a HOT
+update), but the 20000-row variant shows the mask index is enough on its own.
+
+Today this does not reach users: with the default `reject_serializable_cold_reads = on`, a
+SERIALIZABLE statement does not hydrate at all (it is refused).
+
+### What this means
+
+- No anomaly in any shape: the hot side's SIREAD locks and the hydrated copy cover every read
+  path tried, so Part A (relation-level locks) is not needed, as the first checks suggested.
+- The refusal cannot be lifted yet: concurrent serializable writes to cold rows would fail
+  almost always. The fix is to keep koldstore's internal bookkeeping out of SSI: read
+  `pending_cold_masks` and the catalog rows a hydration looks up without predicate locks
+  (PostgreSQL takes none for a non-MVCC snapshot, so a direct scan with a catalog-style
+  snapshot instead of an SPI query, or an equivalent), so the mask insert finds no reader to
+  conflict with. Whether the mask lookup is needed for correctness under SSI, rather than only
+  for the hydration itself, has to be checked first: if it is how a reader's conflict is
+  found (Part B), it must keep a lock on the keys it reads, not on the index page.
+- After that fix, rerun this matrix and the rate comparison; the expected residue is the
+  page-level false positives of small tables, which a plain table shows for inserts too.
+- Then, as planned: turn the refusal off by default, document the flush `concurrent delete`
+  `40001`, and move these cases into the e2e suite.
 
 ## Problem
 
