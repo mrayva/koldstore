@@ -6,7 +6,9 @@ below is probably more than is needed. The wider matrix (2027-01-02, see "Wider
 matrix") found no anomaly either, but found that concurrent SERIALIZABLE writers
 of cold rows fail with `40001` almost every time, through koldstore's own
 `pending_cold_masks` index. That, not a missing lock, is what blocks lifting the
-refusal now.
+refusal now. A scratch test build (2027-01-02, see "Test build") read the masks without
+predicate locks: no case changed outcome and the mask-made false conflicts went away;
+what is left is the table's own primary-key page on small tables.
 
 ## Results of the checks (2027-01-01)
 
@@ -154,17 +156,67 @@ SERIALIZABLE statement does not hydrate at all (it is refused).
 - No anomaly in any shape: the hot side's SIREAD locks and the hydrated copy cover every read
   path tried, so Part A (relation-level locks) is not needed, as the first checks suggested.
 - The refusal cannot be lifted yet: concurrent serializable writes to cold rows would fail
-  almost always. The fix is to keep koldstore's internal bookkeeping out of SSI: read
-  `pending_cold_masks` and the catalog rows a hydration looks up without predicate locks
-  (PostgreSQL takes none for a non-MVCC snapshot, so a direct scan with a catalog-style
-  snapshot instead of an SPI query, or an equivalent), so the mask insert finds no reader to
-  conflict with. Whether the mask lookup is needed for correctness under SSI, rather than only
-  for the hydration itself, has to be checked first: if it is how a reader's conflict is
-  found (Part B), it must keep a lock on the keys it reads, not on the index page.
-- After that fix, rerun this matrix and the rate comparison; the expected residue is the
-  page-level false positives of small tables, which a plain table shows for inserts too.
+  almost always. The fix is to keep koldstore's internal bookkeeping out of SSI, so the mask
+  insert finds no reader to conflict with. (An earlier version of this note suggested reading
+  the masks with a non-MVCC snapshot. That is wrong: a mask must follow the reader's MVCC
+  snapshot, becoming visible exactly when its hydration does. See "Test build" for what
+  works, and for the check that the mask lookup is not how a reader's conflict is found.)
 - Then, as planned: turn the refusal off by default, document the flush `concurrent delete`
   `40001`, and move these cases into the e2e suite.
+
+## Test build (2027-01-02)
+
+A scratch build of `e30a34f85d`, never committed, changed only `cold_masks.rs: load`: instead
+of the SPI query it opens `koldstore.pending_cold_masks`, scans it with `SnapshotAny` (heapam
+takes no predicate locks and does no conflict-out check for a non-MVCC snapshot) and keeps a
+tuple only if `HeapTupleSatisfiesVisibility` passes against the active snapshot, under a share
+lock on its buffer. What a reader sees is unchanged; what SSI sees of the read is gone. A
+smoke test showed no SIREAD lock on the mask table or its index, the transaction's own new mask
+visible to it, and a deleted cold row still hidden after its delete committed.
+
+Same scratch setup and probes as above:
+
+| Check | Before | Test build |
+|---|---|---|
+| The whole wider matrix, read first and write first | one side `40001`, as on a plain table | identical, case for case |
+| Two writers, different cold keys, no reads (200 rows) | 20 of 20 fail | 0 of 20 |
+| T1 reads cold key 10, T2 changes key 19000 (20000 rows) | T2 `40001` (plain: both commit) | both commit |
+| T1 reads cold key 10, T2 changes a key of another managed table | T2 `40001` (plain: both commit) | both commit |
+| Read one cold key, update another (200 rows) | 20 of 20 fail | 20 of 20 fail |
+| Same over 20000 rows | | 1 of 20 (plain: 0) |
+| Rate comparison (200 rows, 60 rounds) | 60 fail (plain: 1) | 60 fail |
+
+### Findings
+
+- The mask lookup's SSI footprint is not needed for correctness. Part B assumed that a reader
+  visiting the writer's invisible mask tuple is how "write first" is caught for cold rows. With
+  that visit taking no part in SSI, every write-first case still failed: the reader's scan
+  meets the writer's hydrated heap copy (or its index entry) and PostgreSQL records the
+  conflict out there, as on a plain table. Part B is not needed; the mask table can stay out
+  of SSI entirely.
+- The mask table was the cause of the cross-key and cross-table false conflicts: the SPI query
+  locked whole index pages of `pending_cold_masks_table_idx`, which every table's masks share.
+- The false conflicts left come from the table's own primary-key index. A hydration inserts the
+  key into every index of the table, where a plain `UPDATE` of a hot row is usually a HOT update
+  with no index insert. A reader of cold key A holds a SIREAD lock on A's leaf page; a writer
+  hydrating key B on the same page writes into it. With 200 rows every key shares one leaf, so
+  any cold read and cold write conflict; at 20000 rows it is about one round in twenty. This is
+  PostgreSQL's page granularity, not koldstore bookkeeping: it shrinks with table size, and it
+  is the residue lifting the refusal has to accept (or what "Later: finer locks" would address).
+- The test change is not shippable: it scans the whole mask table on every cold read. A real
+  version has to find the table's masks through `pending_cold_masks_table_idx` without a
+  predicate lock: an index scan with `SnapshotAny` and the same per-tuple visibility check, or
+  `systable_beginscan` with a non-MVCC snapshot followed by the check.
+
+### Next steps
+
+1. Build the indexed, lock-free mask lookup, with e2e cases for the false conflicts it removes
+   (different cold keys; unrelated key; another managed table).
+2. Check the catalog reads a hydration makes (`cold_segments` is SIREAD-locked as a whole
+   relation): they only matter when a flush, compaction or catalog change itself runs at
+   `SERIALIZABLE`, for example with `default_transaction_isolation = serializable`.
+3. Rerun this matrix and the rate comparison on tables of realistic size, then decide on
+   turning `reject_serializable_cold_reads` off by default.
 
 ## Problem
 
@@ -254,6 +306,10 @@ they need nothing. The flush deleting hot tuples is not a logical change, and
 point 3 is handled by the relation lock rather than by the flush.
 
 ### B. Conflict out for cold rows through `pending_cold_masks`
+
+*Superseded by the test build (2027-01-02): write first is caught through the hydrated heap
+copy without the mask tuple, so this part is not needed, and the mask table should stay out
+of SSI instead.*
 
 Every hydration records the key in `koldstore.pending_cold_masks` in the
 hydrating transaction (`cold_masks.rs: record`). So every logical change to a
