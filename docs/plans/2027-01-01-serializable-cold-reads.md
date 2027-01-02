@@ -1,0 +1,193 @@
+# SERIALIZABLE reads of cold data (design note)
+
+Status: proposed, nothing built. Date: 2027-01-01.
+
+## Problem
+
+A `SERIALIZABLE` transaction that reads cold data of a managed table is refused
+by default (`koldstore.reject_serializable_cold_reads = on`,
+`txn_writes.rs: enforce_serializable_policy`). With the setting off it runs, but
+without PostgreSQL's guarantee: cold rows are Parquet, not heap tuples, so
+reading them takes no SSI predicate (SIREAD) lock, and no write can be found to
+conflict with the read. Two transactions can each read cold rows, each write
+something the other read, and both commit (write skew) where a plain table would
+fail one of them with `40001`.
+
+The same gap limits `koldstore.hydrate_on_write` and `SELECT ... FOR UPDATE`
+over cold rows, which are allowed under `SERIALIZABLE` only with the setting off.
+
+Goal: make `SERIALIZABLE` over managed tables as safe as over plain tables, so
+that the refusal can go. Serialization failures may be more frequent than on a
+plain table (coarser locks), never fewer than needed.
+
+## How SSI finds a conflict, and what koldstore breaks
+
+PostgreSQL's SSI records a read-write (rw) antidependency between two concurrent
+serializable transactions in one of two ways:
+
+- **Read first, write later ("conflict in").** The reader holds SIREAD locks on
+  what it read (tuple, page or whole relation). The writer's `heap_insert`,
+  `heap_update` and `heap_delete` call `CheckForSerializableConflictIn`, which
+  finds the reader's lock. A relation-level SIREAD lock is checked by every write
+  to that relation.
+- **Write first, read later ("conflict out").** The reader visits a heap tuple
+  whose `xmin` or `xmax` belongs to a concurrent serializable transaction (an
+  insert it cannot see, or a delete or update of the version it does see);
+  `HeapCheckForSerializableConflictOut` records the conflict.
+
+koldstore breaks each in its own way:
+
+1. **Cold reads take no lock**, so a later write never finds the reader.
+2. **A logical change to a cold row is not linked to the row it changes.**
+   Hydration copies the cold row into the heap as a new tuple and the statement
+   then updates or deletes that copy. A reader that read the cold version visited
+   no tuple the writer touched, so conflict out cannot fire from the row itself.
+3. **Flush moves rows out of the heap.** The flush worker deletes hot tuples
+   (`koldstore-flush/src/cleanup.rs`, `DELETE FROM ONLY {table} ... USING
+   removed_mirror`) once their mirror rows are in a segment. A reader that read a
+   row while it was hot holds a tuple-level SIREAD lock on a TID that the row no
+   longer lives at. When a later writer hydrates the now-cold row and changes it,
+   the write lands on a new TID, and the reader's tuple lock does not cover it.
+   This already affects hot-only reads of any managed table that has been
+   flushed, not only reads that reach cold data.
+
+Point 3 rules out "lock the cold part only": a fix has to cover every
+`SERIALIZABLE` read of a managed table.
+
+## Proposal
+
+### A. Relation-level SIREAD lock on every serializable read of a managed table
+
+When a `SERIALIZABLE` transaction reads a managed table, call
+`PredicateLockRelation(heap, snapshot)` on the table's heap (each managed leaf for
+a partitioned parent). Then every later write to the heap by a concurrent
+serializable transaction, including the insert of a hydrated copy, finds the
+lock, whatever TID it writes. This closes points 1 and 3 for "read first".
+
+Where:
+
+- In the merge scan's begin (`merge_scan/pg.rs`), for reads where cold data can
+  contribute.
+- In an `ExecutorStart` hook (koldstore already has executor hooks) for every
+  plan that reads a managed relation without a merge scan: exact-key lookups
+  served from the heap, tables whose cold side is empty, the hot-only plans of
+  `FOR UPDATE` under hydrate-on-write. The range table and the plan's scanned
+  relations give the list.
+- Only under `SERIALIZABLE`. `PredicateLockRelation` already does nothing for
+  other isolation levels and for a read-only transaction whose snapshot is known
+  safe (`SerializationNeededForRead`), so `READ ONLY DEFERRABLE` costs nothing.
+
+PostgreSQL itself takes a relation-level SIREAD lock for every sequential scan,
+so this is the granularity a plain table gets for a full scan. It is coarser than
+a plain table's index lookup: an exact-key read of one row conflicts with any
+concurrent serializable write to the table. That is the price of phase 1.
+
+Writes by non-serializable transactions, including the flush, compaction,
+rewrite and applier workers, never create SSI conflicts in PostgreSQL either, so
+they need nothing. The flush deleting hot tuples is not a logical change, and
+point 3 is handled by the relation lock rather than by the flush.
+
+### B. Conflict out for cold rows through `pending_cold_masks`
+
+Every hydration records the key in `koldstore.pending_cold_masks` in the
+hydrating transaction (`cold_masks.rs: record`). So every logical change to a
+cold row, by hydrate-on-write, `update_row`, `delete_row`, `hydrate_pk`,
+foreign-key actions or upserts, leaves a heap tuple in that table with the
+writer's `xmin`. A cold read already loads the table's masks
+(`cold_masks.rs: load`, `SELECT ... FROM koldstore.pending_cold_masks WHERE
+table_oid = $1`) through SPI in the reader's transaction and snapshot. If that
+query visits the writer's mask tuple, which it cannot see, PostgreSQL's heap
+visibility check records the conflict out: "write first" is caught for cold rows
+without new code.
+
+This has to be made a guarantee rather than a side effect:
+
+- The mask load must run for every cold read under `SERIALIZABLE`, never be
+  skipped by a cache or a "no masks" shortcut, and must scan all of the table's
+  mask rows (a `table_oid` index scan is fine: it visits every tuple with that
+  `table_oid`, visible or not).
+- A mask removed by a flush (`forget_flushed`) is a deleted tuple that vacuum
+  cannot remove while the reader's snapshot is older, so it is still visited.
+- `purge_where` writes its delete markers straight into the mirror, not through
+  a mask, but it requires `READ COMMITTED`, so it is never a serializable writer.
+  It must keep refusing `SERIALIZABLE` (or record masks too if that is lifted).
+
+Writes that never touch a cold row (inserting a new key, changing a hot row) are
+heap writes that a reader's hot child scan visits as on a plain table.
+
+### C. Lift the refusal
+
+With A and B in place, `enforce_serializable_policy` and the `SERIALIZABLE`
+branches of hydrate-on-write (`hooks/hydrate_on_write.rs`) stop refusing.
+`koldstore.reject_serializable_cold_reads` stays as an emergency switch, default
+off, and the limitations page and the compatibility matrix change with it.
+
+## Things to verify before building
+
+- **Cold reads are snapshot-consistent.** A serializable reader must read the
+  cold version its snapshot sees, also when a flush publishes a newer segment
+  during the transaction. `REPEATABLE READ` cold reads are already supported,
+  which suggests the manifest is read through the snapshot; confirm, including
+  for a segment set cached across statements.
+- **Every cold-changing write goes through the heap or a mask.** Check `TRUNCATE`
+  (PostgreSQL's own `TRUNCATE` of the heap runs `CheckTableForSerializableConflictIn`),
+  `import`/`restore_from_dump`, `swap_key_column_names` and the rename helpers,
+  and the reconciler used in a Spock mesh, and require `READ COMMITTED` for any
+  that does not.
+- **The mask load really visits invisible tuples.** Prove it with the test below
+  rather than assume it; if the SPI path is not covered, the fallback is for the
+  cold read to call `CheckForSerializableConflictOut(masks_rel, xmin, snapshot)`
+  itself for each mask tuple it skips as invisible.
+- **Parallel workers.** `PredicateLockRelation` from the leader covers the
+  workers; check koldstore's helper threads never read on their own snapshot.
+- **Partitioned parents.** Lock each managed leaf the plan reads, not the
+  parent.
+
+## Tests
+
+SQL-level cases cannot interleave two sessions, so these go in e2e, two clients
+each, all on tables with cold data:
+
+- Write skew over cold rows: T1 and T2 each read the sum of cold rows, each
+  hydrates and updates a different cold row, both try to commit. One gets
+  `40001` (read-first ordering, via A).
+- The same with the writer committing before the reader reads (write-first
+  ordering, via B).
+- A row read while hot, flushed, then hydrated and changed by the other
+  transaction: still one `40001` (point 3).
+- Exact-key read served from the heap without a merge scan: still locked.
+- Partitioned parent: conflict through a leaf.
+- No false success: every case also run under `REPEATABLE READ`, where both
+  commit, to show the test would catch a missing lock.
+- `READ ONLY DEFERRABLE` reads of cold data run and are never cancelled.
+- Cost: a point-read-heavy serializable workload on a managed table against the
+  same on a plain table, to measure the extra serialization failures from
+  relation-level locks.
+
+## Later: finer locks
+
+The relation lock makes any serializable write to a managed table conflict with
+any serializable read of it. If that proves too coarse, locks could be taken at
+a finer grain for reads that are narrow:
+
+- For a read by exact primary key, a tuple- or page-level lock does not work
+  (point 3: the row can move). One option is a lock on a synthetic target derived
+  from the key, for example a page-level `PredicateLockPage` on a reserved block
+  number computed from a hash of the key, with every write of that key (hot or
+  hydrated) calling `CheckForSerializableConflictIn` on the same synthetic block.
+  This needs care: PostgreSQL promotes page locks to the relation after
+  `max_pred_locks_per_page` and may treat block numbers past the end of the heap
+  oddly, so it is a research item, not a plan.
+- Range reads would need key-range targets, which PostgreSQL's predicate lock
+  manager has no notion of for heaps.
+
+Neither is needed for correctness.
+
+## Not proposed
+
+- **Keep refusing.** Simple and safe, but `SERIALIZABLE` applications cannot use
+  managed tables at all once data is cold.
+- **Validate cold versions at commit.** Re-reading what a transaction read and
+  failing if it changed is optimistic concurrency, not SSI: it cannot see
+  dangerous structures made of three transactions, and it would need the read
+  set kept for the whole transaction.
