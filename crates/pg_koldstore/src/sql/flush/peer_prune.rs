@@ -30,6 +30,10 @@ pub(crate) fn prune_covered(
         return Err("peer prune does not support user-scoped tables".into());
     }
     crate::sql::published::require_unpublished(table_oid, "prune hot rows")?;
+    // Hold off writers and row lockers while hot copies are deleted, or a READ COMMITTED one that
+    // reached a deleted copy would skip the row once this commits (see sync_from_leader_inner,
+    // which already holds this lock when it calls here).
+    super::spi::lock_source_table_for_prune(table_oid)?;
     let Some(manifest) = crate::catalog::cache::cached_manifest_scan_context(table_oid, &[])?
     else {
         return Ok(json!({ "segments": 0, "rows_read": 0, "hot_pruned": 0 }));

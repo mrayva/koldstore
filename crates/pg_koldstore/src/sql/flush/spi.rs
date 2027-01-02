@@ -276,7 +276,8 @@ pub(crate) fn filter_cutoff(
     Ok(max_seq.map(|seq| (count, seq)))
 }
 
-/// Blocks concurrent source DML and row locks for the async prune fence.
+/// Blocks concurrent source DML and row locks while hot rows are pruned (the async flush fence,
+/// and a follower's prune of rows the leader flushed).
 ///
 /// Uses `EXCLUSIVE`: in-flight writers and row lockers finish, new ones wait, and ordinary
 /// `SELECT` continues. `SHARE ROW EXCLUSIVE` is not enough here: `SELECT ... FOR UPDATE/SHARE`
@@ -287,7 +288,7 @@ pub(crate) fn filter_cutoff(
 /// blocker fails the flush before prune rather than waiting forever.
 pub(crate) fn lock_source_table_for_prune(table_oid: pgrx::pg_sys::Oid) -> Result<(), String> {
     lock_source_table(table_oid, "EXCLUSIVE")
-        .map_err(|(quoted, error)| format!("async flush prune fence could not lock {quoted}: {error}"))
+        .map_err(|(quoted, error)| format!("hot-row prune could not lock {quoted}: {error}"))
 }
 
 /// Blocks concurrent source DML; ordinary `SELECT` and row locks continue.

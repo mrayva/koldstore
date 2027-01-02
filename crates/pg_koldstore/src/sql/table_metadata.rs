@@ -697,7 +697,8 @@ fn sync_from_leader_inner(table_oid: pgrx::pg_sys::Oid, promoting: bool) -> Resu
     let metadata: Value = serde_json::from_slice(&bytes).map_err(|error| format!("leader catalog is not valid: {error}"))?;
     super::leader_lease::verify_catalog_sealed(table_oid, &bytes, metadata["lease_epoch"].as_i64())?;
     // Epoch fencing: never move back to a catalog from a deposed leader.
-    if let Some(epoch) = metadata["lease_epoch"].as_i64() {
+    let epoch = metadata["lease_epoch"].as_i64();
+    if let Some(epoch) = epoch {
         let seen = count(
             "SELECT (SELECT coalesce((options->>'seen_leader_epoch')::bigint, 0) FROM koldstore.schemas WHERE table_oid = $1 AND active)",
             &[DatumWithOid::from(table_oid)],
@@ -705,12 +706,6 @@ fn sync_from_leader_inner(table_oid: pgrx::pg_sys::Oid, promoting: bool) -> Resu
         if epoch < seen {
             return Err(format!("leader catalog is from lease epoch {epoch}, older than the epoch {seen} already followed"));
         }
-        pgrx::Spi::run_with_args(
-            "UPDATE koldstore.schemas SET options = jsonb_set(coalesce(options, '{}'::jsonb), '{seen_leader_epoch}', to_jsonb($2::bigint), true) \
-             WHERE table_oid = $1 AND active",
-            &[DatumWithOid::from(table_oid), DatumWithOid::from(epoch)],
-        )
-        .map_err(|error| error.to_string())?;
     }
     // Delete markers beyond the inline limit sit in checksummed sidecar objects.
     let mut tombstones = metadata["tombstones"].clone();
@@ -729,6 +724,24 @@ fn sync_from_leader_inner(table_oid: pgrx::pg_sys::Oid, promoting: bool) -> Resu
             }
         }
     }
+    // A follower's sync deletes hot rows (the prune below). Lock the table first, before any
+    // catalog write: a READ COMMITTED writer or row locker that reached a hot row the prune deletes
+    // would wait on it and then skip it (a lost UPDATE/DELETE, or a row lock that returns nothing).
+    // Behind EXCLUSIVE it starts after this commits and sees the adopted segments. Taken before the
+    // catalog writes, in the same order as flush finalize, since hydrating writers update those rows
+    // while holding their table lock. Object-store reads above stay outside the lock.
+    let prunes = promoting || is_follower(table_oid)?;
+    if prunes {
+        crate::sql::flush::spi::lock_source_table_for_prune(table_oid)?;
+    }
+    if let Some(epoch) = epoch {
+        pgrx::Spi::run_with_args(
+            "UPDATE koldstore.schemas SET options = jsonb_set(coalesce(options, '{}'::jsonb), '{seen_leader_epoch}', to_jsonb($2::bigint), true) \
+             WHERE table_oid = $1 AND active",
+            &[DatumWithOid::from(table_oid), DatumWithOid::from(epoch)],
+        )
+        .map_err(|error| error.to_string())?;
+    }
     let mut result = sync_value(table_oid, &metadata)?;
     if let Some(publication) = metadata["publication"].as_i64() {
         pgrx::Spi::run_with_args(
@@ -742,11 +755,11 @@ fn sync_from_leader_inner(table_oid: pgrx::pg_sys::Oid, promoting: bool) -> Resu
     let added = take_added_ranges(&mut result);
     // Same transaction as the adoption: a failed prune rolls the sync back and the next tick
     // retries, so a follower never holds segments whose hot copies were not considered.
-    if (promoting || is_follower(table_oid)?) && !added.is_empty() {
+    if prunes && !added.is_empty() {
         let pruned = super::flush::peer_prune::prune_covered(table_oid, Some(&added))?;
         result["hot_pruned"] = pruned["hot_pruned"].clone();
     }
-    if (promoting || is_follower(table_oid)?) && metadata.get("tombstones").is_some() {
+    if prunes && metadata.get("tombstones").is_some() {
         let applied = super::flush::peer_prune::apply_leader_tombstones(table_oid, &tombstones)?;
         result["tombstones_added"] = applied["tombstones_added"].clone();
         result["tombstones_removed"] = applied["tombstones_removed"].clone();
