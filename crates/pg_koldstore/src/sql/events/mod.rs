@@ -567,9 +567,6 @@ pub(crate) fn read_cold_segment_page(
         return Err("cold reads are disabled by koldstore.cold_reads".to_string());
     }
 
-    let catalog = crate::catalog::cache::cached_migration_catalog(table_oid)?;
-    let projection = cold_projection_for_segment(snapshot, &catalog, segment)?;
-
     let Some(manifest) = crate::catalog::cache::cached_manifest_scan_context(table_oid, &[])?
     else {
         return Ok(Vec::new());
@@ -581,6 +578,29 @@ pub(crate) fn read_cold_segment_page(
         &manifest.config,
     )
     .map_err(|error| error.to_string())?;
+    read_cold_segment_page_with_client(table_oid, snapshot, segment, since_seq, limit, scope_key, &client)
+}
+
+/// [`read_cold_segment_page`] with the object-store client supplied, for a reader that resolves
+/// storage itself (a follower reading a segment before its catalog lists it).
+#[cfg(feature = "pg")]
+pub(crate) fn read_cold_segment_page_with_client(
+    table_oid: pgrx::pg_sys::Oid,
+    snapshot: &koldstore_catalog::ManagedTableSnapshot,
+    segment: &SegmentStatsHint,
+    since_seq: i64,
+    limit: usize,
+    scope_key: Option<&ScopeKey>,
+    client: &koldstore_storage::ObjectStoreClient,
+) -> Result<Vec<MirrorChange>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if crate::guc::cold_reads_mode() == crate::settings::ColdReadsMode::Off {
+        return Err("cold reads are disabled by koldstore.cold_reads".to_string());
+    }
+    let catalog = crate::catalog::cache::cached_migration_catalog(table_oid)?;
+    let projection = cold_projection_for_segment(snapshot, &catalog, segment)?;
     let store = client.store();
 
     let min_seq = SeqId::new(since_seq.saturating_add(1).max(1)).map_err(|e| e.to_string())?;

@@ -109,6 +109,10 @@ async fn run_case(
     if !report.contains(&format!("\"hot_pruned\": {ROWS}")) {
         bail!("{table}: the prune did not delete every hot copy: {report}");
     }
+    // The segments were read before the table lock, not under it.
+    if !report.contains("reads_under_lock\": 0") {
+        bail!("{table}: the prune read segments under its table lock: {report}");
+    }
 
     let worker = common::connect_peer(follower).await?;
     worker
@@ -198,5 +202,77 @@ async fn follower_prune_does_not_let_writers_skip_pruned_rows() -> Result<()> {
         run_case(&leader, &follower, table, via_sync, hydrate, statement, expect).await?;
     }
     follower.client.batch_execute(&format!("DROP SCHEMA {} CASCADE", leader.schema)).await.ok();
+    Ok(())
+}
+
+/// A sync that adopts a segment with delete markers reads everything its marker pass needs before
+/// the table lock, and still drops the follower's copy of a row the leader deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_sync_reads_delete_marker_segments_before_the_lock() -> Result<()> {
+    common::require_pgrx_server().await?;
+    if !(common::e2e_db_pool_enabled() && common::e2e_pool_size() >= 2) {
+        eprintln!("skipping: needs two pooled databases");
+        return Ok(());
+    }
+    let target = common::scenario_pg_matrix().into_iter().next().context("PostgreSQL target")?;
+    let leader = common::TestDb::start(target.clone(), "fprune_mleader").await?;
+    let follower = common::TestDb::start(target, "fprune_mfollower").await?;
+    let root = leader.storage_root.display().to_string();
+    let (l, f) = (&leader.client, &follower.client);
+    f.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {}", leader.schema)).await?;
+    f.execute(
+        "SELECT koldstore.register_storage($1, 'filesystem', $2, '{}'::jsonb, '{}'::jsonb, \"check\" => false)",
+        &[&leader.storage_name, &root],
+    )
+    .await?;
+    inline(l).await?;
+    inline(f).await?;
+    let relation = leader.relation("marker_items");
+    let ddl = format!("CREATE TABLE {relation} (id bigint PRIMARY KEY, v text NOT NULL)");
+    let fill = format!("INSERT INTO {relation} SELECT g, 'v' || g FROM generate_series(1, {ROWS}) g");
+    l.batch_execute(&format!("{ddl}; {fill}")).await?;
+    l.execute(
+        "SELECT koldstore.manage_table(table_name => $1::text::regclass, storage => $2, hot_row_limit => NULL, \
+         migration_order_by => 'id', auto_flush => false)",
+        &[&relation, &leader.storage_name],
+    )
+    .await?;
+    common::fence_async_mirror(l).await?;
+    l.batch_execute(&format!("SELECT koldstore.set_table_leader('{relation}'::regclass, true)")).await?;
+    let metadata: String = l
+        .query_one(&format!("SELECT koldstore.export_table_metadata('{relation}'::regclass)::text"), &[])
+        .await?
+        .get(0);
+    f.batch_execute(&format!("{ddl}; {fill}")).await?;
+    f.execute("SELECT koldstore.import_table_metadata($1::text::regclass, $2::text::jsonb)", &[&relation, &metadata])
+        .await?;
+    f.batch_execute(&format!("SELECT koldstore.set_table_follower('{relation}'::regclass, true)")).await?;
+
+    // Leader: flush everything, delete a now-cold row, flush the delete marker, publish.
+    let flush = format!("SELECT koldstore.flush_table('{relation}'::regclass, true)");
+    l.batch_execute(&flush).await?;
+    common::fence_async_mirror(l).await?;
+    l.batch_execute(&format!("SET koldstore.hydrate_on_write = on; DELETE FROM {relation} WHERE id = 7")).await?;
+    common::fence_async_mirror(l).await?;
+    l.batch_execute(&flush).await?;
+    common::fence_async_mirror(l).await?;
+    l.batch_execute(&format!("SELECT koldstore.publish_leader_catalog('{relation}'::regclass)")).await?;
+
+    let report: String = f
+        .query_one(&format!("SELECT koldstore.sync_from_leader('{relation}'::regclass)::text"), &[])
+        .await?
+        .get(0);
+    if !report.contains("\"prune_reads_under_lock\": 0") {
+        bail!("the sync read segments under its table lock: {report}");
+    }
+    let gone = f.query_opt(&format!("SELECT 1 FROM {relation} WHERE id = 7"), &[]).await?;
+    if gone.is_some() {
+        bail!("the follower still returns the row the leader deleted: {report}");
+    }
+    let total: i64 = f.query_one(&format!("SELECT count(*) FROM {relation}"), &[]).await?.get(0);
+    if total != ROWS - 1 {
+        bail!("follower has {total} rows, want {}: {report}", ROWS - 1);
+    }
+    f.batch_execute(&format!("DROP SCHEMA {} CASCADE", leader.schema)).await.ok();
     Ok(())
 }

@@ -731,6 +731,16 @@ fn sync_from_leader_inner(table_oid: pgrx::pg_sys::Oid, promoting: bool) -> Resu
     // catalog writes, in the same order as flush finalize, since hydrating writers update those rows
     // while holding their table lock. Object-store reads above stay outside the lock.
     let prunes = promoting || is_follower(table_oid)?;
+    // Read the segments the prune will need before the lock, so writers are not held while they
+    // come from object storage. A failed read-ahead only means reading them under the lock.
+    let prefetched = if prunes {
+        super::flush::peer_prune::prefetch_leader_catalog(table_oid, &metadata).unwrap_or_else(|error| {
+            pgrx::log!("koldstore: follower prune read-ahead skipped: {error}");
+            super::flush::peer_prune::Prefetched::default()
+        })
+    } else {
+        super::flush::peer_prune::Prefetched::default()
+    };
     if prunes {
         crate::sql::flush::spi::lock_source_table_for_prune(table_oid)?;
     }
@@ -756,8 +766,9 @@ fn sync_from_leader_inner(table_oid: pgrx::pg_sys::Oid, promoting: bool) -> Resu
     // Same transaction as the adoption: a failed prune rolls the sync back and the next tick
     // retries, so a follower never holds segments whose hot copies were not considered.
     if prunes && !added.is_empty() {
-        let pruned = super::flush::peer_prune::prune_covered(table_oid, Some(&added))?;
+        let pruned = super::flush::peer_prune::prune_covered(table_oid, Some(&added), prefetched)?;
         result["hot_pruned"] = pruned["hot_pruned"].clone();
+        result["prune_reads_under_lock"] = pruned["reads_under_lock"].clone();
     }
     if prunes && metadata.get("tombstones").is_some() {
         let applied = super::flush::peer_prune::apply_leader_tombstones(table_oid, &tombstones)?;
@@ -779,7 +790,7 @@ fn sync_from_leader_inner(table_oid: pgrx::pg_sys::Oid, promoting: bool) -> Resu
 /// Deletes a follower's hot rows that exactly match rows in the leader's cold segments.
 ///
 /// SQL contract: `koldstore.prune_follower_hot(table_name regclass) → jsonb`
-/// (`{segments, rows_read, hot_pruned}`).
+/// (`{segments, rows_read, hot_pruned, reads_under_lock}`).
 ///
 /// `sync_from_leader()` already prunes the segments it adopts; this covers every active segment,
 /// for example those adopted by `import_table_metadata()` before follower mode was set. A hot row
@@ -793,7 +804,11 @@ pub fn prune_follower_hot_pg(table_name: pgrx::PgRelation) -> pgrx::JsonB {
     let result = is_follower(oid)
         .and_then(|follower| {
             if follower {
-                super::flush::peer_prune::prune_covered(oid, None)
+                let prefetched = super::flush::peer_prune::prefetch_active(oid, None).unwrap_or_else(|error| {
+                    pgrx::log!("koldstore: follower prune read-ahead skipped: {error}");
+                    super::flush::peer_prune::Prefetched::default()
+                });
+                super::flush::peer_prune::prune_covered(oid, None, prefetched)
             } else {
                 Err("the table is not a follower (koldstore.set_table_follower)".to_string())
             }

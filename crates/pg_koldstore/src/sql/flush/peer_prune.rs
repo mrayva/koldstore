@@ -18,10 +18,14 @@ fn quote_ident(name: &str) -> String {
 /// Prunes hot rows covered by the table's active table-wide segments.
 ///
 /// `only` restricts the work to segments whose `(min_seq, max_seq)` is listed (the segments a sync
-/// just adopted); `None` covers every active segment. Returns `{segments, rows_read, hot_pruned}`.
+/// just adopted); `None` covers every active segment. `pre` holds segment rows read before the
+/// table lock (see [`Prefetched`]); a segment it lacks is read here, under the lock. Returns
+/// `{segments, rows_read, hot_pruned, reads_under_lock}` (segment reads the read-ahead did not
+/// cover).
 pub(crate) fn prune_covered(
     table_oid: pgrx::pg_sys::Oid,
     only: Option<&[(i64, i64)]>,
+    mut pre: Prefetched,
 ) -> Result<Value, String> {
     let snapshot = crate::catalog::cache::managed_table_snapshot(table_oid)
         .map_err(|error| error.to_string())?
@@ -110,6 +114,7 @@ pub(crate) fn prune_covered(
 
     let mut segments = 0_i64;
     let mut rows_read = 0_i64;
+    let mut reads_under_lock = 0_i64;
     let (mut hot_pruned, mut mirror_pruned) = (0_i64, 0_i64);
     let mut marker_keys: HashSet<String> = HashSet::new();
     for segment in &manifest.segments {
@@ -123,7 +128,13 @@ pub(crate) fn prune_covered(
             }
         }
         segments += 1;
-        let changes = read_images(segment)?;
+        let changes = match pre.whole.remove(&segment_key(segment)) {
+            Some(changes) => changes,
+            None => {
+                reads_under_lock += 1;
+                read_images(segment)?
+            }
+        };
         let mut images: Vec<Value> = Vec::new();
         for change in changes {
             if change.deleted {
@@ -148,7 +159,20 @@ pub(crate) fn prune_covered(
             if segment.scope_id.is_some() {
                 continue;
             }
-            for change in read_images(segment)? {
+            // Rows read ahead were filtered by the marker keys of that read; usable only when they
+            // cover every key needed here.
+            let cached = match &pre.marker_keys {
+                Some(keys) if marker_keys.is_subset(keys) => pre.marker_rows.remove(&segment_key(segment)),
+                _ => None,
+            };
+            let changes = match cached {
+                Some(changes) => changes,
+                None => {
+                    reads_under_lock += 1;
+                    read_images(segment)?
+                }
+            };
+            for change in changes {
                 let key = change.pk_json.to_string();
                 if !marker_keys.contains(&key) {
                     continue;
@@ -175,7 +199,180 @@ pub(crate) fn prune_covered(
     if hot_pruned > 0 || mirror_pruned > 0 {
         super::execute::apply_flush_row_count_deltas(table_oid, mirror_pruned, hot_pruned, 0)?;
     }
-    Ok(json!({ "segments": segments, "rows_read": rows_read, "hot_pruned": hot_pruned }))
+    Ok(json!({
+        "segments": segments,
+        "rows_read": rows_read,
+        "hot_pruned": hot_pruned,
+        "reads_under_lock": reads_under_lock,
+    }))
+}
+
+/// Identity of a segment's contents: object path, seq range and schema version.
+type SegmentKey = (String, i64, i64, i32);
+
+fn segment_key(segment: &koldstore_merge::scan::SegmentStatsHint) -> SegmentKey {
+    (segment.object_path.clone(), segment.min_seq.get(), segment.max_seq.get(), segment.schema_version)
+}
+
+/// Segment rows a follower prune read before taking its table lock.
+///
+/// The prune deletes under an `EXCLUSIVE` table lock, and reading segments from object storage
+/// inside it would hold writers for the whole read. Rows read ahead are matched to the segments the
+/// prune covers by [`SegmentKey`]; segment objects are immutable, so a match is the same data. A
+/// segment with no match is read under the lock as before.
+#[derive(Default)]
+pub(crate) struct Prefetched {
+    whole: HashMap<SegmentKey, Vec<koldstore_common::MirrorChange>>,
+    /// Keys deleted in the segments read whole; `marker_rows` hold only changes of these keys.
+    marker_keys: Option<HashSet<String>>,
+    marker_rows: HashMap<SegmentKey, Vec<koldstore_common::MirrorChange>>,
+}
+
+/// Reads `candidates` whole and, when they hold delete markers, the marker keys' changes in
+/// `candidates` and `others` (the rest of the active segments the marker pass scans).
+fn prefetch_segments(
+    table_oid: pgrx::pg_sys::Oid,
+    candidates: &[koldstore_merge::scan::SegmentStatsHint],
+    others: &[koldstore_merge::scan::SegmentStatsHint],
+) -> Result<Prefetched, String> {
+    // Storage from the table's registered storage, not its manifest: a follower with no segments
+    // yet has no in-sync manifest to take it from.
+    let target = crate::sql::backup::table_target(table_oid)?;
+    let client = crate::sql::backup::storage_client(&target.storage.storage_id)?;
+    let snapshot = crate::catalog::cache::managed_table_snapshot(table_oid)
+        .map_err(|error| error.to_string())?
+        .ok_or("table is not managed")?;
+    if snapshot.scope_column.is_some() {
+        return Ok(Prefetched::default());
+    }
+    let read = |segment: &koldstore_merge::scan::SegmentStatsHint| {
+        crate::sql::events::read_cold_segment_page_with_client(
+            table_oid,
+            &snapshot,
+            segment,
+            0,
+            usize::MAX,
+            None,
+            &client,
+        )
+    };
+    let mut pre = Prefetched::default();
+    let mut markers: HashSet<String> = HashSet::new();
+    for segment in candidates.iter().filter(|segment| segment.scope_id.is_none()) {
+        let changes = read(segment)?;
+        markers.extend(changes.iter().filter(|change| change.deleted).map(|change| change.pk_json.to_string()));
+        pre.whole.insert(segment_key(segment), changes);
+    }
+    if !markers.is_empty() {
+        let mut seen: HashSet<SegmentKey> = HashSet::new();
+        for segment in candidates.iter().chain(others).filter(|segment| segment.scope_id.is_none()) {
+            let key = segment_key(segment);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let changes = match pre.whole.get(&key) {
+                Some(changes) => changes.clone(),
+                None => read(segment)?,
+            };
+            let kept = changes
+                .into_iter()
+                .filter(|change| markers.contains(&change.pk_json.to_string()))
+                .collect();
+            pre.marker_rows.insert(key, kept);
+        }
+    }
+    pre.marker_keys = Some(markers);
+    Ok(pre)
+}
+
+/// Reads ahead the active segments a `prune_covered(table_oid, only, ..)` will cover.
+pub(crate) fn prefetch_active(
+    table_oid: pgrx::pg_sys::Oid,
+    only: Option<&[(i64, i64)]>,
+) -> Result<Prefetched, String> {
+    let Some(manifest) = crate::catalog::cache::cached_manifest_scan_context(table_oid, &[])? else {
+        return Ok(Prefetched::default());
+    };
+    let candidates: Vec<_> = manifest
+        .segments
+        .iter()
+        .filter(|segment| only.is_none_or(|only| only.contains(&(segment.min_seq.get(), segment.max_seq.get()))))
+        .cloned()
+        .collect();
+    prefetch_segments(table_oid, &candidates, &manifest.segments)
+}
+
+/// Reads ahead the segments a sync of `metadata` (a leader catalog) would adopt and then prune.
+///
+/// Before adoption, so the hints are built from the leader's segment rows with this node's table
+/// prefix and storage. A segment written under a schema version this node does not hold yet is
+/// left for the read under the lock, which runs after the sync adopts that version.
+pub(crate) fn prefetch_leader_catalog(table_oid: pgrx::pg_sys::Oid, metadata: &Value) -> Result<Prefetched, String> {
+    let Some(rows) = metadata["segments"].as_array() else {
+        return Ok(Prefetched::default());
+    };
+    // The leader's object prefix: the follower adopted it (pinned when its own would differ).
+    let Some(prefix) = metadata["prefix"].as_str() else {
+        return Ok(Prefetched::default());
+    };
+    let local_segments = crate::catalog::cache::cached_manifest_scan_context(table_oid, &[])?
+        .map(|manifest| manifest.segments.clone())
+        .unwrap_or_default();
+    let local: HashSet<(i64, i64)> =
+        local_segments.iter().map(|segment| (segment.min_seq.get(), segment.max_seq.get())).collect();
+    let versions: HashSet<i32> = pgrx::Spi::connect(|client| -> Result<HashSet<i32>, String> {
+        let rows = client
+            .select(
+                "SELECT version FROM koldstore.schemas WHERE table_oid = $1",
+                None,
+                &[pgrx::datum::DatumWithOid::from(table_oid)],
+            )
+            .map_err(|error| error.to_string())?;
+        let mut out = HashSet::new();
+        for row in rows {
+            if let Some(version) = row.get::<i32>(1).map_err(|error| error.to_string())? {
+                out.insert(version);
+            }
+        }
+        Ok(out)
+    })?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let (Some(path), Some(min_seq), Some(max_seq), Some(schema_version)) = (
+            row["path"].as_str(),
+            row["min_seq"].as_i64(),
+            row["max_seq"].as_i64(),
+            row["schema_version"].as_i64().and_then(|version| i32::try_from(version).ok()),
+        ) else {
+            continue;
+        };
+        let table_wide = row["scope_key"].as_str().unwrap_or("").is_empty() && row["scope_id"].is_null();
+        if row["status"].as_str() != Some("active")
+            || !table_wide
+            || local.contains(&(min_seq, max_seq))
+            || !versions.contains(&schema_version)
+        {
+            continue;
+        }
+        let (Ok(min), Ok(max)) = (koldstore_common::SeqId::new(min_seq), koldstore_common::SeqId::new(max_seq)) else {
+            continue;
+        };
+        candidates.push(koldstore_merge::scan::SegmentStatsHint {
+            object_path: koldstore_common::join_object_key(prefix, path),
+            schema_version,
+            physical_names: Default::default(),
+            byte_size: row["byte_size"].as_i64().and_then(|size| u64::try_from(size).ok()),
+            min_seq: min,
+            max_seq: max,
+            selected_row_groups: None,
+            scope_id: None,
+            shadow_only: false,
+        });
+    }
+    if candidates.is_empty() {
+        return Ok(Prefetched::default());
+    }
+    prefetch_segments(table_oid, &candidates, &local_segments)
 }
 
 struct MirrorParts {
