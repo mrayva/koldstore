@@ -153,10 +153,10 @@ pub fn check_prefix_pin_collision(
                 &[pgrx::datum::DatumWithOid::from(storage_name)],
             )
             .map_err(|error| error.to_string())?;
-        for row in rows {
-            return row.get::<String>(1).map_err(|error| error.to_string());
+        match rows.into_iter().next() {
+            Some(row) => row.get::<String>(1).map_err(|error| error.to_string()),
+            None => Ok(None),
         }
-        Ok(None)
     })?;
     let Some(template) = template else {
         return Ok(());
@@ -179,13 +179,13 @@ pub fn check_prefix_pin_collision(
                 ],
             )
             .map_err(|error| error.to_string())?;
-        for row in rows {
-            return Ok(row
+        match rows.into_iter().next() {
+            Some(row) => Ok(row
                 .get::<pgrx::pg_sys::Oid>(1)
                 .map_err(|error| error.to_string())?
-                .map(pgrx::pg_sys::Oid::to_u32));
+                .map(pgrx::pg_sys::Oid::to_u32)),
+            None => Ok(None),
         }
-        Ok(None)
     })?;
     match owner {
         Some(owner) => Err(format!(
