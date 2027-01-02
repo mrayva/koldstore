@@ -211,7 +211,14 @@ Same scratch setup and probes as above:
 ### Next steps
 
 1. Build the indexed, lock-free mask lookup, with e2e cases for the false conflicts it removes
-   (different cold keys; unrelated key; another managed table).
+   (different cold keys; unrelated key; another managed table). Built on branch `perf/lock-free-mask-lookup`:
+   `cold_masks.rs: scan_masks` uses `systable_beginscan` on `pending_cold_masks_table_idx` with
+   `SnapshotAny` and checks each tuple against the active snapshot;
+   `tests/e2e/dml/serializable_masks.rs` has the two false-conflict cases (both fail on the old
+   lookup) and a write-skew case in both orders that must still fail. Found while testing: with
+   `koldstore.hydrate_fence_mirror` on, a hydration holds the database's apply lock to the end of
+   its transaction, so hydrating transactions in one database run one after another, at every
+   isolation level.
 2. Check the catalog reads a hydration makes (`cold_segments` is SIREAD-locked as a whole
    relation): they only matter when a flush, compaction or catalog change itself runs at
    `SERIALIZABLE`, for example with `default_transaction_isolation = serializable`.

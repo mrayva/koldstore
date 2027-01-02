@@ -95,6 +95,12 @@ pub(crate) fn record(table_oid: pg_sys::Oid, rows: &[serde_json::Value]) -> Resu
 }
 
 /// The masks of `table_oid` visible to the current snapshot, as `(key, seq bound)`.
+///
+/// Read without SSI predicate locks (see `scan_masks`): masks are koldstore's bookkeeping, and a
+/// locked read of them made any two serializable transactions that touch cold rows conflict, even
+/// on unrelated keys or tables, because a hydration inserts a mask into the index pages every reader
+/// had locked. A reader's real conflict with a hydrating writer is found on the table itself: the
+/// writer's hydrated heap copy and its index entries are where the reader's own scan and locks are.
 pub(crate) fn load(
     table_oid: pg_sys::Oid,
     pk_columns: &[PkColumn],
@@ -102,23 +108,8 @@ pub(crate) fn load(
     if !table_exists() {
         return Ok(Vec::new());
     }
-    let rows = crate::catalog::owner::with_extension_owner(|| {
-        pgrx::Spi::connect(|client| {
-            let table = client.select(
-                "SELECT key::text, seq_bound FROM koldstore.pending_cold_masks WHERE table_oid = $1",
-                None,
-                &[DatumWithOid::from(table_oid)],
-            )?;
-            let mut rows = Vec::new();
-            for row in table {
-                let key = row.get::<String>(1)?.unwrap_or_default();
-                let bound = row.get::<i64>(2)?.unwrap_or(0);
-                rows.push((key, bound));
-            }
-            Ok::<_, pgrx::spi::SpiError>(rows)
-        })
-    })?
-    .map_err(|error| format!("load pending cold masks: {error}"))?;
+    // SAFETY: see `scan_masks`.
+    let rows = unsafe { scan_masks(table_oid) };
     rows.into_iter()
         .map(|(key, bound)| {
             let value: serde_json::Value = serde_json::from_str(&key)
@@ -283,4 +274,74 @@ pub(crate) fn forget_flushed(
         crate::merge_scan::pg::in_utc(zone_sensitive, || pgrx::Spi::run_with_args(&sql, &args))
     })?
     .map_err(|error| format!("clear flushed pending cold masks: {error}"))
+}
+
+/// `(key as json text, seq_bound)` of every mask of `table_oid` visible to the active snapshot.
+///
+/// Scans `pending_cold_masks_table_idx` with `SnapshotAny` and checks each tuple against the
+/// active (MVCC) snapshot by hand: PostgreSQL takes SIREAD locks and checks for conflicts out only
+/// for scans with an MVCC snapshot, so this read stays out of serializable conflict tracking while
+/// returning the same rows a query with that snapshot would. With `SnapshotAny` the index scan
+/// returns every version of a HOT chain, so each version is checked on its own.
+///
+/// # Safety
+///
+/// Must run inside a transaction with an active snapshot, and only after `table_exists()`.
+unsafe fn scan_masks(table_oid: pg_sys::Oid) -> Vec<(String, i64)> {
+    // SAFETY: the caller guarantees a transaction and an active snapshot. Relations are opened and
+    // closed here with AccessShareLock (held to the end of the transaction, as for a query); the
+    // scan and slot are ended before returning; a tuple is read only while its buffer is pinned by
+    // the scan, and the visibility check runs under a share lock on that buffer, as heapam does.
+    unsafe {
+        let lock = pg_sys::AccessShareLock as pg_sys::LOCKMODE;
+        let namespace = pg_sys::get_namespace_oid(c"koldstore".as_ptr(), false);
+        let relid = pg_sys::get_relname_relid(c"pending_cold_masks".as_ptr(), namespace);
+        let indexid = pg_sys::get_relname_relid(c"pending_cold_masks_table_idx".as_ptr(), namespace);
+        let rel = pg_sys::table_open(relid, lock);
+        let snapshot = pg_sys::GetActiveSnapshot();
+        let mut key = pg_sys::ScanKeyData::default();
+        pg_sys::ScanKeyInit(
+            &mut key,
+            1, // table_oid
+            pg_sys::BTEqualStrategyNumber as pg_sys::StrategyNumber,
+            pg_sys::Oid::from(pg_sys::F_OIDEQ),
+            pg_sys::Datum::from(table_oid),
+        );
+        // Without the index (it is created with the table, so only a broken install) this is a
+        // filtered heap scan, still with SnapshotAny.
+        let scan = pg_sys::systable_beginscan(
+            rel,
+            indexid,
+            indexid != pg_sys::InvalidOid,
+            std::ptr::addr_of_mut!(pg_sys::SnapshotAnyData),
+            1,
+            &mut key,
+        );
+        let tupdesc = pgrx::PgTupleDesc::from_pg_unchecked((*rel).rd_att);
+        let mut rows = Vec::new();
+        loop {
+            let tuple = pg_sys::systable_getnext(scan);
+            if tuple.is_null() {
+                break;
+            }
+            let buffer = (*((*scan).slot as *mut pg_sys::BufferHeapTupleTableSlot)).buffer;
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_SHARE as i32);
+            let visible = pg_sys::HeapTupleSatisfiesVisibility(tuple, snapshot, buffer);
+            pg_sys::LockBuffer(buffer, pg_sys::BUFFER_LOCK_UNLOCK as i32);
+            if !visible {
+                continue;
+            }
+            let row = pgrx::heap_tuple::PgHeapTuple::from_heap_tuple(tupdesc.clone(), tuple);
+            // Recheck the key: the fallback heap scan applies it, but be explicit.
+            if row.get_by_name::<pg_sys::Oid>("table_oid").ok().flatten() != Some(table_oid) {
+                continue;
+            }
+            let key = row.get_by_name::<pgrx::JsonB>("key").ok().flatten();
+            let bound = row.get_by_name::<i64>("seq_bound").ok().flatten().unwrap_or(0);
+            rows.push((key.map(|key| key.0.to_string()).unwrap_or_default(), bound));
+        }
+        pg_sys::systable_endscan(scan);
+        pg_sys::table_close(rel, lock);
+        rows
+    }
 }

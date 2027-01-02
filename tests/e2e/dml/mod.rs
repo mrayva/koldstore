@@ -21,6 +21,7 @@ mod purge_where;
 mod cold_schema_evolution;
 mod rename_cold;
 mod row_lock_hydrate;
+mod serializable_masks;
 mod table_metadata;
 mod unique_guard;
 mod upsert_hydrate;
