@@ -276,30 +276,48 @@ pub(crate) fn filter_cutoff(
     Ok(max_seq.map(|seq| (count, seq)))
 }
 
-/// Blocks concurrent source DML for the async prune fence.
+/// Blocks concurrent source DML and row locks for the async prune fence.
 ///
-/// Uses `SHARE ROW EXCLUSIVE` so in-flight writers finish, new writers wait,
-/// and ordinary `SELECT` continues. Sets a local `lock_timeout` so an idle
+/// Uses `EXCLUSIVE`: in-flight writers and row lockers finish, new ones wait, and ordinary
+/// `SELECT` continues. `SHARE ROW EXCLUSIVE` is not enough here: `SELECT ... FOR UPDATE/SHARE`
+/// takes only `ROW SHARE`, which it allows, so a locker would find a hot row the prune is about
+/// to delete, wait on that row, and under READ COMMITTED skip it once the flush commits: the row
+/// (now cold) comes back as absent, with no error. Behind the table lock, the locker starts after
+/// the flush commits and sees the row in cold storage. Sets a local `lock_timeout` so an idle
 /// blocker fails the flush before prune rather than waiting forever.
+pub(crate) fn lock_source_table_for_prune(table_oid: pgrx::pg_sys::Oid) -> Result<(), String> {
+    lock_source_table(table_oid, "EXCLUSIVE")
+        .map_err(|(quoted, error)| format!("async flush prune fence could not lock {quoted}: {error}"))
+}
+
+/// Blocks concurrent source DML; ordinary `SELECT` and row locks continue.
+///
+/// Uses `SHARE ROW EXCLUSIVE` so in-flight writers finish and new writers wait. For a window
+/// that deletes hot rows use [`lock_source_table_for_prune`] instead. Sets a local
+/// `lock_timeout` so an idle blocker fails rather than waiting forever.
 pub(crate) fn lock_source_table_share_row_exclusive(
     table_oid: pgrx::pg_sys::Oid,
 ) -> Result<(), String> {
-    let relation = crate::catalog::resolve::qualified_relation_name(table_oid)?;
-    let table = QualifiedTableName::parse(&relation).map_err(|error| error.to_string())?;
+    lock_source_table(table_oid, "SHARE ROW EXCLUSIVE")
+        .map_err(|(quoted, error)| format!("could not lock {quoted}: {error}"))
+}
+
+fn lock_source_table(table_oid: pgrx::pg_sys::Oid, mode: &str) -> Result<(), (String, String)> {
+    let relation = crate::catalog::resolve::qualified_relation_name(table_oid)
+        .map_err(|error| (table_oid.to_u32().to_string(), error))?;
+    let table = QualifiedTableName::parse(&relation)
+        .map_err(|error| (relation.clone(), error.to_string()))?;
     let quoted = table.quoted();
     pgrx::Spi::connect_mut(|client| -> Result<(), String> {
         client
             .update("SET LOCAL lock_timeout = '30s'", None, &[])
             .map_err(|error| error.to_string())?;
         client
-            .update(
-                &format!("LOCK TABLE ONLY {quoted} IN SHARE ROW EXCLUSIVE MODE"),
-                None,
-                &[],
-            )
-            .map_err(|error| format!("async flush prune fence could not lock {quoted}: {error}"))?;
+            .update(&format!("LOCK TABLE ONLY {quoted} IN {mode} MODE"), None, &[])
+            .map_err(|error| error.to_string())?;
         Ok(())
     })
+    .map_err(|error| (quoted, error))
 }
 
 /// Captures the end of inserted WAL and forces it durable on disk.

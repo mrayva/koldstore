@@ -670,7 +670,7 @@ pub fn define_gucs() {
     GucRegistry::define_int_guc(
         c"koldstore.flush_prelock_max_passes",
         c"Maximum phase-5.5 pre-lock async apply passes during flush.",
-        c"Finite catch-up after Parquet upload and before SHARE ROW EXCLUSIVE. Fail closed when the budget is exhausted rather than holding writers indefinitely.",
+        c"Finite catch-up after Parquet upload and before the flush takes its EXCLUSIVE table lock. Fail closed when the budget is exhausted rather than holding writers indefinitely.",
         &FLUSH_PRELOCK_MAX_PASSES,
         settings::MIN_FLUSH_PRELOCK_MAX_PASSES,
         settings::MAX_FLUSH_PRELOCK_MAX_PASSES,

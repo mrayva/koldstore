@@ -87,7 +87,8 @@ After manifest publish and before `prune_flushed_hot_rows`:
 
 1. Acquire the apply/slot lock (try-lock poll, applier yields while the poll runs)
 2. Bounded pre-lock catch-up so target-table sequences sit above `max_seq`
-3. `LOCK TABLE ONLY … IN SHARE ROW EXCLUSIVE MODE` (local `lock_timeout`)
+3. `LOCK TABLE ONLY … IN EXCLUSIVE MODE` (local `lock_timeout`): blocks writers and
+   `SELECT ... FOR UPDATE/SHARE`, allows plain `SELECT`
 4. Capture durable WAL upper bound and run the prune fence apply
 5. Existing atomic mirror+hot prune, then release locks with the transaction
 

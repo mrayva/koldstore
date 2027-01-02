@@ -32,7 +32,7 @@ use super::jobs::{
 };
 use super::mirror_fetch::fetch_mirror_batch;
 use super::spi::{
-    activate_flush_segments, capture_durable_wal_fence, lock_source_table_share_row_exclusive,
+    activate_flush_segments, capture_durable_wal_fence, lock_source_table_for_prune,
     manifest_from_publishable_cold_segments, manifest_generation, mirror_catchup_watermark,
     count_flushed_hot_rows, next_flush_batch_number, persist_flush_segment, prune_flushed_hot_rows,
     resolve_flush_stats,
@@ -745,7 +745,7 @@ pub(super) fn finalize_flush(
 ) -> Result<(), String> {
     // Lock order everywhere: table lock, then slot lock. A hydrating writer already holds
     // ROW EXCLUSIVE on the table (taken at parse time) when it asks for the slot lock, so a flush
-    // that held the slot lock while waiting for SHARE ROW EXCLUSIVE formed a cycle with it.
+    // that held the slot lock while waiting for its table lock (EXCLUSIVE) formed a cycle with it.
     //
     // So: the manifest object write needs neither lock and runs first (object-store I/O must never
     // stall writers); then the table lock; then the slot lock with a short bounded wait (writers
@@ -769,7 +769,7 @@ pub(super) fn finalize_flush(
     crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::AfterManifestPublish)?;
     if outcome.prune_max_seq > 0 {
         crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::BeforeSourceLock)?;
-        lock_source_table_share_row_exclusive(table_oid)?;
+        lock_source_table_for_prune(table_oid)?;
         crate::failpoints::hit_typed(crate::failpoints::FlushFailpoint::AfterSourceLock)?;
     }
     with_slot_lock_retry(SLOT_LOCK_WAIT_UNDER_TABLE_LOCK, || {

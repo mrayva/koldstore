@@ -345,7 +345,17 @@ sequenceDiagram
   Note over Heap: pk=5 remains hot
 ```
 
-### Why `SHARE ROW EXCLUSIVE`
+### Why `SHARE ROW EXCLUSIVE` (since replaced by `EXCLUSIVE`)
+
+> **Update (2027-01-02):** the prune now takes `EXCLUSIVE`. `SHARE ROW EXCLUSIVE`
+> allows `ROW SHARE`, the lock `SELECT ... FOR UPDATE/SHARE` takes. A READ
+> COMMITTED locker that started after the cleanup deleted a hot row, but before the
+> flush committed, waited on that row and then skipped it: the row, now cold, came
+> back as absent with no error. `EXCLUSIVE` also conflicts with `ROW SHARE`, so the
+> locker waits at the table, starts after the commit and sees the row in cold
+> storage; plain `SELECT` is still allowed. The e2e test
+> `row_lock_during_flush_prune_sees_flushed_row` covers it. The reasoning below is
+> kept as written.
 
 PostgreSQL source DML (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) takes
 `ROW EXCLUSIVE`. `SHARE ROW EXCLUSIVE`:
@@ -829,7 +839,7 @@ table-wide writer fence for correctness.
 | Case | Required result |
 | --- | --- |
 | Ordinary long `SELECT` | Allowed by `SHARE ROW EXCLUSIVE`; its old snapshot may retain dead tuples until it ends |
-| `SELECT ... FOR UPDATE/SHARE` on a prune candidate | Table lock may be compatible, but hot delete can wait on the row lock; statement/lock timeout bounds the pause |
+| `SELECT ... FOR UPDATE/SHARE` on a prune candidate | Blocked by the `EXCLUSIVE` table lock (since 2027-01-02); it starts after the flush commits and sees the row in cold storage. With `SHARE ROW EXCLUSIVE` it could skip the row under READ COMMITTED |
 | Long or idle source writer | Fence waits or times out before prune; no partial source delete |
 | Prepared transaction holding a source lock | Fence waits or times out until `COMMIT PREPARED`/`ROLLBACK PREPARED` resolves it |
 | Autovacuum | Normal conflicting autovacuum is normally interrupted by the lock request; wraparound-prevention vacuum is not, so timeout/fail/retry is required |

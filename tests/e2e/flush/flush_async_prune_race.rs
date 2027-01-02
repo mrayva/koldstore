@@ -284,3 +284,82 @@ async fn firehose_during_async_flush_prune_preserves_hot_winners() -> Result<()>
 
     Ok(())
 }
+
+/// Waits until backend `pid` blocks on a heavyweight lock and returns its wait event.
+async fn wait_until_lock_waiter(client: &tokio_postgres::Client, pid: i32) -> Result<String> {
+    for _ in 0..200 {
+        let row = client
+            .query_opt(
+                "SELECT wait_event FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'",
+                &[&pid],
+            )
+            .await?;
+        if let Some(row) = row {
+            return Ok(row.get(0));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    bail!("backend {pid} never waited on a lock")
+}
+
+/// READ COMMITTED `SELECT ... FOR UPDATE/SHARE` started after the prune deleted a hot row but
+/// before the flush committed. The row still exists (now cold), so the statement must return it,
+/// or be refused when hydration is off; it must never come back empty with no error. Before the
+/// prune took an EXCLUSIVE table lock, the locker waited on the deleted hot row and then skipped
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_lock_during_flush_prune_sees_flushed_row() -> Result<()> {
+    common::require_pgrx_server().await?;
+
+    for target in common::scenario_pg_matrix() {
+        let db = common::TestDb::start(target, "flush_prune_lock").await?;
+        for (index, (clause, hydrate)) in
+            [("UPDATE", true), ("SHARE", true), ("UPDATE", false)].into_iter().enumerate()
+        {
+            let relation = seed_async_table(&db, &format!("prune_lock_items_{index}"), 32).await?;
+            let (coordinator, flush_handle) =
+                pause_flush_at(&db, &relation, "wait:after_cleanup_before_job_complete").await?;
+
+            let peer = connect_peer(&db).await?;
+            peer.batch_execute(&format!(
+                "SET koldstore.hydrate_on_write = {}",
+                if hydrate { "on" } else { "off" }
+            ))
+            .await?;
+            let peer_pid: i32 = peer.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+            let sql = format!("SELECT id, body FROM {relation} WHERE id = 5 FOR {clause}");
+            let locker = tokio::spawn(async move {
+                let result = peer.query(&sql, &[]).await;
+                (peer, result)
+            });
+
+            // The prune's table lock must hold the locker at the relation, not at the deleted row.
+            let waited_on = wait_until_lock_waiter(&db.client, peer_pid).await;
+            barrier_unlock(&coordinator).await?;
+            let _job = flush_handle.await??;
+            let (_peer, result) = locker.await?;
+            let waited_on = waited_on?;
+            assert_eq!(waited_on, "relation", "FOR {clause} waited on {waited_on}, not the table lock");
+
+            match (hydrate, result) {
+                (true, Ok(rows)) => {
+                    assert_eq!(rows.len(), 1, "FOR {clause} lost the flushed row");
+                    assert_eq!(rows[0].get::<_, String>(1), "seed-5");
+                }
+                (true, Err(error)) => bail!("FOR {clause} with hydration on failed: {error}"),
+                (false, Ok(rows)) => {
+                    bail!("FOR {clause} with hydration off returned {} rows instead of refusing", rows.len())
+                }
+                (false, Err(_)) => {}
+            }
+            let copies: i64 = db
+                .client
+                .query_one(&format!("SELECT count(*) FROM {relation} WHERE id = 5"), &[])
+                .await?
+                .get(0);
+            assert_eq!(copies, 1, "id 5 must stay visible exactly once");
+        }
+    }
+
+    Ok(())
+}
